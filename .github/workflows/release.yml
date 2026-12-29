@@ -162,8 +162,9 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $snap = & $exe bench-snapshot
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          Write-Host $snap
-          if ($snap -notmatch "digest=16089207636296603048") { throw "Unexpected bench-snapshot digest: $snap" }
+          $snapText = ($snap -join "`n")
+          Write-Host $snapText
+          if ($snapText -notmatch "digest=16089207636296603048") { throw "Unexpected bench-snapshot digest: $snapText" }
           Copy-Item LICENSE, NOTICE, README.md, CHANGELOG.md -Destination $pkg
           $art = "bloodsim-${env:TAG}-windows-x86_64.zip"
           $zipPath = Join-Path $env:RUNNER_TEMP $art
