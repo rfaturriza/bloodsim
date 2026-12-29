@@ -19,7 +19,7 @@ jobs:
       - name: Install host GLESv2/Mesa & C toolchain
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends clang gcc libegl1 libgles2 libgl1-mesa-dri
+          sudo apt-get install -y --no-install-recommends clang gcc libegl1 libgles2 libgl1-mesa-dri libgbm1
       - name: Install pinned Blood v0.0.26 (SHA-256 verified)
         run: bash scripts/setup-blood.sh
       - name: Enforce ADR-0005 Pure-Blood & FFI boundary
@@ -55,13 +55,13 @@ jobs:
             "https://github.com/aglose/apksim/releases/download/v0.109.0/apksim-testapp-0.109.0.apk"
           curl -fsSL -o "$RUNNER_TEMP/bloodsim-ext/flutter-mapos.apk" \
             "https://github.com/map-os/map-os-app-flutter/releases/download/v2.0.2/app-x86_64-release.apk"
-          python3 scripts/phase4-verify.py --bloodsim /tmp/bloodsim \
+          LIBGL_ALWAYS_SOFTWARE=1 python3 scripts/phase4-verify.py --bloodsim /tmp/bloodsim \
             --real-apk "$RUNNER_TEMP/bloodsim-ext/apksim-testapp-0.109.0.apk" \
             --flutter-apk "$RUNNER_TEMP/bloodsim-ext/flutter-mapos.apk"
           python3 scripts/bench.py --bloodsim /tmp/bloodsim --runs 1
 
   macos-arm64:
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
@@ -205,7 +205,10 @@ jobs:
           Invoke-WebRequest -Uri "https://github.com/map-os/map-os-app-flutter/releases/download/v2.0.2/app-x86_64-release.apk" -OutFile $flutter
           $eglArgs = @()
           $roots = @(
+            "C:\Program Files (x86)\Microsoft\EdgeWebView\Application",
+            "C:\Program Files (x86)\Microsoft\EdgeCore",
             "C:\Program Files (x86)\Microsoft\Edge\Application",
+            "C:\Program Files\Microsoft\Edge\Application",
             "C:\Program Files\Google\Chrome\Application"
           )
           foreach ($root in $roots) {

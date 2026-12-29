@@ -30,6 +30,7 @@ pub extern service GlesDynLib {
     // EGL 1.5 (@indirect)
     @indirect fn egl_get_display(fp: u64, display_id: u64) -> u64
     @indirect fn egl_get_proc_address(fp: u64, name: std.ffi.CStr) -> u64
+    @indirect fn egl_get_platform_display(fp: u64, platform: u32, native_dpy: u64, attribs: u64) -> u64
     @indirect fn egl_get_platform_display_ext(fp: u64, platform: u32, native_dpy: u64, @ptr attribs: [u8]) -> u64
     @indirect fn egl_initialize(fp: u64, dpy: u64, @ptr mut major: [u8], @ptr mut minor: [u8]) -> u32
     @indirect fn egl_choose_config(fp: u64, dpy: u64, @ptr attribs: [u8], @ptr mut cfg_out: [u8], cfg_size: i32, @ptr mut num_cfg: [u8]) -> u32
@@ -69,6 +70,7 @@ const EGL_HEIGHT: i32 = 0x3056
 const EGL_NONE: i32 = 0x3038
 const EGL_OPENGL_ES_API: u32 = 0x30A0u32
 const EGL_CONTEXT_CLIENT_VERSION: i32 = 0x3098
+const EGL_PLATFORM_SURFACELESS_MESA: u32 = 0x31DDu32
 const EGL_PLATFORM_ANGLE_ANGLE: u32 = 0x3202u32
 const EGL_PLATFORM_ANGLE_TYPE_ANGLE: i32 = 0x3203
 const EGL_PLATFORM_ANGLE_TYPE_D3D11_ANGLE: i32 = 0x3208
@@ -116,6 +118,25 @@ fn gles_open_display(h_egl: u64, fp_get_dpy: u64, fp_init: u64) -> (u64, i32, i3
     let dpy = GlesDynLib.egl_get_display(fp_get_dpy, EGL_DEFAULT_DISPLAY)
     if dpy != 0u64 && GlesDynLib.egl_initialize(fp_init, dpy, mut maj_b, mut min_b) == EGL_TRUE_V {
         return (dpy, gles_read_i32_le(maj_b), gles_read_i32_le(min_b))
+    }
+    if std.os.target() is .Linux {
+        let fp_plat = dyn_sym(h_egl, c"eglGetPlatformDisplay")
+        if fp_plat == 0u64 {
+            let fp_gpa = dyn_sym(h_egl, c"eglGetProcAddress")
+            if fp_gpa != 0u64 {
+                fp_plat = GlesDynLib.egl_get_proc_address(fp_gpa, c"eglGetPlatformDisplayEXT")
+            } else {
+                fp_plat = dyn_sym(h_egl, c"eglGetPlatformDisplayEXT")
+            }
+        }
+        if fp_plat != 0u64 {
+            maj_b = [0u8, 0u8, 0u8, 0u8]
+            min_b = [0u8, 0u8, 0u8, 0u8]
+            let sdpy = GlesDynLib.egl_get_platform_display(fp_plat, EGL_PLATFORM_SURFACELESS_MESA, EGL_DEFAULT_DISPLAY, 0u64)
+            if sdpy != 0u64 && GlesDynLib.egl_initialize(fp_init, sdpy, mut maj_b, mut min_b) == EGL_TRUE_V {
+                return (sdpy, gles_read_i32_le(maj_b), gles_read_i32_le(min_b))
+            }
+        }
     }
     if std.os.target() is .Windows {
         let fp_gpa = dyn_sym(h_egl, c"eglGetProcAddress")
