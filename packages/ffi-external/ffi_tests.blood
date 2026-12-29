@@ -143,6 +143,7 @@ test "ExecRegion RW->RX native execution, W^X guard, and BionicShimSlab" {
                         assert shim_lookup_stub(slab, "__sF") != 0u64
                         assert shim_lookup_stub(slab, "__strlen_chk") != 0u64
                         assert shim_lookup_stub(slab, "android_set_abort_message") != 0u64
+                        assert shim_lookup_stub(slab, "getauxval") == slab.stub_zero_fp
 
                         if !(std.os.target() is .Windows) {
                             let scratch = exec_region_alloc_rw(pg)?

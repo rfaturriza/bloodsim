@@ -85,7 +85,7 @@ fn is_supported_libc_net_fs(sym: str) -> bool {
 
 fn is_supported_libc_pthread_proc(sym: str) -> bool {
     sym == "__cxa_thread_atexit_impl" || sym == "_exit" || sym == "dladdr" || sym == "dlerror"
-        || sym == "environ" || sym == "execvp" || sym == "fork" || sym == "kill"
+        || sym == "environ" || sym == "execvp" || sym == "fork" || sym == "getauxval" || sym == "kill"
         || sym == "localtime_r" || sym == "malloc_usable_size"
         || sym == "pthread_attr_destroy" || sym == "pthread_attr_getstack" || sym == "pthread_attr_init"
         || sym == "pthread_attr_setdetachstate" || sym == "pthread_attr_setstacksize"

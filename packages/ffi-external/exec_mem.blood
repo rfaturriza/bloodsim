@@ -1345,7 +1345,7 @@ pub fn shim_lookup_stub(slab: BionicShimSlab, sym: str) -> u64 {
         slab.stub_bionic_sf_ptr
     } else if sym == "__strlen_chk" {
         slab.stub_strlen_chk_fp
-    } else if sym == "__cxa_atexit" || sym == "__cxa_finalize" || sym == "__register_atfork" || sym == "android_set_abort_message" || sym == "__stack_chk_fail" {
+    } else if sym == "__cxa_atexit" || sym == "__cxa_finalize" || sym == "__register_atfork" || sym == "android_set_abort_message" || sym == "__stack_chk_fail" || sym == "getauxval" {
         slab.stub_zero_fp
     } else {
         0u64

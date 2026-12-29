@@ -173,6 +173,7 @@ test "Flutter host symbol coverage preserves Android-NDK gaps and segment-relati
     assert is_supported_bionic_symbol("atan2f")
     assert is_supported_bionic_symbol("getaddrinfo")
     assert is_supported_bionic_symbol("pthread_setname_np")
+    assert is_supported_bionic_symbol("getauxval")
     assert !is_supported_bionic_symbol("AAssetManager_open")
     assert !is_supported_bionic_symbol("ALooper_pollOnce")
     assert !is_supported_bionic_symbol("ANativeWindow_lock")
