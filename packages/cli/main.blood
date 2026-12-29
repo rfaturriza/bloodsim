@@ -264,29 +264,54 @@ fn open_controller_for_apk(path: str, cache_dir: str) -> mcp_adb.McpController n
 }
 
 fn cmd_info(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, vm_core.ApkError, aosp_bridge.ArscError } {
-    let raw = std.sys.Fs.read_regular_bounded(path, 256u64 * 1024u64 * 1024u64)?
-    let apk = vm_core.load_apk(raw.into_vec())?
-    let dex_count = apk.dex_files.len()
-    let class_count: u64 = 0u64
-    let method_count: u64 = 0u64
-    let versions = std.bytes.Bytes.new()
-    let i: u64 = 0u64
-    while i < dex_count {
-        if i > 0u64 { versions.push_str(",") }
-        versions.push_i64(apk.dex_files[i].version.to_i64())
-        class_count += apk.dex_files[i].classes.len()
-        method_count += apk.dex_files[i].methods.len()
-        i += 1u64
+    let raw = std.sys.Fs.read_regular_bounded(path, 256u64 * 1024u64 * 1024u64)?.into_vec()
+    let apk_opt = try {
+        Option.Some(vm_core.load_apk(raw)?)
+    } catch {
+        vm_core.ApkError.NoDexFound => Option<vm_core.ApkArchive>.None,
+        e => fail e,
     }
-    let arsc_strs: u64 = if apk.arsc_bytes.len() > 0u64 {
-        let tbl = aosp_bridge.parse_arsc(apk.arsc_bytes)?
-        tbl.strings.len()
-    } else {
-        0u64
+    match apk_opt {
+        .Some(apk) => {
+            let dex_count = apk.dex_files.len()
+            let class_count: u64 = 0u64
+            let method_count: u64 = 0u64
+            let versions = std.bytes.Bytes.new()
+            let i: u64 = 0u64
+            while i < dex_count {
+                if i > 0u64 { versions.push_str(",") }
+                versions.push_i64(apk.dex_files[i].version.to_i64())
+                class_count += apk.dex_files[i].classes.len()
+                method_count += apk.dex_files[i].methods.len()
+                i += 1u64
+            }
+            let arsc_strs: u64 = 0u64
+            let arsc_pkgs: u64 = 0u64
+            let pkg0 = ""
+            if apk.arsc_bytes.len() > 0u64 {
+                let tbl = aosp_bridge.parse_arsc(apk.arsc_bytes)?
+                arsc_strs = tbl.strings.len()
+                arsc_pkgs = tbl.packages.len()
+                if arsc_pkgs > 0u64 { pkg0 = tbl.packages[0].name.clone() }
+            }
+            std.sys.Stdio.write_out(
+                "bloodsim info: dex=${dex_count} versions=${versions.into_str_lossy()} classes=${class_count} methods=${method_count} arsc_strings=${arsc_strs} arsc_packages=${arsc_pkgs} pkg0=${pkg0} native_abis=${apk.native_abis.len()} native_libs=${apk.native_libs.len()}\n",
+            )?
+        },
+        .None => {
+            let arsc_opt = vm_core.apk_read_asset(raw, "resources.arsc")?
+            match arsc_opt {
+                .Some(arsc_bytes) => {
+                    let tbl = aosp_bridge.parse_arsc(arsc_bytes)?
+                    let pkg0 = if tbl.packages.len() > 0u64 { tbl.packages[0].name.clone() } else { "" }
+                    std.sys.Stdio.write_out(
+                        "bloodsim info: dex=0 versions=none classes=0 methods=0 arsc_strings=${tbl.strings.len()} arsc_packages=${tbl.packages.len()} pkg0=${pkg0} native_abis=0 native_libs=0\n",
+                    )?
+                },
+                .None => fail vm_core.ApkError.NoDexFound,
+            }
+        },
     }
-    std.sys.Stdio.write_out(
-        "bloodsim info: dex=${dex_count} versions=${versions.into_str_lossy()} classes=${class_count} methods=${method_count} arsc_strings=${arsc_strs} native_abis=${apk.native_abis.len()} native_libs=${apk.native_libs.len()}\n",
-    )?
     0u8
 }
 
@@ -340,7 +365,21 @@ fn cmd_run_apk(path: str, cls_name: str, m_name: str, shorty: str) -> u8 needs {
     0u8
 }
 
-fn cmd_setup() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError, zip.Error, aosp_bridge.SetupError } {
+fn cmd_setup() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError, zip.Error, aosp_bridge.SetupError, aosp_bridge.ArscError } {
+    let android_jar = find_flag_value("--android-jar")
+    if android_jar.len() > 0u64 {
+        let out_zip = find_flag_value("--out")
+        if out_zip.len() == 0u64 {
+            std.sys.Stdio.write_out("usage: bloodsim setup --android-jar <android.jar> --out <bundle.zip>\n")?
+            return 2u8
+        }
+        let (blen, pk_hex, n_strs) = aosp_bridge.setup_pack_android_jar(android_jar, out_zip)?
+        std.sys.Stdio.write_out(
+            "OK setup android-jar: path=${out_zip} bytes=${blen} arsc_strings=${n_strs} api=${aosp_bridge.PINNED_API_LEVEL} pubkey=${pk_hex}\n",
+        )?
+        return 0u8
+    }
+
     let pack_dir = find_flag_value("--pack-dir")
     if pack_dir.len() > 0u64 {
         let out_zip = find_flag_value("--out")
@@ -480,8 +519,10 @@ fn cmd_conformance() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError, vm_c
     if failed > 0u64 { 1u8 } else { 0u8 }
 }
 
-fn cmd_render_probe() -> u8 needs { std.sys.Env, std.sys.Stdio, ffi_external.CApiDynLib } fails { std.sys.IoError } {
+fn cmd_render_probe() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, ffi_external.CApiDynLib } fails { std.sys.IoError } {
     let skia_path = find_flag_value("--skia")
+    let dump_png = find_flag_value("--dump-png")
+    let verify_px = has_flag("--verify-pixels")
     let ops: Vec<ffi_external.CApiDrawOp> = [
         ffi_external.CApiDrawOp { kind: ffi_external.CAPI_OP_CLEAR, a: 0, b: 0, c: 0, d: 0, argb: 0xFF1A73E8u32, stroke_px: 0 },
         ffi_external.CApiDrawOp { kind: ffi_external.CAPI_OP_FILL_RECT, a: 16, b: 16, c: 48, d: 48, argb: 0xFFFFFFFFu32, stroke_px: 0 },
@@ -491,7 +532,20 @@ fn cmd_render_probe() -> u8 needs { std.sys.Env, std.sys.Stdio, ffi_external.CAp
     match res {
         .Some(rgba) => {
             let dig = render_pipeline.pixels_fnv1a_digest(rgba)
-            std.sys.Stdio.write_out("PASS render-probe: backend=${backend} bytes=${rgba.len()} pixels_digest=${dig}\n")?
+            if dump_png.len() > 0u64 {
+                let png_bytes = render_pipeline.png_encode_rgba(64u32, 64u32, rgba)
+                std.sys.Fs.write_atomic(dump_png, png_bytes)?
+            }
+            if verify_px {
+                let o0 = (2u64 * 64u64 + 2u64) * 4u64
+                let o1 = (18u64 * 64u64 + 18u64) * 4u64
+                let o2 = (32u64 * 64u64 + 32u64) * 4u64
+                std.sys.Stdio.write_out(
+                    "PASS render-probe: backend=${backend} bytes=${rgba.len()} pixels_digest=${dig} px_2_2=${rgba[o0]},${rgba[o0+1u64]},${rgba[o0+2u64]},${rgba[o0+3u64]} px_18_18=${rgba[o1]},${rgba[o1+1u64]},${rgba[o1+2u64]},${rgba[o1+3u64]} px_32_32=${rgba[o2]},${rgba[o2+1u64]},${rgba[o2+2u64]},${rgba[o2+3u64]}\n",
+                )?
+            } else {
+                std.sys.Stdio.write_out("PASS render-probe: backend=${backend} bytes=${rgba.len()} pixels_digest=${dig}\n")?
+            }
         },
         .None => {
             std.sys.Stdio.write_out("PASS render-probe: backend=${backend} bytes=0 fallback=software\n")?

@@ -487,7 +487,7 @@ pub fn setup_pack_signed_dir(
         e => fail SetupError.Io(e.kind.message())
     }
     let arsc_raw = try {
-        std.sys.Fs.read_regular_bounded("${input_dir}/resources.arsc", 32u64 * 1024u64 * 1024u64)?
+        std.sys.Fs.read_regular_bounded("${input_dir}/resources.arsc", 64u64 * 1024u64 * 1024u64)?
     } catch {
         e => fail SetupError.Io(e.kind.message())
     }
@@ -553,5 +553,84 @@ pub fn setup_pack_signed_dir(
         e => fail SetupError.Io(e.kind.message())
     }
     (blen, pk_hex, 3u64)
+}
+
+// Package a real Android SDK `android.jar`'s `resources.arsc` with bootstrap DEX stubs
+// into an Ed25519-signed offline bundle validated by `bloodsim setup --offline`.
+pub fn setup_pack_android_jar(
+    jar_path: str,
+    out_zip: str,
+) -> (u64, str, u64) needs { std.sys.Fs, std.sys.Random } fails { SetupError, ArscError } {
+    let jar_raw = try {
+        std.sys.Fs.read_regular_bounded(jar_path, 128u64 * 1024u64 * 1024u64)?
+    } catch {
+        e => fail SetupError.Io(e.kind.message())
+    }
+    let arsc_opt = try {
+        vm_core.apk_read_asset(jar_raw.into_vec(), "resources.arsc")?
+    } catch {
+        e => fail SetupError.Io("android.jar read failed")
+    }
+    let arsc = match arsc_opt {
+        .Some(b) => b,
+        .None => fail SetupError.MissingEntry("resources.arsc"),
+    }
+    let tbl = parse_arsc(arsc)?
+    let str_count = tbl.strings.len()
+    let core_oj = build_bootstrap_dex("Ljava/lang/BloodSimCore;", "apiLevel", PINNED_API_LEVEL.to_i32())
+    let framework = build_bootstrap_dex("Landroid/os/BloodSimBuild;", "version", PINNED_API_LEVEL.to_i32())
+
+    let seed_vec = try {
+        std.sys.Random.bytes(32u64)?
+    } catch {
+        e => fail SetupError.Io(e.message())
+    }
+    let seed: [u8; 32] = [0u8; 32]
+    let si: u64 = 0u64
+    while si < 32u64 && si < seed_vec.len() {
+        seed[si] = seed_vec[si]
+        si += 1u64
+    }
+
+    let artifacts: Vec<ArtifactEntry> = [
+        ArtifactEntry { name: "core-oj.dex", sha256: sha256_hex(core_oj), size_bytes: core_oj.len(), license: "Apache-2.0" },
+        ArtifactEntry { name: "framework.dex", sha256: sha256_hex(framework), size_bytes: framework.len(), license: "Apache-2.0" },
+        ArtifactEntry { name: "resources.arsc", sha256: sha256_hex(arsc), size_bytes: arsc.len(), license: "Apache-2.0" },
+    ]
+    let manifest = SetupManifest {
+        version: "api36-android-jar-v1",
+        api_level: PINNED_API_LEVEL,
+        artifacts: artifacts,
+    }
+    let m_bytes = std.bytes.of_str(encode_manifest_json(manifest))
+    let sig = std.crypto.ed25519_sign_bytes(seed, m_bytes)
+    let sig_vec: Vec<u8> = Vec.with_capacity(64u64)
+    let i: u64 = 0u64
+    while i < 64u64 { sig_vec.push(sig[i]); i += 1u64 }
+    let sig_hex = bytes_to_hex(sig_vec)
+    let pubkey = std.crypto.ed25519_public(seed)
+    let pk_vec: Vec<u8> = Vec.with_capacity(32u64)
+    i = 0u64
+    while i < 32u64 { pk_vec.push(pubkey[i]); i += 1u64 }
+    let pk_hex = bytes_to_hex(pk_vec)
+
+    let bundle = try {
+        let arch = zip.Archive.new()
+        arch.put("manifest.json", m_bytes, zip.Method.Stored)?
+        arch.put("manifest.sig", std.bytes.of_str(sig_hex), zip.Method.Stored)?
+        arch.put("core-oj.dex", core_oj, zip.Method.Deflated)?
+        arch.put("framework.dex", framework, zip.Method.Deflated)?
+        arch.put("resources.arsc", arsc, zip.Method.Stored)?
+        arch.to_bytes()
+    } catch {
+        e => fail SetupError.Zip(e)
+    }
+    let blen = bundle.len()
+    try {
+        std.sys.Fs.write_atomic(out_zip, bundle)?
+    } catch {
+        e => fail SetupError.Io(e.kind.message())
+    }
+    (blen, pk_hex, str_count)
 }
 

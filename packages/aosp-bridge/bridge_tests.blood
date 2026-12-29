@@ -67,6 +67,72 @@ test "ARSC UTF-8 string pool builder and parser roundtrip" {
     assert tbl.strings[0] == "bloodsim_app"
     assert tbl.strings[1] == "Pay Now"
     assert tbl.strings[2] == "Checkout"
+    assert tbl.packages.len() == 0u64
+}
+
+test "ARSC UTF-16LE pool and RES_TABLE_PACKAGE_TYPE summary parsing" {
+    let out = std.bytes.Bytes.new()
+    // RES_STRING_POOL (UTF-16LE) with 1 string: "é" (0x00E9) + "A" (0x0041)
+    let pool_size: u32 = 28u32 + 4u32 + 8u32
+    // RES_TABLE_PACKAGE (header 288B) + 1 TYPE_SPEC (16B) + 1 TYPE (16B)
+    let pkg_hdr: u32 = 288u32
+    let pkg_size: u32 = pkg_hdr + 16u32 + 16u32
+    let total_size: u32 = 12u32 + pool_size + pkg_size
+
+    out.push_u16_le(RES_TABLE_TYPE)
+    out.push_u16_le(12u16)
+    out.push_u32_le(total_size)
+    out.push_u32_le(1u32)
+
+    out.push_u16_le(RES_STRING_POOL_TYPE)
+    out.push_u16_le(28u16)
+    out.push_u32_le(pool_size)
+    out.push_u32_le(1u32)
+    out.push_u32_le(0u32)
+    out.push_u32_le(0u32) // UTF-16LE
+    out.push_u32_le(32u32)
+    out.push_u32_le(0u32)
+    out.push_u32_le(0u32)
+    out.push_u16_le(2u16)
+    out.push_u16_le(0x00E9u16)
+    out.push_u16_le(0x0041u16)
+    out.push_u16_le(0u16)
+
+    out.push_u16_le(RES_TABLE_PACKAGE_TYPE)
+    out.push_u16_le(pkg_hdr.to_u16())
+    out.push_u32_le(pkg_size)
+    out.push_u32_le(1u32)
+    // "android" in UTF-16LE padded to 128 units (256 bytes)
+    let nm = "android"
+    let u: u64 = 0u64
+    while u < 128u64 {
+        if u < nm.len() { out.push_u16_le(nm.byte(u).to_u16()) } else { out.push_u16_le(0u16) }
+        u += 1u64
+    }
+    // remaining 20 bytes of package header (288 - 268)
+    let p: u64 = 0u64
+    while p < 20u64 { out.push_byte(0u8); p += 1u64 }
+    // TYPE_SPEC chunk (16B)
+    out.push_u16_le(RES_TABLE_TYPE_SPEC_TYPE)
+    out.push_u16_le(16u16)
+    out.push_u32_le(16u32)
+    out.push_u32_le(0u32)
+    out.push_u32_le(0u32)
+    // TYPE chunk (16B)
+    out.push_u16_le(RES_TABLE_TYPE_TYPE)
+    out.push_u16_le(16u16)
+    out.push_u32_le(16u32)
+    out.push_u32_le(0u32)
+    out.push_u32_le(0u32)
+
+    let tbl = parse_arsc(out.into_vec())?
+    assert tbl.strings.len() == 1u64
+    assert tbl.strings[0] == "éA"
+    assert tbl.packages.len() == 1u64
+    assert tbl.packages[0].id == 1u32
+    assert tbl.packages[0].name == "android"
+    assert tbl.packages[0].type_spec_count == 1u32
+    assert tbl.packages[0].type_config_count == 1u32
 }
 
 test "SimSession boots DEX, runs Log/bsqlite/ViewHost JNI, and rewinds atomically" {

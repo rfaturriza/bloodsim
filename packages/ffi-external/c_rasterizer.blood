@@ -46,15 +46,20 @@ pub extern service CApiDynLib {
     @indirect fn cairo_get_data(fp: u64, surface: u64) -> u64
     @indirect fn cairo_destroy_h(fp: u64, handle: u64)
 
-    // Skia C-API (`skia-c`) (@indirect)
-    @indirect fn sk_surface_new_raster_n32_premul(fp: u64, info: u64, props: u64) -> u64
+    // Skia C-API (`skia-c` / `libSkiaSharp.so`) (@indirect)
+    @indirect fn sk_surface_new_raster(fp: u64, @ptr info: [u8], row_bytes: std.ffi.CSize, props: u64) -> u64
     @indirect fn sk_surface_get_canvas(fp: u64, surface: u64) -> u64
     @indirect fn sk_canvas_clear(fp: u64, canvas: u64, argb: u32)
-    @indirect fn sk_canvas_draw_rect(fp: u64, canvas: u64, rect_ptr: u64, paint: u64)
+    @indirect fn sk_canvas_draw_rect(fp: u64, canvas: u64, @ptr rect: [u8], paint: u64)
+    @indirect fn sk_canvas_draw_circle(fp: u64, canvas: u64, cx: f32, cy: f32, rad: f32, paint: u64)
+    @indirect fn sk_canvas_draw_line(fp: u64, canvas: u64, x0: f32, y0: f32, x1: f32, y1: f32, paint: u64)
     @indirect fn sk_paint_new(fp: u64) -> u64
     @indirect fn sk_paint_set_color(fp: u64, paint: u64, argb: u32)
+    @indirect fn sk_paint_set_style(fp: u64, paint: u64, style: i32)
+    @indirect fn sk_paint_set_stroke_width(fp: u64, paint: u64, width: f32)
+    @indirect fn sk_paint_set_antialias(fp: u64, paint: u64, aa: u8)
     @indirect fn sk_paint_delete(fp: u64, paint: u64)
-    @indirect fn sk_surface_read_pixels(fp: u64, surface: u64, dst_info: u64, dst_pixels: u64, row_bytes: std.ffi.CSize, src_x: i32, src_y: i32) -> u8
+    @indirect fn sk_surface_read_pixels(fp: u64, surface: u64, @ptr dst_info: [u8], @ptr mut dst_pixels: [u8], dst_row_bytes: std.ffi.CSize, src_x: i32, src_y: i32) -> u8
     @indirect fn sk_surface_unref(fp: u64, surface: u64)
 }
 
@@ -104,6 +109,83 @@ fn dyn_close(lib: u64) needs { CApiDynLib } {
     }
 }
 
+pub const SK_COLORTYPE_RGBA8888: i32 = 4
+pub const SK_ALPHATYPE_PREMUL: i32 = 2
+pub const SK_ALPHATYPE_UNPREMUL: i32 = 3
+pub const SK_PAINT_STYLE_FILL: i32 = 0
+pub const SK_PAINT_STYLE_STROKE: i32 = 1
+
+fn write_u32_le_at(mut buf: Vec<u8>, off: u64, v: u32) {
+    buf[off] = (v & 0xFFu32).to_u8()
+    buf[off + 1u64] = ((v >> 8u32) & 0xFFu32).to_u8()
+    buf[off + 2u64] = ((v >> 16u32) & 0xFFu32).to_u8()
+    buf[off + 3u64] = ((v >> 24u32) & 0xFFu32).to_u8()
+}
+
+pub fn i32_to_f32_bits(v: i32) -> u32 {
+    if v == 0 {
+        return 0u32
+    }
+    let sign: u32 = if v < 0 { 0x80000000u32 } else { 0u32 }
+    let mag: u32 = if v < 0 { (0i64 - v.to_i64()).to_u32() } else { v.to_u32() }
+    let msb: u32 = 31u32
+    while msb > 0u32 && ((mag >> msb) & 1u32) == 0u32 {
+        msb -= 1u32
+    }
+    let exp = 127u32 + msb
+    let mant: u32 = if msb <= 23u32 {
+        (mag << (23u32 - msb)) & 0x007FFFFFu32
+    } else {
+        let shift = msb - 23u32
+        let trunc = mag >> shift
+        let rem_mask = (1u32 << shift) - 1u32
+        let rem = mag & rem_mask
+        let half = 1u32 << (shift - 1u32)
+        let rounded = if rem > half || (rem == half && (trunc & 1u32) != 0u32) {
+            trunc + 1u32
+        } else {
+            trunc
+        }
+        if (rounded & (1u32 << 24u32)) != 0u32 {
+            exp += 1u32
+            (rounded >> 1u32) & 0x007FFFFFu32
+        } else {
+            rounded & 0x007FFFFFu32
+        }
+    }
+    sign | (exp << 23u32) | mant
+}
+
+// 64-bit SkiaSharp `sk_imageinfo_t` layout (24 bytes LE):
+//   colorspace: *mut sk_colorspace_t (u64 @ 0)
+//   width: i32 (@ 8), height: i32 (@ 12), colorType: i32 (@ 16), alphaType: i32 (@ 20)
+pub fn build_sk_imageinfo(width: u32, height: u32, color_type: i32, alpha_type: i32) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(24u64)
+    push_u64_le(mut out, 0u64)
+    push_u32_le(mut out, width)
+    push_u32_le(mut out, height)
+    push_u32_le(mut out, color_type.to_u32())
+    push_u32_le(mut out, alpha_type.to_u32())
+    out
+}
+
+// `sk_rect_t` layout (16 bytes LE): left, top, right, bottom (f32).
+pub fn build_sk_rect(left: i32, top: i32, right: i32, bottom: i32) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(16u64)
+    push_u32_le(mut out, i32_to_f32_bits(left))
+    push_u32_le(mut out, i32_to_f32_bits(top))
+    push_u32_le(mut out, i32_to_f32_bits(right))
+    push_u32_le(mut out, i32_to_f32_bits(bottom))
+    out
+}
+
+fn write_sk_rect(mut buf: Vec<u8>, left: i32, top: i32, right: i32, bottom: i32) {
+    write_u32_le_at(mut buf, 0u64, i32_to_f32_bits(left))
+    write_u32_le_at(mut buf, 4u64, i32_to_f32_bits(top))
+    write_u32_le_at(mut buf, 8u64, i32_to_f32_bits(right))
+    write_u32_le_at(mut buf, 12u64, i32_to_f32_bits(bottom))
+}
+
 pub fn c_api_probe_skia(path: str) -> bool needs { CApiDynLib } {
     if path.len() == 0u64 {
         return false
@@ -112,12 +194,17 @@ pub fn c_api_probe_skia(path: str) -> bool needs { CApiDynLib } {
     if lib == 0u64 {
         return false
     }
-    let ok = dyn_sym(lib, c"sk_surface_new_raster_n32_premul") != 0u64
+    let ok = dyn_sym(lib, c"sk_surface_new_raster") != 0u64
         && dyn_sym(lib, c"sk_surface_get_canvas") != 0u64
         && dyn_sym(lib, c"sk_canvas_clear") != 0u64
         && dyn_sym(lib, c"sk_canvas_draw_rect") != 0u64
+        && dyn_sym(lib, c"sk_canvas_draw_circle") != 0u64
+        && dyn_sym(lib, c"sk_canvas_draw_line") != 0u64
         && dyn_sym(lib, c"sk_paint_new") != 0u64
         && dyn_sym(lib, c"sk_paint_set_color") != 0u64
+        && dyn_sym(lib, c"sk_paint_set_style") != 0u64
+        && dyn_sym(lib, c"sk_paint_set_stroke_width") != 0u64
+        && dyn_sym(lib, c"sk_paint_set_antialias") != 0u64
         && dyn_sym(lib, c"sk_paint_delete") != 0u64
         && dyn_sym(lib, c"sk_surface_read_pixels") != 0u64
         && dyn_sym(lib, c"sk_surface_unref") != 0u64
@@ -266,19 +353,132 @@ pub fn c_api_rasterize_cairo(width: u32, height: u32, ops: [CApiDrawOp]) -> Opti
     if out.len() == total_bytes { Option.Some(out) } else { Option.None }
 }
 
+pub fn c_api_rasterize_skia(
+    path: str,
+    width: u32,
+    height: u32,
+    ops: [CApiDrawOp],
+) -> Option<Vec<u8>> needs { CApiDynLib } {
+    if path.len() == 0u64 || width == 0u32 || height == 0u32 {
+        return Option.None
+    }
+    let lib = dyn_open_path(path)
+    if lib == 0u64 {
+        return Option.None
+    }
+    defer dyn_close(lib)
+
+    let f_surf_new = dyn_sym(lib, c"sk_surface_new_raster")
+    let f_canvas = dyn_sym(lib, c"sk_surface_get_canvas")
+    let f_clear = dyn_sym(lib, c"sk_canvas_clear")
+    let f_rect = dyn_sym(lib, c"sk_canvas_draw_rect")
+    let f_circle = dyn_sym(lib, c"sk_canvas_draw_circle")
+    let f_line = dyn_sym(lib, c"sk_canvas_draw_line")
+    let f_paint_new = dyn_sym(lib, c"sk_paint_new")
+    let f_color = dyn_sym(lib, c"sk_paint_set_color")
+    let f_style = dyn_sym(lib, c"sk_paint_set_style")
+    let f_sw = dyn_sym(lib, c"sk_paint_set_stroke_width")
+    let f_aa = dyn_sym(lib, c"sk_paint_set_antialias")
+    let f_paint_del = dyn_sym(lib, c"sk_paint_delete")
+    let f_read = dyn_sym(lib, c"sk_surface_read_pixels")
+    let f_unref = dyn_sym(lib, c"sk_surface_unref")
+
+    if f_surf_new == 0u64 || f_canvas == 0u64 || f_clear == 0u64 || f_rect == 0u64
+        || f_circle == 0u64 || f_line == 0u64 || f_paint_new == 0u64 || f_color == 0u64
+        || f_style == 0u64 || f_sw == 0u64 || f_aa == 0u64 || f_paint_del == 0u64
+        || f_read == 0u64 || f_unref == 0u64 {
+        return Option.None
+    }
+
+    let surf_info = build_sk_imageinfo(width, height, SK_COLORTYPE_RGBA8888, SK_ALPHATYPE_PREMUL)
+    defer keep_bytes(surf_info)
+    let surf = CApiDynLib.sk_surface_new_raster(f_surf_new, surf_info, std.ffi.CSize.from_u64(0u64), 0u64)
+    if surf == 0u64 {
+        return Option.None
+    }
+    let canvas = CApiDynLib.sk_surface_get_canvas(f_canvas, surf)
+    if canvas == 0u64 {
+        CApiDynLib.sk_surface_unref(f_unref, surf)
+        return Option.None
+    }
+    let paint = CApiDynLib.sk_paint_new(f_paint_new)
+    if paint == 0u64 {
+        CApiDynLib.sk_surface_unref(f_unref, surf)
+        return Option.None
+    }
+    CApiDynLib.sk_paint_set_antialias(f_aa, paint, 1u8)
+
+    let rect_buf = build_sk_rect(0, 0, 0, 0)
+    defer keep_bytes(rect_buf)
+
+    let i: u64 = 0u64
+    while i < ops.len() {
+        let op = ops[i]
+        if op.kind == CAPI_OP_CLEAR {
+            CApiDynLib.sk_canvas_clear(f_clear, canvas, op.argb)
+        } else if op.kind == CAPI_OP_FILL_RECT {
+            CApiDynLib.sk_paint_set_style(f_style, paint, SK_PAINT_STYLE_FILL)
+            CApiDynLib.sk_paint_set_color(f_color, paint, op.argb)
+            write_sk_rect(mut rect_buf, op.a, op.b, op.c, op.d)
+            CApiDynLib.sk_canvas_draw_rect(f_rect, canvas, rect_buf, paint)
+        } else if op.kind == CAPI_OP_STROKE_RECT {
+            let sw = if op.stroke_px > 0 { op.stroke_px.to_f32() } else { 1.0f32 }
+            CApiDynLib.sk_paint_set_style(f_style, paint, SK_PAINT_STYLE_STROKE)
+            CApiDynLib.sk_paint_set_stroke_width(f_sw, paint, sw)
+            CApiDynLib.sk_paint_set_color(f_color, paint, op.argb)
+            write_sk_rect(mut rect_buf, op.a, op.b, op.c, op.d)
+            CApiDynLib.sk_canvas_draw_rect(f_rect, canvas, rect_buf, paint)
+        } else if op.kind == CAPI_OP_FILL_CIRCLE {
+            CApiDynLib.sk_paint_set_style(f_style, paint, SK_PAINT_STYLE_FILL)
+            CApiDynLib.sk_paint_set_color(f_color, paint, op.argb)
+            CApiDynLib.sk_canvas_draw_circle(f_circle, canvas, op.a.to_f32(), op.b.to_f32(), op.c.to_f32(), paint)
+        } else if op.kind == CAPI_OP_LINE {
+            let sw = if op.stroke_px > 0 { op.stroke_px.to_f32() } else { 1.0f32 }
+            CApiDynLib.sk_paint_set_style(f_style, paint, SK_PAINT_STYLE_STROKE)
+            CApiDynLib.sk_paint_set_stroke_width(f_sw, paint, sw)
+            CApiDynLib.sk_paint_set_color(f_color, paint, op.argb)
+            CApiDynLib.sk_canvas_draw_line(f_line, canvas, op.a.to_f32(), op.b.to_f32(), op.c.to_f32(), op.d.to_f32(), paint)
+        }
+        i += 1u64
+    }
+
+    let row_bytes = width.to_u64() * 4u64
+    let total_bytes = row_bytes * height.to_u64()
+    let out: Vec<u8> = Vec.with_capacity(total_bytes)
+    let zi: u64 = 0u64
+    while zi < total_bytes {
+        out.push(0u8)
+        zi += 1u64
+    }
+    let dst_info = build_sk_imageinfo(width, height, SK_COLORTYPE_RGBA8888, SK_ALPHATYPE_UNPREMUL)
+    defer keep_bytes(dst_info)
+    let read_ok = CApiDynLib.sk_surface_read_pixels(
+        f_read,
+        surf,
+        dst_info,
+        mut out,
+        std.ffi.CSize.from_u64(row_bytes),
+        0,
+        0,
+    )
+    CApiDynLib.sk_paint_delete(f_paint_del, paint)
+    CApiDynLib.sk_surface_unref(f_unref, surf)
+    if read_ok != 0u8 && out.len() == total_bytes {
+        Option.Some(out)
+    } else {
+        Option.None
+    }
+}
+
 pub fn c_api_rasterize_auto(
     skia_path: str,
     width: u32,
     height: u32,
     ops: [CApiDrawOp],
 ) -> (str, Option<Vec<u8>>) needs { CApiDynLib } {
-    if skia_path.len() > 0u64 && c_api_probe_skia(skia_path) {
-        // When a verified external skia-c binary is present, full Skia draw dispatch activates here;
-        // fallback cleanly to Cairo C-API if this probe only verified symbol presence.
-        match c_api_rasterize_cairo(width, height, ops) {
-            .Some(px) => return ("skia-c+cairo", Option.Some(px)),
-            .None => return ("skia-c", Option.None),
-        }
+    if skia_path.len() > 0u64 {
+        // Explicit --skia path uses pure Skia C-API dispatch with zero Cairo fallback (fail-closed).
+        return ("skia-c", c_api_rasterize_skia(skia_path, width, height, ops))
     }
     match c_api_rasterize_cairo(width, height, ops) {
         .Some(px) => ("cairo-c-api", Option.Some(px)),

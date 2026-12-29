@@ -62,10 +62,21 @@ test "Dynamic C-API 2D rasterizer (libcairo & fail-closed skia-c probe)" {
     provide { std.Unsafe } {
         provide { CApiDynLib } {
         assert !c_api_probe_skia("/nonexistent/libskia_c.so")
+        let info_buf = build_sk_imageinfo(64u32, 64u32, SK_COLORTYPE_RGBA8888, SK_ALPHATYPE_PREMUL)
+        assert info_buf.len() == 24u64
+        assert info_buf[8] == 64u8 && info_buf[12] == 64u8 && info_buf[16] == 4u8 && info_buf[20] == 2u8
+        let rect_buf = build_sk_rect(16, 16, 48, 48)
+        assert rect_buf.len() == 16u64
+        // IEEE-754 f32(16.0) = 0x41800000, f32(48.0) = 0x42400000
+        assert rect_buf[2] == 0x80u8 && rect_buf[3] == 0x41u8
+        assert rect_buf[10] == 0x40u8 && rect_buf[11] == 0x42u8
         let ops: Vec<CApiDrawOp> = [
             CApiDrawOp { kind: CAPI_OP_CLEAR, a: 0, b: 0, c: 0, d: 0, argb: 0xFFCC2233u32, stroke_px: 0 },
             CApiDrawOp { kind: CAPI_OP_FILL_RECT, a: 16, b: 16, c: 48, d: 48, argb: 0xFFFFFFFFu32, stroke_px: 0 },
         ]
+        assert c_api_rasterize_skia("/nonexistent/libskia_c.so", 64u32, 64u32, ops) is .None
+        let (sk_fb, sk_fb_res) = c_api_rasterize_auto("/nonexistent/libskia_c.so", 64u32, 64u32, ops)
+        assert sk_fb == "skia-c" && sk_fb_res is .None
         if std.os.target() is .Windows {
             let (backend, res) = c_api_rasterize_auto("", 64u32, 64u32, ops)
             assert backend == "software"

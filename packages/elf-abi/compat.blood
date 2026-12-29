@@ -10,6 +10,7 @@ pub struct NativeLibCompat {
     pub page_16k_ok: bool,
     pub matches_host_abi: bool,
     pub dt_needed: Vec<str>,
+    pub apk_resolved_count: u64,
     pub unresolved_symbols: Vec<str>,
     pub imports_pthread_create: bool,
     pub exports_jni_onload: bool,
@@ -25,6 +26,83 @@ pub struct CompatReport {
     pub predicted_mode: str,
     pub compatible: bool,
     pub warnings: Vec<str>,
+}
+
+struct SymSet {
+    slots: Vec<str>,
+    count: u64,
+}
+
+fn sym_hash(s: str) -> u64 {
+    let h: u64 = 14695981039346656037u64
+    let i: u64 = 0u64
+    while i < s.len() {
+        h = h ^ s.byte(i).to_u64()
+        h = h.wrapping_mul(1099511628211u64)
+        i += 1u64
+    }
+    h
+}
+
+fn symset_new(cap_pow2: u64) -> SymSet {
+    let slots: Vec<str> = Vec.with_capacity(cap_pow2)
+    let i: u64 = 0u64
+    while i < cap_pow2 {
+        slots.push("")
+        i += 1u64
+    }
+    SymSet { slots: slots, count: 0u64 }
+}
+
+fn symset_grow(mut set: SymSet) {
+    let old = set.slots
+    let new_cap = old.len() * 2u64
+    let fresh: Vec<str> = Vec.with_capacity(new_cap)
+    let i: u64 = 0u64
+    while i < new_cap {
+        fresh.push("")
+        i += 1u64
+    }
+    let mask = new_cap - 1u64
+    i = 0u64
+    while i < old.len() {
+        let key = old[i]
+        if key.len() > 0u64 {
+            let idx = sym_hash(key) & mask
+            while fresh[idx].len() > 0u64 {
+                idx = (idx + 1u64) & mask
+            }
+            fresh[idx] = key.clone()
+        }
+        i += 1u64
+    }
+    set.slots = fresh
+}
+
+fn symset_insert(mut set: SymSet, key: str) {
+    if key.len() == 0u64 { return }
+    if (set.count + 1u64) * 10u64 >= set.slots.len() * 6u64 {
+        symset_grow(mut set)
+    }
+    let mask = set.slots.len() - 1u64
+    let idx = sym_hash(key) & mask
+    while set.slots[idx].len() > 0u64 {
+        if set.slots[idx] == key { return }
+        idx = (idx + 1u64) & mask
+    }
+    set.slots[idx] = key.clone()
+    set.count += 1u64
+}
+
+fn symset_contains(set: SymSet, key: str) -> bool {
+    if key.len() == 0u64 || set.slots.len() == 0u64 { return false }
+    let mask = set.slots.len() - 1u64
+    let idx = sym_hash(key) & mask
+    while set.slots[idx].len() > 0u64 {
+        if set.slots[idx] == key { return true }
+        idx = (idx + 1u64) & mask
+    }
+    false
 }
 
 pub fn host_expected_android_abi() -> str {
@@ -88,6 +166,30 @@ pub fn analyze_apk_compat(apk_path: str, apk_bytes: [u8]) -> CompatReport fails 
         i += 1u64
     }
 
+    // Pass 1: collect all exported defined symbols per ABI across sibling APK .so libraries
+    let apk_defined_syms = symset_new(1024u64)
+    i = 0u64
+    while i < raw_libs.len() {
+        let entry = raw_libs[i]
+        let abi = abi_from_lib_path(entry.path)
+        match try { Option.Some(parse_elf64_image(entry.bytes)?) } catch { _ => Option<Elf64Image>.None } {
+            .Some(img) => {
+                let s: u64 = 0u64
+                while s < img.symbols.len() {
+                    let sym = img.symbols[s]
+                    let bind = sym.st_info >> 4u8
+                    if sym.st_shndx != SHN_UNDEF && sym.name.len() > 0u64 && bind != STB_LOCAL {
+                        symset_insert(mut apk_defined_syms, "${abi}|${sym.name}")
+                    }
+                    s += 1u64
+                }
+            },
+            .None => {},
+        }
+        i += 1u64
+    }
+
+    // Pass 2: check each library's imports against Bionic/host shims and sibling APK exports
     let libs_out: Vec<NativeLibCompat> = Vec.new()
     let warnings: Vec<str> = Vec.new()
     let any_pthread = false
@@ -110,6 +212,7 @@ pub fn analyze_apk_compat(apk_path: str, apk_bytes: [u8]) -> CompatReport fails 
                     warnings.push("${entry.path}: 4KB PT_LOAD alignment may fail on Apple Silicon 16KB pages")
                 }
                 let unresolved: Vec<str> = Vec.new()
+                let apk_resolved: u64 = 0u64
                 let imports_pt = false
                 let exports_jni = false
                 let s: u64 = 0u64
@@ -121,8 +224,12 @@ pub fn analyze_apk_compat(apk_path: str, apk_bytes: [u8]) -> CompatReport fails 
                             imports_pt = true
                             any_pthread = true
                         }
-                        if !is_supported_bionic_symbol(sym.name) && bind != STB_LOCAL {
-                            unresolved.push(sym.name.clone())
+                        if bind != STB_LOCAL && !is_supported_bionic_symbol(sym.name) {
+                            if symset_contains(apk_defined_syms, "${abi}|${sym.name}") {
+                                apk_resolved += 1u64
+                            } else {
+                                unresolved.push(sym.name.clone())
+                            }
                         }
                     } else if sym.st_shndx != SHN_UNDEF && sym.name == "JNI_OnLoad" {
                         exports_jni = true
@@ -145,6 +252,7 @@ pub fn analyze_apk_compat(apk_path: str, apk_bytes: [u8]) -> CompatReport fails 
                     page_16k_ok: align_ok,
                     matches_host_abi: matches,
                     dt_needed: img.dt_needed,
+                    apk_resolved_count: apk_resolved,
                     unresolved_symbols: unresolved,
                     imports_pthread_create: imports_pt,
                     exports_jni_onload: exports_jni,
@@ -175,13 +283,34 @@ pub fn analyze_apk_compat(apk_path: str, apk_bytes: [u8]) -> CompatReport fails 
     }
 }
 
+fn push_json_escaped(mut out: std.bytes.Bytes, s: str) {
+    let i: u64 = 0u64
+    while i < s.len() {
+        let ch = s.byte(i)
+        if ch == 34u8 { // '"'
+            out.push_str("\\\"")
+        } else if ch == 92u8 { // '\\'
+            out.push_str("\\\\")
+        } else if ch == 10u8 {
+            out.push_str("\\n")
+        } else if ch == 13u8 {
+            out.push_str("\\r")
+        } else if ch == 9u8 {
+            out.push_str("\\t")
+        } else {
+            out.push_byte(ch)
+        }
+        i += 1u64
+    }
+}
+
 fn push_json_str_vec(mut out: std.bytes.Bytes, items: [str]) {
     out.push_str("[")
     let i: u64 = 0u64
     while i < items.len() {
         if i > 0u64 { out.push_str(",") }
         out.push_str("\"")
-        out.push_str(items[i])
+        push_json_escaped(mut out, items[i])
         out.push_str("\"")
         i += 1u64
     }
@@ -191,17 +320,17 @@ fn push_json_str_vec(mut out: std.bytes.Bytes, items: [str]) {
 pub fn compat_report_json(r: CompatReport) -> str {
     let out = std.bytes.Bytes.new()
     out.push_str("{\"apk_path\":\"")
-    out.push_str(r.apk_path)
+    push_json_escaped(mut out, r.apk_path)
     out.push_str("\",\"host_os\":\"")
-    out.push_str(r.host_os)
+    push_json_escaped(mut out, r.host_os)
     out.push_str("\",\"host_abi\":\"")
-    out.push_str(r.host_abi)
+    push_json_escaped(mut out, r.host_abi)
     out.push_str("\",\"dex_count\":")
     out.push_i64(r.dex_count.to_i64())
     out.push_str(",\"has_rn_bundle\":")
     out.push_str(if r.has_rn_bundle { "true" } else { "false" })
     out.push_str(",\"predicted_mode\":\"")
-    out.push_str(r.predicted_mode)
+    push_json_escaped(mut out, r.predicted_mode)
     out.push_str("\",\"compatible\":")
     out.push_str(if r.compatible { "true" } else { "false" })
     out.push_str(",\"libs\":[")
@@ -210,9 +339,9 @@ pub fn compat_report_json(r: CompatReport) -> str {
         if i > 0u64 { out.push_str(",") }
         let l = r.libs[i]
         out.push_str("{\"path\":\"")
-        out.push_str(l.path)
+        push_json_escaped(mut out, l.path)
         out.push_str("\",\"abi\":\"")
-        out.push_str(l.abi)
+        push_json_escaped(mut out, l.abi)
         out.push_str("\",\"machine\":")
         out.push_i64(l.machine.to_i64())
         out.push_str(",\"align_bytes\":")
@@ -225,6 +354,8 @@ pub fn compat_report_json(r: CompatReport) -> str {
         out.push_str(if l.imports_pthread_create { "true" } else { "false" })
         out.push_str(",\"exports_jni_onload\":")
         out.push_str(if l.exports_jni_onload { "true" } else { "false" })
+        out.push_str(",\"apk_resolved_count\":")
+        out.push_i64(l.apk_resolved_count.to_i64())
         out.push_str(",\"dt_needed\":")
         push_json_str_vec(mut out, l.dt_needed)
         out.push_str(",\"unresolved_symbols\":")

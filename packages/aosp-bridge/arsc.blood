@@ -6,6 +6,9 @@ namespace aosp_bridge
 pub const RES_STRING_POOL_TYPE: u16 = 0x0001u16
 pub const RES_TABLE_TYPE: u16 = 0x0002u16
 pub const RES_XML_TYPE: u16 = 0x0003u16
+pub const RES_TABLE_PACKAGE_TYPE: u16 = 0x0200u16
+pub const RES_TABLE_TYPE_TYPE: u16 = 0x0201u16
+pub const RES_TABLE_TYPE_SPEC_TYPE: u16 = 0x0202u16
 pub const STRING_POOL_UTF8_FLAG: u32 = 0x00000100u32
 
 @derive(Eq, Show, Copy)
@@ -15,9 +18,17 @@ pub enum ArscError {
     BadBounds,
 }
 
+pub struct ArscPackageSummary {
+    pub id: u32,
+    pub name: str,
+    pub type_spec_count: u32,
+    pub type_config_count: u32,
+}
+
 pub struct ArscTable {
     pub package_count: u32,
     pub strings: Vec<str>,
+    pub packages: Vec<ArscPackageSummary>,
 }
 
 fn r_u16(b: [u8], off: u64) -> u16 fails { ArscError } {
@@ -47,6 +58,31 @@ fn decode_len8(b: [u8], mut off: u64) -> u64 fails { ArscError } {
     }
 }
 
+fn decode_len16(b: [u8], mut off: u64) -> u64 fails { ArscError } {
+    let first = r_u16(b, off)?
+    off += 2u64
+    if (first & 0x8000u16) != 0u16 {
+        let second = r_u16(b, off)?
+        off += 2u64
+        ((first & 0x7FFFu16).to_u64() << 16u64) | second.to_u64()
+    } else {
+        first.to_u64()
+    }
+}
+
+fn push_utf8_bmp(mut buf: Vec<u8>, unit: u16) {
+    if unit < 0x0080u16 {
+        buf.push(unit.to_u8())
+    } else if unit < 0x0800u16 {
+        buf.push((0xC0u16 | (unit >> 6u16)).to_u8())
+        buf.push((0x80u16 | (unit & 0x3Fu16)).to_u8())
+    } else {
+        buf.push((0xE0u16 | (unit >> 12u16)).to_u8())
+        buf.push((0x80u16 | ((unit >> 6u16) & 0x3Fu16)).to_u8())
+        buf.push((0x80u16 | (unit & 0x3Fu16)).to_u8())
+    }
+}
+
 pub fn parse_arsc(b: [u8]) -> ArscTable fails { ArscError } {
     if b.len() < 12u64 {
         fail ArscError.TooShort
@@ -62,6 +98,8 @@ pub fn parse_arsc(b: [u8]) -> ArscTable fails { ArscError } {
     }
     let package_count = r_u32(b, 8u64)?
     let strings: Vec<str> = Vec.new()
+    let packages: Vec<ArscPackageSummary> = Vec.new()
+    let next_off = hdr_size
 
     if hdr_size + 28u64 <= total_size {
         let pool_off = hdr_size
@@ -69,18 +107,25 @@ pub fn parse_arsc(b: [u8]) -> ArscTable fails { ArscError } {
         if ctype == RES_STRING_POOL_TYPE {
             let phdr = r_u16(b, pool_off + 2u64)?.to_u64()
             let psize = r_u32(b, pool_off + 4u64)?.to_u64()
-            if pool_off + psize > total_size || phdr < 28u64 {
+            if pool_off + psize > total_size || phdr < 28u64 || psize < phdr {
                 fail ArscError.BadBounds
             }
             let str_count = r_u32(b, pool_off + 8u64)?.to_u64()
             let flags = r_u32(b, pool_off + 16u64)?
             let str_start = r_u32(b, pool_off + 20u64)?.to_u64()
             let is_utf8 = (flags & STRING_POOL_UTF8_FLAG) != 0u32
+            if pool_off + phdr + str_count * 4u64 > pool_off + psize {
+                fail ArscError.BadBounds
+            }
+            strings = Vec.with_capacity(str_count)
 
             let i: u64 = 0u64
             while i < str_count {
                 let rel = r_u32(b, pool_off + phdr + i * 4u64)?.to_u64()
                 let pos = pool_off + str_start + rel
+                if pos > pool_off + psize {
+                    fail ArscError.BadBounds
+                }
                 if is_utf8 {
                     let _u16_len = decode_len8(b, mut pos)?
                     let byte_len = decode_len8(b, mut pos)?
@@ -95,27 +140,69 @@ pub fn parse_arsc(b: [u8]) -> ArscTable fails { ArscError } {
                     }
                     strings.push(std.text.from_utf8_lossy(buf))
                 } else {
-                    let char_len = r_u16(b, pos)?.to_u64()
-                    pos += 2u64
+                    let char_len = decode_len16(b, mut pos)?
+                    if pos + char_len * 2u64 > pool_off + psize {
+                        fail ArscError.BadBounds
+                    }
                     let buf: Vec<u8> = Vec.with_capacity(char_len)
                     let k: u64 = 0u64
                     while k < char_len {
                         let unit = r_u16(b, pos + k * 2u64)?
-                        if unit < 128u16 {
-                            buf.push(unit.to_u8())
-                        } else {
-                            buf.push(63u8) // '?' fallback for non-ASCII BMP in Phase 1
-                        }
+                        push_utf8_bmp(mut buf, unit)
                         k += 1u64
                     }
                     strings.push(std.text.from_utf8_lossy(buf))
                 }
                 i += 1u64
             }
+            next_off = pool_off + psize
         }
     }
 
-    ArscTable { package_count: package_count, strings: strings }
+    let off = next_off
+    while off + 8u64 <= total_size {
+        let ctype = r_u16(b, off)?
+        let chdr = r_u16(b, off + 2u64)?.to_u64()
+        let csize = r_u32(b, off + 4u64)?.to_u64()
+        if csize < 8u64 || off + csize > total_size || chdr > csize {
+            fail ArscError.BadBounds
+        }
+        if ctype == RES_TABLE_PACKAGE_TYPE && chdr >= 268u64 {
+            let pkg_id = r_u32(b, off + 8u64)?
+            let name_buf: Vec<u8> = Vec.new()
+            let u: u64 = 0u64
+            while u < 128u64 {
+                let unit = r_u16(b, off + 12u64 + u * 2u64)?
+                if unit == 0u16 { break }
+                push_utf8_bmp(mut name_buf, unit)
+                u += 1u64
+            }
+            let spec_cnt: u32 = 0u32
+            let cfg_cnt: u32 = 0u32
+            let inner = off + chdr
+            let pkg_end = off + csize
+            while inner + 8u64 <= pkg_end {
+                let itype = r_u16(b, inner)?
+                let isize = r_u32(b, inner + 4u64)?.to_u64()
+                if isize < 8u64 || inner + isize > pkg_end { break }
+                if itype == RES_TABLE_TYPE_SPEC_TYPE {
+                    spec_cnt += 1u32
+                } else if itype == RES_TABLE_TYPE_TYPE {
+                    cfg_cnt += 1u32
+                }
+                inner += isize
+            }
+            packages.push(ArscPackageSummary {
+                id: pkg_id,
+                name: std.text.from_utf8_lossy(name_buf),
+                type_spec_count: spec_cnt,
+                type_config_count: cfg_cnt,
+            })
+        }
+        off += csize
+    }
+
+    ArscTable { package_count: package_count, strings: strings, packages: packages }
 }
 
 pub fn is_valid_binary_xml(b: [u8]) -> bool {
