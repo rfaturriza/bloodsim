@@ -1,0 +1,56 @@
+# Blood compiler caches & build outputs
+.blood/
+target/
+out/
+dist/
+*.blood-cache
+*.bir
+*.bc
+
+# Native objects, archives, and shared libraries
+*.o
+*.obj
+*.a
+*.lib
+*.so
+*.so.*
+*.dylib
+*.dll
+*.exe
+*.pdb
+*.dSYM/
+
+# Runtime-fetched external artifacts (AOSP, Skia, ANGLE, SwiftShader, WebView)
+artifacts/
+.bloodsim-cache/
+third_party/prebuilt/
+*.dex
+*.apk
+*.apks
+*.xapk
+*.apkm
+*.jar
+
+# Recordings, traces, and benchmark outputs
+*.simrec
+*.apkrec
+*.har
+bench-results/
+coverage/
+*.profraw
+*.profdata
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+Desktop.ini
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Python helper caches
+__pycache__/
+*.py[cod]
+.venv/

@@ -1,0 +1,29 @@
+bloodsim
+Copyright 2026 bloodsim contributors
+
+This product includes software and specifications developed for the bloodsim
+open-source project (https://github.com/rfaturriza/bloodsim), licensed under
+the Apache License, Version 2.0.
+
+Affiliation Disclaimer
+----------------------
+bloodsim is an independent open-source project and is not affiliated with,
+endorsed by, or sponsored by Google LLC, Apple Inc., Microsoft Corporation,
+or Anomaly. "Android", "Jetpack Compose", and "Google Play" are trademarks
+of Google LLC. "macOS" and "Apple Silicon" are trademarks of Apple Inc.
+"Windows" and "WebView2" are trademarks of Microsoft Corporation.
+
+Runtime-Fetched External Artifacts
+----------------------------------
+bloodsim does not vendor AOSP binaries or third-party graphics engines in its
+source tree. When `bloodsim setup` is implemented and executed by a user, it
+downloads separately licensed external artifacts verified by SHA-256 checksums,
+including:
+- Android Open Source Project (AOSP) framework/core DEX bytecode (Apache-2.0)
+- Skia C-API prebuilt binaries (BSD-3-Clause)
+- ANGLE & SwiftShader prebuilt binaries (BSD-3-Clause / Apache-2.0)
+- Platform WebView C-API bindings (WKWebView / WebKitGTK / WebView2)
+
+Each external artifact remains governed by its respective upstream license.
+The `bloodsim` runtime is designed to compile with the Blood programming
+language (`anomalyco/blood`, MIT License).
