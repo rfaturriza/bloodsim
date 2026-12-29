@@ -278,6 +278,32 @@ fn blit_bitmap(mut rgba: Vec<u8>, w: i32, h: i32, bitmaps: BitmapStore, id: u32,
     }
 }
 
+fn draw_layout_bounds_box(mut rgba: Vec<u8>, w: i32, h: i32, l: i32, t: i32, r: i32, b: i32) {
+    if r <= l || b <= t {
+        return
+    }
+    if l <= 0 && t <= 0 && r >= w && b >= h {
+        return
+    }
+    stroke_rect(mut rgba, w, h, l, t, r, b, 0xFFE91E63u32, 1)
+    let bw = r - l
+    let bh = b - t
+    let tick = 6
+    if bw / 3 < tick { tick = bw / 3 }
+    if bh / 3 < tick { tick = bh / 3 }
+    if tick >= 2 {
+        let cyan = 0xFF00BCD4u32
+        fill_rect(mut rgba, w, h, l, t, l + tick, t + 2, cyan)
+        fill_rect(mut rgba, w, h, l, t, l + 2, t + tick, cyan)
+        fill_rect(mut rgba, w, h, r - tick, t, r, t + 2, cyan)
+        fill_rect(mut rgba, w, h, r - 2, t, r, t + tick, cyan)
+        fill_rect(mut rgba, w, h, l, b - 2, l + tick, b, cyan)
+        fill_rect(mut rgba, w, h, l, b - tick, l + 2, b, cyan)
+        fill_rect(mut rgba, w, h, r - tick, b - 2, r, b, cyan)
+        fill_rect(mut rgba, w, h, r - 2, b - tick, r, b, cyan)
+    }
+}
+
 pub fn rasterize_display_list(dl: DisplayList, bitmaps: BitmapStore, overlay: Option<OverlayState>) -> Vec<u8> {
     let w = dl.width.to_i32()
     let h = dl.height.to_i32()
@@ -336,6 +362,21 @@ pub fn rasterize_display_list(dl: DisplayList, bitmaps: BitmapStore, overlay: Op
 
     match overlay {
         .Some(ov) => {
+            if ov.show_layout_bounds {
+                let bi: u64 = 0u64
+                while bi < dl.commands.len() {
+                    match dl.commands[bi] {
+                        .DrawRect { left: l, top: t, right: r, bottom: b, argb: _, stroke_px: _ } => {
+                            draw_layout_bounds_box(mut rgba, w, h, l, t, r, b)
+                        },
+                        .DrawRoundRect { left: l, top: t, right: r, bottom: b, radius: _, argb: _ } => {
+                            draw_layout_bounds_box(mut rgba, w, h, l, t, r, b)
+                        },
+                        _ => {},
+                    }
+                    bi += 1u64
+                }
+            }
             if ov.active {
                 if ov.highlight_r > ov.highlight_l && ov.highlight_b > ov.highlight_t {
                     stroke_rect(mut rgba, w, h, ov.highlight_l, ov.highlight_t, ov.highlight_r, ov.highlight_b, 0xFF00C853u32, 2)
