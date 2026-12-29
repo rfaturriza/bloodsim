@@ -1,0 +1,494 @@
+// Windows native x86-64 ELF64 ABI support (`packages/elf-abi`):
+//   - Pure-Blood System V AMD64 <-> Microsoft x64 trampoline emitter
+//   - Strict DWARF-vs-SEH boundary guard emitter
+//   - `%fs:` TLS & `fs:0x28` stack-canary in-place RIP-relative binary rewriter
+//   - Bionic-to-Win32 shim mapping metadata
+//   - Self-contained synthetic ELF64 x86_64 fixture builder for cross-OS CI verification
+// Zero FFI, zero std.Unsafe (ADR-0005).
+namespace elf_abi
+
+pub struct Win64FsPatchReport {
+    pub patched_offsets: Vec<u64>,
+    pub unrecognized_offsets: Vec<u64>,
+    pub tls_block_offset: u64,
+}
+
+pub struct Win32ShimMapping {
+    pub bionic_api: str,
+    pub win32_backing: str,
+    pub category: str,
+}
+
+fn w64_push_u16(mut out: Vec<u8>, v: u16) {
+    out.push((v & 0xFFu16).to_u8())
+    out.push(((v >> 8u16) & 0xFFu16).to_u8())
+}
+
+fn w64_push_u32(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xFFu32).to_u8())
+    out.push(((v >> 8u32) & 0xFFu32).to_u8())
+    out.push(((v >> 16u32) & 0xFFu32).to_u8())
+    out.push(((v >> 24u32) & 0xFFu32).to_u8())
+}
+
+fn w64_push_u64(mut out: Vec<u8>, v: u64) {
+    let i: u64 = 0u64
+    while i < 8u64 {
+        out.push(((v >> (i * 8u64)) & 0xFFu64).to_u8())
+        i += 1u64
+    }
+}
+
+fn w64_rd_u32(b: [u8], at: u64) -> u32 {
+    b[at].to_u32()
+        | (b[at + 1u64].to_u32() << 8u32)
+        | (b[at + 2u64].to_u32() << 16u32)
+        | (b[at + 3u64].to_u32() << 24u32)
+}
+
+fn w64_wr_u32(mut b: Vec<u8>, at: u64, v: u32) {
+    b[at] = (v & 0xFFu32).to_u8()
+    b[at + 1u64] = ((v >> 8u32) & 0xFFu32).to_u8()
+    b[at + 2u64] = ((v >> 16u32) & 0xFFu32).to_u8()
+    b[at + 3u64] = ((v >> 24u32) & 0xFFu32).to_u8()
+}
+
+fn w64_wr_u32_at(mut b: Vec<u8>, at: u64, v: i64) {
+    w64_wr_u32(mut b, at, (v & 0xFFFFFFFFi64).to_u32())
+}
+
+fn w64_push_rel32(mut out: Vec<u8>, rel: i64) {
+    w64_push_u32(mut out, (rel & 0xFFFFFFFFi64).to_u32())
+}
+
+fn w64_emit_save_xmm6_15(mut out: Vec<u8>) {
+    let k: u32 = 0u32
+    while k < 10u32 {
+        let reg = 6u32 + k
+        out.push(0xF3u8)
+        if reg >= 8u32 {
+            out.push(0x44u8)
+        }
+        out.push(0x0Fu8)
+        out.push(0x7Fu8) // movdqu [rsp+disp32], xmmReg
+        let modrm = (0x84u32 | ((reg & 7u32) << 3u32)).to_u8()
+        out.push(modrm)
+        out.push(0x24u8) // SIB: base=rsp, no index
+        w64_push_u32(mut out, k * 16u32)
+        k += 1u32
+    }
+}
+
+fn w64_emit_restore_xmm6_15(mut out: Vec<u8>) {
+    let k: u32 = 0u32
+    while k < 10u32 {
+        let reg = 6u32 + k
+        out.push(0xF3u8)
+        if reg >= 8u32 {
+            out.push(0x44u8)
+        }
+        out.push(0x0Fu8)
+        out.push(0x6Fu8) // movdqu xmmReg, [rsp+disp32]
+        let modrm = (0x84u32 | ((reg & 7u32) << 3u32)).to_u8()
+        out.push(modrm)
+        out.push(0x24u8)
+        w64_push_u32(mut out, k * 16u32)
+        k += 1u32
+    }
+}
+
+// Host (Microsoft x64) -> Guest (System V AMD64) trampoline.
+// Preserves MS64 callee-saved rsi, rdi, and xmm6..xmm15; shuffles rcx, rdx, r8, r9, [rbp+48], [rbp+56]
+// into SysV rdi, rsi, rdx, rcx, r8, r9; maintains 16-byte alignment before call.
+pub fn win64_emit_ms64_to_sysv_trampoline(target_sysv_addr: u64, arg_count: u8) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(224u64)
+    out.push(0x55u8)                                                 // push rbp
+    out.push(0x48u8); out.push(0x89u8); out.push(0xE5u8)             // mov rbp, rsp
+    out.push(0x56u8)                                                 // push rsi
+    out.push(0x57u8)                                                 // push rdi
+    out.push(0x48u8); out.push(0x81u8); out.push(0xECu8)             // sub rsp, 160
+    w64_push_u32(mut out, 160u32)
+    w64_emit_save_xmm6_15(mut out)
+
+    // Non-clobbering MS64 -> SysV shuffle
+    if arg_count > 0u8 { out.push(0x48u8); out.push(0x89u8); out.push(0xCFu8) } // mov rdi, rcx
+    if arg_count > 1u8 { out.push(0x48u8); out.push(0x89u8); out.push(0xD6u8) } // mov rsi, rdx
+    if arg_count > 2u8 { out.push(0x4Cu8); out.push(0x89u8); out.push(0xC2u8) } // mov rdx, r8
+    if arg_count > 3u8 { out.push(0x4Cu8); out.push(0x89u8); out.push(0xC9u8) } // mov rcx, r9
+    if arg_count > 4u8 { out.push(0x4Cu8); out.push(0x8Bu8); out.push(0x45u8); out.push(0x30u8) } // mov r8, [rbp+48]
+    if arg_count > 5u8 { out.push(0x4Cu8); out.push(0x8Bu8); out.push(0x4Du8); out.push(0x38u8) } // mov r9, [rbp+56]
+
+    out.push(0x48u8); out.push(0xB8u8)                               // movabs rax, target
+    w64_push_u64(mut out, target_sysv_addr)
+    out.push(0xFFu8); out.push(0xD0u8)                               // call rax
+
+    w64_emit_restore_xmm6_15(mut out)
+    out.push(0x48u8); out.push(0x81u8); out.push(0xC4u8)             // add rsp, 160
+    w64_push_u32(mut out, 160u32)
+    out.push(0x5Fu8)                                                 // pop rdi
+    out.push(0x5Eu8)                                                 // pop rsi
+    out.push(0x5Du8)                                                 // pop rbp
+    out.push(0xC3u8)                                                 // ret
+    out
+}
+
+// Guest (System V AMD64) -> Host (Microsoft x64) trampoline.
+// Allocates mandatory 32-byte shadow space + 16-byte stack arg slots (48 bytes total, 16-byte aligned).
+pub fn win64_emit_sysv_to_ms64_trampoline(target_ms64_addr: u64, arg_count: u8) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(64u64)
+    out.push(0x55u8)                                                 // push rbp
+    out.push(0x48u8); out.push(0x89u8); out.push(0xE5u8)             // mov rbp, rsp
+    out.push(0x48u8); out.push(0x83u8); out.push(0xECu8); out.push(0x30u8) // sub rsp, 48
+
+    // Non-clobbering SysV -> MS64 shuffle
+    if arg_count > 4u8 { out.push(0x4Cu8); out.push(0x89u8); out.push(0x44u8); out.push(0x24u8); out.push(0x20u8) } // mov [rsp+32], r8
+    if arg_count > 5u8 { out.push(0x4Cu8); out.push(0x89u8); out.push(0x4Cu8); out.push(0x24u8); out.push(0x28u8) } // mov [rsp+40], r9
+    if arg_count > 3u8 { out.push(0x49u8); out.push(0x89u8); out.push(0xC9u8) } // mov r9, rcx
+    if arg_count > 2u8 { out.push(0x49u8); out.push(0x89u8); out.push(0xD0u8) } // mov r8, rdx
+    if arg_count > 1u8 { out.push(0x48u8); out.push(0x89u8); out.push(0xF2u8) } // mov rdx, rsi
+    if arg_count > 0u8 { out.push(0x48u8); out.push(0x89u8); out.push(0xF9u8) } // mov rcx, rdi
+
+    out.push(0x48u8); out.push(0xB8u8)                               // movabs rax, target
+    w64_push_u64(mut out, target_ms64_addr)
+    out.push(0xFFu8); out.push(0xD0u8)                               // call rax
+    out.push(0x48u8); out.push(0x83u8); out.push(0xC4u8); out.push(0x30u8) // add rsp, 48
+    out.push(0x5Du8)                                                 // pop rbp
+    out.push(0xC3u8)                                                 // ret
+    out
+}
+
+// Strict DWARF-vs-SEH boundary wrapper around MS64 -> SysV entry:
+// sets `[guard_flag_addr] = 1` while inside guest DWARF frames and clears to `0` on clean return.
+pub fn win64_emit_seh_dwarf_guard(target_sysv_addr: u64, guard_flag_addr: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(288u64)
+    out.push(0x55u8)                                                 // push rbp
+    out.push(0x48u8); out.push(0x89u8); out.push(0xE5u8)             // mov rbp, rsp
+    out.push(0x56u8)                                                 // push rsi
+    out.push(0x57u8)                                                 // push rdi
+    out.push(0x48u8); out.push(0x81u8); out.push(0xECu8)             // sub rsp, 160
+    w64_push_u32(mut out, 160u32)
+    w64_emit_save_xmm6_15(mut out)
+
+    out.push(0x48u8); out.push(0xB8u8); w64_push_u64(mut out, guard_flag_addr) // movabs rax, guard
+    out.push(0x48u8); out.push(0xC7u8); out.push(0x00u8); w64_push_u32(mut out, 1u32) // mov qword [rax], 1
+
+    out.push(0x48u8); out.push(0x89u8); out.push(0xCFu8)             // mov rdi, rcx
+    out.push(0x48u8); out.push(0x89u8); out.push(0xD6u8)             // mov rsi, rdx
+    out.push(0x4Cu8); out.push(0x89u8); out.push(0xC2u8)             // mov rdx, r8
+    out.push(0x4Cu8); out.push(0x89u8); out.push(0xC9u8)             // mov rcx, r9
+    out.push(0x48u8); out.push(0xB8u8); w64_push_u64(mut out, target_sysv_addr)
+    out.push(0xFFu8); out.push(0xD0u8)                               // call rax
+
+    out.push(0x49u8); out.push(0x89u8); out.push(0xC3u8)             // mov r11, rax
+    out.push(0x48u8); out.push(0xB8u8); w64_push_u64(mut out, guard_flag_addr)
+    out.push(0x48u8); out.push(0xC7u8); out.push(0x00u8); w64_push_u32(mut out, 0u32) // mov qword [rax], 0
+    out.push(0x4Cu8); out.push(0x89u8); out.push(0xD8u8)             // mov rax, r11
+
+    w64_emit_restore_xmm6_15(mut out)
+    out.push(0x48u8); out.push(0x81u8); out.push(0xC4u8)
+    w64_push_u32(mut out, 160u32)
+    out.push(0x5Fu8)                                                 // pop rdi
+    out.push(0x5Eu8)                                                 // pop rsi
+    out.push(0x5Du8)                                                 // pop rbp
+    out.push(0xC3u8)                                                 // ret
+    out
+}
+
+// Rewrites Linux x86-64 `%fs:[disp32]` (9-byte absolute SIB pattern including `fs:0x28` stack canary
+// and `fs:0x0` TLS pointer) in-place into 7-byte RIP-relative instructions targeting `tls_block_off + disp32`
+// followed by 2-byte `66 90` NOP. Records unrecognized `0x64` sequences for fail-closed `compat` diagnostics.
+pub fn win64_scan_and_rewrite_fs_tls(
+    mut code: Vec<u8>,
+    seg_vaddr_off: u64,
+    tls_block_off: u64,
+) -> Win64FsPatchReport {
+    let patched: Vec<u64> = Vec.new()
+    let unrecognized: Vec<u64> = Vec.new()
+    let i: u64 = 0u64
+    while i < code.len() {
+        if code[i] == 0x64u8 {
+            if i + 9u64 <= code.len() {
+                let rex = code[i + 1u64]
+                let op = code[i + 2u64]
+                let modrm = code[i + 3u64]
+                let sib = code[i + 4u64]
+                let is_rex = rex == 0x48u8 || rex == 0x4Cu8
+                let is_op = op == 0x8Bu8 || op == 0x3Bu8 || op == 0x33u8
+                if is_rex && is_op && (modrm & 0xC7u8) == 0x04u8 && sib == 0x25u8 {
+                    let disp = w64_rd_u32(code, i + 5u64).to_u64()
+                    if disp <= 0x200u64 {
+                        let target = (tls_block_off + disp).to_i64()
+                        let next_rip = (seg_vaddr_off + i + 7u64).to_i64()
+                        let rel = target - next_rip
+                        if rel >= -2147483648i64 && rel <= 2147483647i64 {
+                            let new_modrm = (modrm & 0x38u8) | 0x05u8
+                            code[i] = rex
+                            code[i + 1u64] = op
+                            code[i + 2u64] = new_modrm
+                            w64_wr_u32_at(mut code, i + 3u64, rel)
+                            code[i + 7u64] = 0x66u8
+                            code[i + 8u64] = 0x90u8
+                            patched.push(i)
+                            i += 9u64
+                            continue
+                        }
+                    }
+                    unrecognized.push(i)
+                    i += 1u64
+                    continue
+                }
+            }
+            if i + 1u64 < code.len() {
+                let next_b = code[i + 1u64]
+                if (next_b >= 0x40u8 && next_b <= 0x4Fu8) || next_b == 0x8Bu8 || next_b == 0x89u8 || next_b == 0x33u8 || next_b == 0x3Bu8 {
+                    unrecognized.push(i)
+                }
+            }
+        }
+        i += 1u64
+    }
+    Win64FsPatchReport {
+        patched_offsets: patched,
+        unrecognized_offsets: unrecognized,
+        tls_block_offset: tls_block_off,
+    }
+}
+
+pub fn win32_bionic_mapping_table() -> Vec<Win32ShimMapping> {
+    [
+        Win32ShimMapping { bionic_api: "mmap/munmap/mprotect", win32_backing: "VirtualAlloc/VirtualFree/VirtualProtect", category: "memory" },
+        Win32ShimMapping { bionic_api: "futex", win32_backing: "WaitOnAddress/WakeByAddressSingle", category: "sync" },
+        Win32ShimMapping { bionic_api: "pthread_mutex_t", win32_backing: "SRWLOCK", category: "sync" },
+        Win32ShimMapping { bionic_api: "pthread_cond_t", win32_backing: "CONDITION_VARIABLE", category: "sync" },
+        Win32ShimMapping { bionic_api: "pthread_create/join", win32_backing: "CreateThread (MS64->SysV thunk) + Guest TLS", category: "threads" },
+        Win32ShimMapping { bionic_api: "epoll/poll/eventfd", win32_backing: "IOCP / WSAPoll + loopback pipe", category: "io" },
+        Win32ShimMapping { bionic_api: "clock_gettime", win32_backing: "QueryPerformanceCounter", category: "time" },
+        Win32ShimMapping { bionic_api: "DWARF .eh_frame", win32_backing: "Isolated inside guard frame (never crosses Win64 SEH)", category: "exceptions" },
+    ]
+}
+
+fn w64_put_bytes(mut img: Vec<u8>, off: u64, src: [u8]) {
+    let i: u64 = 0u64
+    while i < src.len() {
+        img[off + i] = src[i]
+        i += 1u64
+    }
+}
+
+fn w64_put_cstr(mut img: Vec<u8>, off: u64, s: str) {
+    let i: u64 = 0u64
+    while i < s.len() {
+        img[off + i] = s.byte(i)
+        i += 1u64
+    }
+    img[off + s.len()] = 0u8
+}
+
+fn w64_put_u16_at(mut img: Vec<u8>, off: u64, v: u16) {
+    img[off] = (v & 0xFFu16).to_u8()
+    img[off + 1u64] = ((v >> 8u16) & 0xFFu16).to_u8()
+}
+
+fn w64_put_u32_at(mut img: Vec<u8>, off: u64, v: u32) {
+    img[off] = (v & 0xFFu32).to_u8()
+    img[off + 1u64] = ((v >> 8u32) & 0xFFu32).to_u8()
+    img[off + 2u64] = ((v >> 16u32) & 0xFFu32).to_u8()
+    img[off + 3u64] = ((v >> 24u32) & 0xFFu32).to_u8()
+}
+
+fn w64_put_u64_at(mut img: Vec<u8>, off: u64, v: u64) {
+    let i: u64 = 0u64
+    while i < 8u64 {
+        img[off + i] = ((v >> (i * 8u64)) & 0xFFu64).to_u8()
+        i += 1u64
+    }
+}
+
+fn w64_put_phdr(mut img: Vec<u8>, off: u64, p_type: u32, p_flags: u32, p_off: u64, p_vaddr: u64, p_filesz: u64, p_memsz: u64, p_align: u64) {
+    w64_put_u32_at(mut img, off, p_type)
+    w64_put_u32_at(mut img, off + 4u64, p_flags)
+    w64_put_u64_at(mut img, off + 8u64, p_off)
+    w64_put_u64_at(mut img, off + 16u64, p_vaddr)
+    w64_put_u64_at(mut img, off + 24u64, p_vaddr)
+    w64_put_u64_at(mut img, off + 32u64, p_filesz)
+    w64_put_u64_at(mut img, off + 40u64, p_memsz)
+    w64_put_u64_at(mut img, off + 48u64, p_align)
+}
+
+fn w64_put_dyn(mut img: Vec<u8>, off: u64, tag: i64, val: u64) {
+    w64_put_u64_at(mut img, off, tag.to_u64())
+    w64_put_u64_at(mut img, off + 8u64, val)
+}
+
+fn w64_put_sym(mut img: Vec<u8>, off: u64, st_name: u32, st_info: u8, st_shndx: u16, st_value: u64, st_size: u64) {
+    w64_put_u32_at(mut img, off, st_name)
+    img[off + 4u64] = st_info
+    img[off + 5u64] = 0u8
+    w64_put_u16_at(mut img, off + 6u64, st_shndx)
+    w64_put_u64_at(mut img, off + 8u64, st_value)
+    w64_put_u64_at(mut img, off + 16u64, st_size)
+}
+
+fn w64_put_rela(mut img: Vec<u8>, off: u64, r_offset: u64, r_sym: u32, r_type: u32, r_addend: i64) {
+    w64_put_u64_at(mut img, off, r_offset)
+    w64_put_u64_at(mut img, off + 8u64, (r_sym.to_u64() << 32u64) | r_type.to_u64())
+    w64_put_u64_at(mut img, off + 16u64, r_addend.to_u64())
+}
+
+// Builds a self-contained, valid ELF64 x86_64 ET_DYN shared library in pure Blood bytes.
+// Exports:
+//   - JNI_OnLoad (0x0300): uses 9-byte `%fs:0x28` canary prologue/epilogue, calls GetEnv/FindClass/RegisterNatives, returns JNI_VERSION_1_6 (65542)
+//   - nativeWin64Add (0x0200): SysV (a, b, c) -> a + b + c
+//   - nativeWin64Spawn (0x0220): spawns pthread_create(worker) + pthread_join -> 42 (triggers Mode B escalation)
+pub fn win64_build_synthetic_elf64_fixture() -> Vec<u8> {
+    let img: Vec<u8> = Vec.with_capacity(8192u64)
+    let zi: u64 = 0u64
+    while zi < 8192u64 {
+        img.push(0u8)
+        zi += 1u64
+    }
+
+    // Elf64_Ehdr (64B)
+    img[0] = 0x7Fu8; img[1] = 0x45u8; img[2] = 0x4Cu8; img[3] = 0x46u8
+    img[4] = 2u8; img[5] = 1u8; img[6] = 1u8
+    w64_put_u16_at(mut img, 16u64, ET_DYN)
+    w64_put_u16_at(mut img, 18u64, EM_X86_64)
+    w64_put_u32_at(mut img, 20u64, 1u32)
+    w64_put_u64_at(mut img, 24u64, 0x0300u64)
+    w64_put_u64_at(mut img, 32u64, 64u64)     // e_phoff
+    w64_put_u16_at(mut img, 52u64, 64u16)     // e_ehsize
+    w64_put_u16_at(mut img, 54u64, 56u16)     // e_phentsize
+    w64_put_u16_at(mut img, 56u64, 3u16)      // e_phnum
+    w64_put_u16_at(mut img, 58u64, 64u16)     // e_shentsize
+
+    // Program headers
+    w64_put_phdr(mut img, 64u64, PT_LOAD, PF_R | PF_X, 0x0000u64, 0x0000u64, 0x1000u64, 0x1000u64, 0x1000u64)
+    w64_put_phdr(mut img, 120u64, PT_LOAD, PF_R | PF_W, 0x1000u64, 0x1000u64, 0x1000u64, 0x1000u64, 0x1000u64)
+    w64_put_phdr(mut img, 176u64, PT_DYNAMIC, PF_R | PF_W, 0x1100u64, 0x1100u64, 0x0100u64, 0x0100u64, 8u64)
+
+    // 0x0200: nativeWin64Add(rdi, rsi, rdx) -> rax = rdi + rsi + rdx
+    w64_put_bytes(mut img, 0x0200u64, [0x48u8, 0x89u8, 0xF8u8, 0x48u8, 0x01u8, 0xF0u8, 0x48u8, 0x01u8, 0xD0u8, 0xC3u8])
+
+    // 0x0220: nativeWin64Spawn() -> pthread_create(&th, 0, worker, &out); pthread_join(th, 0); return out (42)
+    let spawn: Vec<u8> = [0x48u8, 0x83u8, 0xECu8, 0x18u8] // sub rsp, 24 (0x220..0x224)
+    spawn.push(0x48u8); spawn.push(0xC7u8); spawn.push(0x44u8); spawn.push(0x24u8); spawn.push(0x08u8); w64_push_u32(mut spawn, 0u32) // mov qword [rsp+8], 0 (0x224..0x22D)
+    spawn.push(0x48u8); spawn.push(0x89u8); spawn.push(0xE7u8) // mov rdi, rsp (0x22D..0x230)
+    spawn.push(0x31u8); spawn.push(0xF6u8)                     // xor esi, esi (0x230..0x232)
+    spawn.push(0x48u8); spawn.push(0x8Du8); spawn.push(0x15u8); w64_push_rel32(mut spawn, 0x0280i64 - 0x0239i64) // lea rdx, [rip+worker] (0x232..0x239)
+    spawn.push(0x48u8); spawn.push(0x8Du8); spawn.push(0x4Cu8); spawn.push(0x24u8); spawn.push(0x08u8) // lea rcx, [rsp+8] (0x239..0x23E)
+    spawn.push(0xFFu8); spawn.push(0x15u8); w64_push_rel32(mut spawn, 0x1010i64 - 0x0244i64) // call [GOT pthread_create] (0x23E..0x244)
+    spawn.push(0x85u8); spawn.push(0xC0u8)                     // test eax, eax (0x244..0x246)
+    spawn.push(0x75u8); spawn.push(0x16u8)                     // jne .fail (0x25E - 0x248 = 0x16) (0x246..0x248)
+    spawn.push(0x48u8); spawn.push(0x8Bu8); spawn.push(0x3Cu8); spawn.push(0x24u8) // mov rdi, [rsp] (0x248..0x24C)
+    spawn.push(0x31u8); spawn.push(0xF6u8)                     // xor esi, esi (0x24C..0x24E)
+    spawn.push(0xFFu8); spawn.push(0x15u8); w64_push_rel32(mut spawn, 0x1018i64 - 0x0254i64) // call [GOT pthread_join] (0x24E..0x254)
+    spawn.push(0x48u8); spawn.push(0x8Bu8); spawn.push(0x44u8); spawn.push(0x24u8); spawn.push(0x08u8) // mov rax, [rsp+8] (0x254..0x259)
+    spawn.push(0x48u8); spawn.push(0x83u8); spawn.push(0xC4u8); spawn.push(0x18u8); spawn.push(0xC3u8) // add rsp, 24; ret (0x259..0x25E)
+    spawn.push(0xB8u8); w64_push_u32(mut spawn, 0xFFFFFFFFu32) // .fail: mov eax, -1 (0x25E..0x263)
+    spawn.push(0x48u8); spawn.push(0x83u8); spawn.push(0xC4u8); spawn.push(0x18u8); spawn.push(0xC3u8) // add rsp, 24; ret (0x263..0x268)
+    w64_put_bytes(mut img, 0x0220u64, spawn)
+
+    // 0x0280: worker(rdi=out_ptr) -> *out_ptr = 42; return NULL
+    w64_put_bytes(mut img, 0x0280u64, [0x48u8, 0xC7u8, 0x07u8, 0x2Au8, 0x00u8, 0x00u8, 0x00u8, 0x31u8, 0xC0u8, 0xC3u8])
+
+    // 0x0300: JNI_OnLoad(rdi=vm, rsi=reserved)
+    let onl: Vec<u8> = [0x48u8, 0x83u8, 0xECu8, 0x28u8] // sub rsp, 40 (aligned: entry 8 -> 0) (0x300..0x304)
+    // 9-byte %fs:0x28 stack canary load -> [rsp+24] (0x304..0x30D)
+    onl.push(0x64u8); onl.push(0x48u8); onl.push(0x8Bu8); onl.push(0x04u8); onl.push(0x25u8); w64_push_u32(mut onl, 0x28u32)
+    onl.push(0x48u8); onl.push(0x89u8); onl.push(0x44u8); onl.push(0x24u8); onl.push(0x18u8) // mov [rsp+24], rax (0x30D..0x312)
+    onl.push(0x48u8); onl.push(0x8Bu8); onl.push(0x07u8) // mov rax, [rdi] (0x312..0x315)
+    onl.push(0x48u8); onl.push(0x89u8); onl.push(0xE6u8) // mov rsi, rsp (&env) (0x315..0x318)
+    onl.push(0xBAu8); w64_push_u32(mut onl, 0x00010006u32) // mov edx, JNI_VERSION_1_6 (0x318..0x31D)
+    onl.push(0xFFu8); onl.push(0x50u8); onl.push(0x30u8) // call [rax+0x30] GetEnv (0x31D..0x320)
+    onl.push(0x85u8); onl.push(0xC0u8) // test eax, eax (0x320..0x322)
+    onl.push(0x75u8); onl.push(0x41u8) // jne .err (0x365 - 0x324 = 0x41) (0x322..0x324)
+    onl.push(0x48u8); onl.push(0x8Bu8); onl.push(0x3Cu8); onl.push(0x24u8) // mov rdi, [rsp] (env) (0x324..0x328)
+    onl.push(0x48u8); onl.push(0x8Bu8); onl.push(0x07u8) // mov rax, [rdi] (0x328..0x32B)
+    onl.push(0x48u8); onl.push(0x8Du8); onl.push(0x35u8); w64_push_rel32(mut onl, 0x0400i64 - 0x0332i64) // lea rsi, [rip+"Win64Fixture"] (0x32B..0x332)
+    onl.push(0xFFu8); onl.push(0x50u8); onl.push(0x30u8) // call [rax+0x30] FindClass (0x332..0x335)
+    onl.push(0x48u8); onl.push(0x89u8); onl.push(0xC6u8) // mov rsi, rax (cls) (0x335..0x338)
+    onl.push(0x48u8); onl.push(0x8Bu8); onl.push(0x3Cu8); onl.push(0x24u8) // mov rdi, [rsp] (env) (0x338..0x33C)
+    onl.push(0x48u8); onl.push(0x8Bu8); onl.push(0x07u8) // mov rax, [rdi] (0x33C..0x33F)
+    onl.push(0x48u8); onl.push(0x8Du8); onl.push(0x15u8); w64_push_rel32(mut onl, 0x1040i64 - 0x0346i64) // lea rdx, [rip+g_methods] (0x33F..0x346)
+    onl.push(0xB9u8); w64_push_u32(mut onl, 1u32) // mov ecx, 1 (0x346..0x34B)
+    onl.push(0xFFu8); onl.push(0x90u8); w64_push_u32(mut onl, 0x06B8u32) // call [rax+0x6B8] RegisterNatives (0x34B..0x351)
+    onl.push(0x85u8); onl.push(0xC0u8) // test eax, eax (0x351..0x353)
+    onl.push(0x75u8); onl.push(0x10u8) // jne .err (0x365 - 0x355 = 0x10) (0x353..0x355)
+    // 9-byte %fs:0x28 stack canary check (0x355..0x35E)
+    onl.push(0x48u8); onl.push(0x8Bu8); onl.push(0x44u8); onl.push(0x24u8); onl.push(0x18u8) // mov rax, [rsp+24] (0x355..0x35A)
+    onl.push(0x64u8); onl.push(0x48u8); onl.push(0x3Bu8); onl.push(0x04u8); onl.push(0x25u8); w64_push_u32(mut onl, 0x28u32) // cmp rax, fs:0x28 (0x35A..0x363)
+    onl.push(0x75u8); onl.push(0x0Au8) // jne .err (shift updated below)
+    onl.push(0xB8u8); w64_push_u32(mut onl, 0x00010006u32) // mov eax, 0x10006
+    onl.push(0x48u8); onl.push(0x83u8); onl.push(0xC4u8); onl.push(0x28u8); onl.push(0xC3u8) // add rsp, 40; ret
+    onl.push(0xB8u8); w64_push_u32(mut onl, 0xFFFFFFFFu32) // .err: mov eax, -1
+    onl.push(0x48u8); onl.push(0x83u8); onl.push(0xC4u8); onl.push(0x28u8); onl.push(0xC3u8) // add rsp, 40; ret
+    // Fix exact jne .err displacements:
+    //   0x322..0x324 -> .err at 0x300 + 0x6F = 0x36F -> disp = 0x4B
+    //   0x353..0x355 -> .err at 0x36F -> disp = 0x1A
+    //   0x363..0x365 -> .err at 0x36F -> disp = 0x0A
+    onl[0x23] = 0x4Bu8
+    onl[0x54] = 0x1Au8
+    onl[0x64] = 0x0Au8
+    w64_put_bytes(mut img, 0x0300u64, onl)
+
+    // 0x0400: strings used by JNI_OnLoad and g_methods
+    w64_put_cstr(mut img, 0x0400u64, "Win64Fixture")
+    w64_put_cstr(mut img, 0x0420u64, "nativeWin64Add")
+    w64_put_cstr(mut img, 0x0440u64, "(JJJ)J")
+
+    // 0x1100: DT_DYNAMIC (12 entries x 16B)
+    w64_put_dyn(mut img, 0x1100u64, DT_NEEDED, 1u64)        // "libc.so"
+    w64_put_dyn(mut img, 0x1110u64, DT_SONAME, 80u64)       // "libwin64fixture.so"
+    w64_put_dyn(mut img, 0x1120u64, DT_STRTAB, 0x1200u64)
+    w64_put_dyn(mut img, 0x1130u64, DT_STRSZ, 128u64)
+    w64_put_dyn(mut img, 0x1140u64, DT_SYMTAB, 0x1300u64)
+    w64_put_dyn(mut img, 0x1150u64, DT_SYMENT, 24u64)
+    w64_put_dyn(mut img, 0x1160u64, DT_HASH, 0x1400u64)
+    w64_put_dyn(mut img, 0x1170u64, DT_RELA, 0x1440u64)
+    w64_put_dyn(mut img, 0x1180u64, DT_RELASZ, 72u64)       // 3 * 24
+    w64_put_dyn(mut img, 0x1190u64, DT_RELAENT, 24u64)
+    w64_put_dyn(mut img, 0x11A0u64, DT_JMPREL, 0x14A0u64)
+    w64_put_dyn(mut img, 0x11B0u64, DT_PLTRELSZ, 48u64)     // 2 * 24
+    w64_put_dyn(mut img, 0x11C0u64, DT_NULL, 0u64)
+
+    // 0x1200: DT_STRTAB (verify exact offsets!)
+    //   0: ""
+    //   1: "libc.so" (len 7 + 1 = 8 -> next 9)
+    //   9: "pthread_create" (len 14 + 1 = 15 -> next 24)
+    //  24: "pthread_join" (len 12 + 1 = 13 -> next 37)
+    //  37: "JNI_OnLoad" (len 10 + 1 = 11 -> next 48)
+    //  48: "nativeWin64Add" (len 14 + 1 = 15 -> next 63)
+    //  63: "nativeWin64Spawn" (len 16 + 1 = 17 -> next 80)
+    //  80: "libwin64fixture.so"
+    w64_put_dyn(mut img, 0x1110u64, DT_SONAME, 80u64)
+    w64_put_cstr(mut img, 0x1201u64, "libc.so")
+    w64_put_cstr(mut img, 0x1209u64, "pthread_create")
+    w64_put_cstr(mut img, 0x1218u64, "pthread_join")
+    w64_put_cstr(mut img, 0x1225u64, "JNI_OnLoad")
+    w64_put_cstr(mut img, 0x1230u64, "nativeWin64Add")
+    w64_put_cstr(mut img, 0x123Fu64, "nativeWin64Spawn")
+    w64_put_cstr(mut img, 0x1250u64, "libwin64fixture.so")
+
+    // 0x1300: DT_SYMTAB (6 x 24B)
+    w64_put_sym(mut img, 0x1300u64, 0u32, 0u8, SHN_UNDEF, 0u64, 0u64)
+    w64_put_sym(mut img, 0x1318u64, 9u32, 0x12u8, SHN_UNDEF, 0u64, 0u64)        // pthread_create
+    w64_put_sym(mut img, 0x1330u64, 24u32, 0x12u8, SHN_UNDEF, 0u64, 0u64)       // pthread_join
+    w64_put_sym(mut img, 0x1348u64, 37u32, 0x12u8, 1u16, 0x0300u64, 128u64)     // JNI_OnLoad
+    w64_put_sym(mut img, 0x1360u64, 48u32, 0x12u8, 1u16, 0x0200u64, 10u64)      // nativeWin64Add
+    w64_put_sym(mut img, 0x1378u64, 63u32, 0x12u8, 1u16, 0x0220u64, 72u64)      // nativeWin64Spawn
+
+    // 0x1400: DT_HASH (nbucket=1, nchain=6)
+    w64_put_u32_at(mut img, 0x1400u64, 1u32)
+    w64_put_u32_at(mut img, 0x1404u64, 6u32)
+
+    // 0x1440: DT_RELA (R_X86_64_RELATIVE for g_methods[0] at 0x1040)
+    w64_put_rela(mut img, 0x1440u64, 0x1040u64, 0u32, R_X86_64_RELATIVE, 0x0420i64)
+    w64_put_rela(mut img, 0x1458u64, 0x1048u64, 0u32, R_X86_64_RELATIVE, 0x0440i64)
+    w64_put_rela(mut img, 0x1470u64, 0x1050u64, 0u32, R_X86_64_RELATIVE, 0x0200i64)
+
+    // 0x14A0: DT_JMPREL (R_X86_64_JUMP_SLOT for pthread_create & pthread_join)
+    w64_put_rela(mut img, 0x14A0u64, 0x1010u64, 1u32, R_X86_64_JUMP_SLOT, 0i64)
+    w64_put_rela(mut img, 0x14B8u64, 0x1018u64, 2u32, R_X86_64_JUMP_SLOT, 0i64)
+
+    img
+}

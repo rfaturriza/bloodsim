@@ -311,3 +311,68 @@ test "Phase 3 binary SimFs, HAR 1.2 record/replay, fault injection, and Mode B e
     }
 }
 
+test "Phase 4 FlutterJNI and headless WebView DOM, SimNet, cookies, JS bridge, and rewind" {
+    provide { std.sys.MemFs() } {
+        let s = open_session("com.bloodsim.p4", 1700000000000000000u64)?
+        defer { close_session(move s) }
+        simnet_register_fixture(
+            mut s.sim_net,
+            "shop.local",
+            443,
+            "GET /checkout",
+            "HTTP/1.1 200 OK\r\n\r\n<html><head><title>Checkout</title></head><body><h1 id='hdr'>Total $42</h1><input id='note' placeholder='Note'/><button id='pay'>Pay</button></body></html>",
+            12u64,
+            0,
+        )
+
+        // FlutterJNI + TextureRegistry
+        let _ = handle_native_call(mut s, "Lio/flutter/embedding/engine/FlutterJNI;", "attachToNative", "V", [])?
+        let _ = handle_native_call(mut s, "Lio/flutter/embedding/engine/FlutterJNI;", "setVmServicePort", "VI", [vm_core.Val.Int(8181)])?
+        let _ = handle_native_call(mut s, "Lio/flutter/embedding/engine/FlutterJNI;", "updateSemanticsNode", "VLLLIIII", [
+            vm_core.Val.Ref(vm_core.alloc_string(mut s.vm.heap, "button")),
+            vm_core.Val.Ref(vm_core.alloc_string(mut s.vm.heap, "Increment")),
+            vm_core.Val.Ref(vm_core.alloc_string(mut s.vm.heap, "fl_inc")),
+            vm_core.Val.Int(16), vm_core.Val.Int(400), vm_core.Val.Int(200), vm_core.Val.Int(448),
+        ])?
+        assert s.flutter_active && s.flutter_vm_service_port == 8181u16
+        assert s.views.len() == 1u64 && s.views[0].source == "flutter"
+
+        // WebView CookieManager + SimNet interception + DOM + @JavascriptInterface
+        let _ = handle_native_call(mut s, "Landroid/webkit/CookieManager;", "setCookie", "VLL", [
+            vm_core.Val.Ref(vm_core.alloc_string(mut s.vm.heap, "shop.local")),
+            vm_core.Val.Ref(vm_core.alloc_string(mut s.vm.heap, "sid=abc123")),
+        ])?
+        let _ = handle_native_call(mut s, "Landroid/webkit/WebView;", "addJavascriptInterface", "VLL", [
+            vm_core.Val.Ref(vm_core.alloc_string(mut s.vm.heap, "NativeBridge")),
+            vm_core.Val.Ref(vm_core.alloc_string(mut s.vm.heap, "LWebViewDemoApp;")),
+        ])?
+        let _ = handle_native_call(mut s, "Landroid/webkit/WebView;", "loadUrl", "VL", [
+            vm_core.Val.Ref(vm_core.alloc_string(mut s.vm.heap, "https://shop.local/checkout")),
+        ])?
+        assert s.webview.active
+        assert s.webview.title == "Checkout"
+        assert s.webview.dom_nodes.len() == 3u64
+        assert s.vm.scheduler.clock.uptime_ns == 12u64 * vm_core.NS_PER_MS
+        assert s.render.external_layers.len() == 1u64
+
+        let cp0 = session_checkpoint_create(mut s, "after_load")?
+        let dig0 = session_state_digest(s)
+
+        let js_res = handle_native_call(mut s, "Landroid/webkit/WebView;", "evaluateJavascript", "LL", [
+            vm_core.Val.Ref(vm_core.alloc_string(mut s.vm.heap, "document.getElementById('hdr').textContent='Paid'")),
+        ])?
+        assert vm_core.get_string(s.vm.heap, vm_core.val_as_ref(js_res)) == "Paid"
+        let _ = handle_native_call(mut s, "Landroid/webkit/WebView;", "evaluateJavascript", "LL", [
+            vm_core.Val.Ref(vm_core.alloc_string(mut s.vm.heap, "window.NativeBridge.onDone('ok')")),
+        ])?
+        assert s.webview.js_logs.len() == 1u64
+        assert session_state_digest(s) != dig0
+
+        session_checkpoint_rewind(mut s, cp0)?
+        assert s.webview.js_logs.len() == 0u64
+        assert s.webview.dom_nodes[0].text == "Total $42"
+        assert session_state_digest(s) == dig0
+    }
+}
+
+

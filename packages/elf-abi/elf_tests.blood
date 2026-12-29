@@ -129,3 +129,40 @@ test "APK compat scanner builds valid JSON report" {
     let js = compat_report_json(rep)
     assert js.len() > 40u64
 }
+
+test "Win64 MS64<->SysV trampolines, %fs: TLS rewriter, DWARF guard, and synthetic ELF64" {
+    let m2s = win64_emit_ms64_to_sysv_trampoline(0x123456789ABCDEF0u64, 6u8)
+    assert m2s.len() > 160u64
+    assert m2s[0] == 0x55u8 && m2s[m2s.len() - 1u64] == 0xC3u8
+
+    let s2m = win64_emit_sysv_to_ms64_trampoline(0x00007FF700001000u64, 6u8)
+    assert s2m.len() > 32u64
+    assert s2m[0] == 0x55u8 && s2m[s2m.len() - 1u64] == 0xC3u8
+
+    let guard = win64_emit_seh_dwarf_guard(0x1000u64, 0x2000u64)
+    assert guard.len() > m2s.len()
+
+    // Test real 9-byte fs:0x28 canary + fs:0x0 TLS self-ptr + unrecognized fs: pattern
+    let code: Vec<u8> = [
+        0x64u8, 0x48u8, 0x8Bu8, 0x04u8, 0x25u8, 0x28u8, 0x00u8, 0x00u8, 0x00u8, // mov rax, fs:0x28
+        0x64u8, 0x48u8, 0x3Bu8, 0x04u8, 0x25u8, 0x28u8, 0x00u8, 0x00u8, 0x00u8, // cmp rax, fs:0x28
+        0x64u8, 0x48u8, 0x8Bu8, 0x3Cu8, 0x25u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, // mov rdi, fs:0x0
+        0x64u8, 0x48u8, 0x89u8, 0x04u8, 0x25u8, 0x10u8, 0x00u8, 0x00u8, 0x00u8, // unrecognized store fs:0x10
+    ]
+    let fs_rep = win64_scan_and_rewrite_fs_tls(mut code, 0x200u64, 0x2000u64)
+    assert fs_rep.patched_offsets.len() == 3u64
+    assert fs_rep.unrecognized_offsets.len() == 1u64
+    // Patched instructions convert to RIP-relative (modrm & 0xC7 == 0x05) + 66 90 NOP
+    assert (code[2] & 0xC7u8) == 0x05u8 && code[7] == 0x66u8 && code[8] == 0x90u8
+    assert (code[11] & 0xC7u8) == 0x05u8 && code[16] == 0x66u8 && code[17] == 0x90u8
+
+    let fix = win64_build_synthetic_elf64_fixture()
+    let img = parse_elf64_image(fix)?
+    assert img.header.e_machine == EM_X86_64
+    assert img.soname == "libwin64fixture.so"
+    assert img.relas.len() == 5u64
+    assert elf_find_export_vaddr(img, "JNI_OnLoad") is .Some(0x0300u64)
+    assert elf_find_export_vaddr(img, "nativeWin64Add") is .Some(0x0200u64)
+    assert elf_find_export_vaddr(img, "nativeWin64Spawn") is .Some(0x0220u64)
+    assert win32_bionic_mapping_table().len() >= 8u64
+}

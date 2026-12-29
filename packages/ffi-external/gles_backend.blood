@@ -1,0 +1,401 @@
+// Dynamic host EGL 1.5 + OpenGL ES 2.0 offscreen backend (`packages/ffi-external`).
+// Zero local C/asm files and zero new static link symbols in `package.blood` (ADR-0005).
+// Supports Mesa llvmpipe (`libEGL.so.1` + `libGLESv2.so.2`), ANGLE, and SwiftShader via `@indirect` dispatch.
+namespace ffi_external
+
+pub struct GlesRectLayer {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+    pub r: f32,
+    pub g: f32,
+    pub b: f32,
+    pub a: f32,
+}
+
+pub struct GlesProbeInfo {
+    pub available: bool,
+    pub egl_lib: str,
+    pub gles_lib: str,
+    pub egl_major: i32,
+    pub egl_minor: i32,
+    pub vendor: str,
+    pub renderer: str,
+    pub version: str,
+    pub gpu_mode: str,
+}
+
+pub extern service GlesDynLib {
+    // EGL 1.5 (@indirect)
+    @indirect fn egl_get_display(fp: u64, display_id: u64) -> u64
+    @indirect fn egl_initialize(fp: u64, dpy: u64, @ptr mut major: [u8], @ptr mut minor: [u8]) -> u32
+    @indirect fn egl_choose_config(fp: u64, dpy: u64, @ptr attribs: [u8], @ptr mut cfg_out: [u8], cfg_size: i32, @ptr mut num_cfg: [u8]) -> u32
+    @indirect fn egl_bind_api(fp: u64, api: u32) -> u32
+    @indirect fn egl_create_pbuffer_surface(fp: u64, dpy: u64, cfg: u64, @ptr attribs: [u8]) -> u64
+    @indirect fn egl_create_context(fp: u64, dpy: u64, cfg: u64, share_ctx: u64, @ptr attribs: [u8]) -> u64
+    @indirect fn egl_make_current(fp: u64, dpy: u64, draw: u64, read: u64, ctx: u64) -> u32
+    @indirect fn egl_swap_buffers(fp: u64, dpy: u64, surface: u64) -> u32
+    @indirect fn egl_destroy_context(fp: u64, dpy: u64, ctx: u64) -> u32
+    @indirect fn egl_destroy_surface(fp: u64, dpy: u64, surface: u64) -> u32
+    @indirect fn egl_terminate(fp: u64, dpy: u64) -> u32
+
+    // GLESv2 (@indirect)
+    @indirect fn gl_viewport(fp: u64, x: i32, y: i32, w: i32, h: i32)
+    @indirect fn gl_clear_color(fp: u64, r: f32, g: f32, b: f32, a: f32)
+    @indirect fn gl_clear(fp: u64, mask: u32)
+    @indirect fn gl_enable(fp: u64, cap: u32)
+    @indirect fn gl_disable(fp: u64, cap: u32)
+    @indirect fn gl_scissor(fp: u64, x: i32, y: i32, w: i32, h: i32)
+    @indirect fn gl_read_pixels(fp: u64, x: i32, y: i32, w: i32, h: i32, format: u32, px_type: u32, @ptr mut data: [u8])
+    @indirect fn gl_finish(fp: u64)
+    @indirect fn gl_get_string(fp: u64, name: u32) -> u64
+}
+
+const EGL_DEFAULT_DISPLAY: u64 = 0u64
+const EGL_TRUE_V: u32 = 1u32
+const EGL_SURFACE_TYPE: i32 = 0x3033
+const EGL_PBUFFER_BIT: i32 = 0x0001
+const EGL_RENDERABLE_TYPE: i32 = 0x3040
+const EGL_OPENGL_ES2_BIT: i32 = 0x0004
+const EGL_RED_SIZE: i32 = 0x3024
+const EGL_GREEN_SIZE: i32 = 0x3023
+const EGL_BLUE_SIZE: i32 = 0x3022
+const EGL_ALPHA_SIZE: i32 = 0x3021
+const EGL_WIDTH: i32 = 0x3057
+const EGL_HEIGHT: i32 = 0x3056
+const EGL_NONE: i32 = 0x3038
+const EGL_OPENGL_ES_API: u32 = 0x30A0u32
+const EGL_CONTEXT_CLIENT_VERSION: i32 = 0x3098
+
+const GL_COLOR_BUFFER_BIT: u32 = 0x4000u32
+const GL_SCISSOR_TEST: u32 = 0x0C11u32
+const GL_RGBA: u32 = 0x1908u32
+const GL_UNSIGNED_BYTE: u32 = 0x1401u32
+const GL_VENDOR: u32 = 0x1F00u32
+const GL_RENDERER: u32 = 0x1F01u32
+const GL_VERSION: u32 = 0x1F02u32
+
+fn gles_push_i32_le(mut out: Vec<u8>, v: i32) {
+    let u = v.to_u32()
+    out.push((u & 0xFFu32).to_u8())
+    out.push(((u >> 8u32) & 0xFFu32).to_u8())
+    out.push(((u >> 16u32) & 0xFFu32).to_u8())
+    out.push(((u >> 24u32) & 0xFFu32).to_u8())
+}
+
+fn gles_read_i32_le(b: [u8]) -> i32 {
+    if b.len() < 4u64 { return 0 }
+    (b[0].to_u32()
+        | (b[1].to_u32() << 8u32)
+        | (b[2].to_u32() << 16u32)
+        | (b[3].to_u32() << 24u32)).to_i32()
+}
+
+fn gles_read_u64_le(b: [u8]) -> u64 {
+    if b.len() < 8u64 { return 0u64 }
+    let acc: u64 = 0u64
+    let i: u64 = 0u64
+    while i < 8u64 {
+        acc = acc | (b[i].to_u64() << (i * 8u64))
+        i += 1u64
+    }
+    acc
+}
+
+fn gles_candidates(egl_override: str, gles_override: str, gpu_mode: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = Vec.new()
+    if egl_override.len() > 0u64 && gles_override.len() > 0u64 {
+        out.push((egl_override.clone(), gles_override.clone()))
+        return out
+    }
+    if std.os.target() is .MacOs {
+        if gpu_mode == "swiftshader" {
+            out.push(("libvk_swiftshader.dylib", "libGLESv2.dylib"))
+        }
+        out.push(("libEGL.dylib", "libGLESv2.dylib"))
+        out.push(("/opt/homebrew/lib/libEGL.dylib", "/opt/homebrew/lib/libGLESv2.dylib"))
+    } else if std.os.target() is .Windows {
+        out.push(("libEGL.dll", "libGLESv2.dll"))
+    } else {
+        if gpu_mode == "swiftshader" {
+            out.push(("libEGL.so.1", "libGLESv2.so.2"))
+        } else {
+            out.push(("libEGL.so.1", "libGLESv2.so.2"))
+            out.push(("libEGL.so", "libGLESv2.so"))
+        }
+    }
+    out
+}
+
+fn gles_unavailable(gpu_mode: str) -> GlesProbeInfo {
+    GlesProbeInfo {
+        available: false,
+        egl_lib: "",
+        gles_lib: "",
+        egl_major: 0,
+        egl_minor: 0,
+        vendor: "",
+        renderer: "software-fallback",
+        version: "",
+        gpu_mode: gpu_mode.clone(),
+    }
+}
+
+pub fn gles_probe(
+    egl_override: str,
+    gles_override: str,
+    gpu_mode_in: str,
+) -> GlesProbeInfo needs { CApiDynLib, GlesDynLib, PosixExec, WinExec } {
+    let gpu_mode = if gpu_mode_in.len() > 0u64 { gpu_mode_in.clone() } else { "auto" }
+    let cands = gles_candidates(egl_override, gles_override, gpu_mode)
+    let i: u64 = 0u64
+    while i < cands.len() {
+        let (egl_name, gles_name) = cands[i]
+        let h_egl = dyn_open_path(egl_name)
+        let h_gles = dyn_open_path(gles_name)
+        if h_egl == 0u64 || h_gles == 0u64 {
+            if h_egl != 0u64 { dyn_close(h_egl) }
+            if h_gles != 0u64 { dyn_close(h_gles) }
+            i += 1u64
+            continue
+        }
+        let fp_get_dpy = dyn_sym(h_egl, c"eglGetDisplay")
+        let fp_init = dyn_sym(h_egl, c"eglInitialize")
+        let fp_choose = dyn_sym(h_egl, c"eglChooseConfig")
+        let fp_bind = dyn_sym(h_egl, c"eglBindAPI")
+        let fp_pbuf = dyn_sym(h_egl, c"eglCreatePbufferSurface")
+        let fp_ctx = dyn_sym(h_egl, c"eglCreateContext")
+        let fp_mkcur = dyn_sym(h_egl, c"eglMakeCurrent")
+        let fp_dctx = dyn_sym(h_egl, c"eglDestroyContext")
+        let fp_dsurf = dyn_sym(h_egl, c"eglDestroySurface")
+        let fp_term = dyn_sym(h_egl, c"eglTerminate")
+        let fp_glstr = dyn_sym(h_gles, c"glGetString")
+
+        if fp_get_dpy != 0u64 && fp_init != 0u64 && fp_choose != 0u64 && fp_bind != 0u64
+            && fp_pbuf != 0u64 && fp_ctx != 0u64 && fp_mkcur != 0u64 && fp_term != 0u64
+        {
+            let dpy = GlesDynLib.egl_get_display(fp_get_dpy, EGL_DEFAULT_DISPLAY)
+            let maj_b: Vec<u8> = [0u8, 0u8, 0u8, 0u8]
+            let min_b: Vec<u8> = [0u8, 0u8, 0u8, 0u8]
+            if dpy != 0u64 && GlesDynLib.egl_initialize(fp_init, dpy, mut maj_b, mut min_b) == EGL_TRUE_V {
+                let maj = gles_read_i32_le(maj_b)
+                let min = gles_read_i32_le(min_b)
+                let _ = GlesDynLib.egl_bind_api(fp_bind, EGL_OPENGL_ES_API)
+                let cfg_attr: Vec<u8> = Vec.new()
+                gles_push_i32_le(mut cfg_attr, EGL_SURFACE_TYPE); gles_push_i32_le(mut cfg_attr, EGL_PBUFFER_BIT)
+                gles_push_i32_le(mut cfg_attr, EGL_RENDERABLE_TYPE); gles_push_i32_le(mut cfg_attr, EGL_OPENGL_ES2_BIT)
+                gles_push_i32_le(mut cfg_attr, EGL_RED_SIZE); gles_push_i32_le(mut cfg_attr, 8)
+                gles_push_i32_le(mut cfg_attr, EGL_GREEN_SIZE); gles_push_i32_le(mut cfg_attr, 8)
+                gles_push_i32_le(mut cfg_attr, EGL_BLUE_SIZE); gles_push_i32_le(mut cfg_attr, 8)
+                gles_push_i32_le(mut cfg_attr, EGL_ALPHA_SIZE); gles_push_i32_le(mut cfg_attr, 8)
+                gles_push_i32_le(mut cfg_attr, EGL_NONE)
+                let cfg_out: Vec<u8> = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+                let num_cfg: Vec<u8> = [0u8, 0u8, 0u8, 0u8]
+                let ok_cfg = GlesDynLib.egl_choose_config(fp_choose, dpy, cfg_attr, mut cfg_out, 1, mut num_cfg)
+                let vendor = ""
+                let renderer = "egl-initialized"
+                let version = ""
+                if ok_cfg == EGL_TRUE_V && gles_read_i32_le(num_cfg) > 0 {
+                    let cfg = gles_read_u64_le(cfg_out)
+                    let pb_attr: Vec<u8> = Vec.new()
+                    gles_push_i32_le(mut pb_attr, EGL_WIDTH); gles_push_i32_le(mut pb_attr, 4)
+                    gles_push_i32_le(mut pb_attr, EGL_HEIGHT); gles_push_i32_le(mut pb_attr, 4)
+                    gles_push_i32_le(mut pb_attr, EGL_NONE)
+                    let surf = GlesDynLib.egl_create_pbuffer_surface(fp_pbuf, dpy, cfg, pb_attr)
+                    let ctx_attr: Vec<u8> = Vec.new()
+                    gles_push_i32_le(mut ctx_attr, EGL_CONTEXT_CLIENT_VERSION); gles_push_i32_le(mut ctx_attr, 2)
+                    gles_push_i32_le(mut ctx_attr, EGL_NONE)
+                    let ctx = GlesDynLib.egl_create_context(fp_ctx, dpy, cfg, 0u64, ctx_attr)
+                    if surf != 0u64 && ctx != 0u64 {
+                        if GlesDynLib.egl_make_current(fp_mkcur, dpy, surf, surf, ctx) == EGL_TRUE_V && fp_glstr != 0u64 {
+                            vendor = exec_read_cstr_from_addr(GlesDynLib.gl_get_string(fp_glstr, GL_VENDOR), 128u64)
+                            renderer = exec_read_cstr_from_addr(GlesDynLib.gl_get_string(fp_glstr, GL_RENDERER), 128u64)
+                            version = exec_read_cstr_from_addr(GlesDynLib.gl_get_string(fp_glstr, GL_VERSION), 128u64)
+                        }
+                        let _ = GlesDynLib.egl_make_current(fp_mkcur, dpy, 0u64, 0u64, 0u64)
+                    }
+                    if ctx != 0u64 && fp_dctx != 0u64 { let _ = GlesDynLib.egl_destroy_context(fp_dctx, dpy, ctx) }
+                    if surf != 0u64 && fp_dsurf != 0u64 { let _ = GlesDynLib.egl_destroy_surface(fp_dsurf, dpy, surf) }
+                }
+                let _ = GlesDynLib.egl_terminate(fp_term, dpy)
+                dyn_close(h_gles)
+                dyn_close(h_egl)
+                return GlesProbeInfo {
+                    available: true,
+                    egl_lib: egl_name.clone(),
+                    gles_lib: gles_name.clone(),
+                    egl_major: maj,
+                    egl_minor: min,
+                    vendor: vendor,
+                    renderer: renderer,
+                    version: version,
+                    gpu_mode: gpu_mode,
+                }
+            }
+        }
+        dyn_close(h_gles)
+        dyn_close(h_egl)
+        i += 1u64
+    }
+    gles_unavailable(gpu_mode)
+}
+
+// Renders clear color + scissored rect layers on host EGL/GLESv2 Pbuffer and returns top-left RGBA8888.
+pub fn gles_render_offscreen(
+    egl_override: str,
+    gles_override: str,
+    gpu_mode_in: str,
+    width: u32,
+    height: u32,
+    clear_r: f32,
+    clear_g: f32,
+    clear_b: f32,
+    clear_a: f32,
+    layers: [GlesRectLayer],
+) -> Option<Vec<u8>> needs { CApiDynLib, GlesDynLib } {
+    if width == 0u32 || height == 0u32 {
+        return Option.None
+    }
+    let gpu_mode = if gpu_mode_in.len() > 0u64 { gpu_mode_in.clone() } else { "auto" }
+    let cands = gles_candidates(egl_override, gles_override, gpu_mode)
+    let ci: u64 = 0u64
+    while ci < cands.len() {
+        let (egl_name, gles_name) = cands[ci]
+        let h_egl = dyn_open_path(egl_name)
+        let h_gles = dyn_open_path(gles_name)
+        if h_egl == 0u64 || h_gles == 0u64 {
+            if h_egl != 0u64 { dyn_close(h_egl) }
+            if h_gles != 0u64 { dyn_close(h_gles) }
+            ci += 1u64
+            continue
+        }
+        let fp_get_dpy = dyn_sym(h_egl, c"eglGetDisplay")
+        let fp_init = dyn_sym(h_egl, c"eglInitialize")
+        let fp_choose = dyn_sym(h_egl, c"eglChooseConfig")
+        let fp_bind = dyn_sym(h_egl, c"eglBindAPI")
+        let fp_pbuf = dyn_sym(h_egl, c"eglCreatePbufferSurface")
+        let fp_ctx = dyn_sym(h_egl, c"eglCreateContext")
+        let fp_mkcur = dyn_sym(h_egl, c"eglMakeCurrent")
+        let fp_swap = dyn_sym(h_egl, c"eglSwapBuffers")
+        let fp_dctx = dyn_sym(h_egl, c"eglDestroyContext")
+        let fp_dsurf = dyn_sym(h_egl, c"eglDestroySurface")
+        let fp_term = dyn_sym(h_egl, c"eglTerminate")
+
+        let fp_vp = dyn_sym(h_gles, c"glViewport")
+        let fp_cc = dyn_sym(h_gles, c"glClearColor")
+        let fp_clr = dyn_sym(h_gles, c"glClear")
+        let fp_en = dyn_sym(h_gles, c"glEnable")
+        let fp_dis = dyn_sym(h_gles, c"glDisable")
+        let fp_sc = dyn_sym(h_gles, c"glScissor")
+        let fp_rp = dyn_sym(h_gles, c"glReadPixels")
+        let fp_fin = dyn_sym(h_gles, c"glFinish")
+
+        if fp_get_dpy == 0u64 || fp_init == 0u64 || fp_choose == 0u64 || fp_bind == 0u64
+            || fp_pbuf == 0u64 || fp_ctx == 0u64 || fp_mkcur == 0u64 || fp_term == 0u64
+            || fp_vp == 0u64 || fp_cc == 0u64 || fp_clr == 0u64 || fp_rp == 0u64
+        {
+            dyn_close(h_gles)
+            dyn_close(h_egl)
+            ci += 1u64
+            continue
+        }
+
+        let dpy = GlesDynLib.egl_get_display(fp_get_dpy, EGL_DEFAULT_DISPLAY)
+        let maj_b: Vec<u8> = [0u8, 0u8, 0u8, 0u8]
+        let min_b: Vec<u8> = [0u8, 0u8, 0u8, 0u8]
+        if dpy == 0u64 || GlesDynLib.egl_initialize(fp_init, dpy, mut maj_b, mut min_b) != EGL_TRUE_V {
+            dyn_close(h_gles)
+            dyn_close(h_egl)
+            ci += 1u64
+            continue
+        }
+        let _ = GlesDynLib.egl_bind_api(fp_bind, EGL_OPENGL_ES_API)
+        let cfg_attr: Vec<u8> = Vec.new()
+        gles_push_i32_le(mut cfg_attr, EGL_SURFACE_TYPE); gles_push_i32_le(mut cfg_attr, EGL_PBUFFER_BIT)
+        gles_push_i32_le(mut cfg_attr, EGL_RENDERABLE_TYPE); gles_push_i32_le(mut cfg_attr, EGL_OPENGL_ES2_BIT)
+        gles_push_i32_le(mut cfg_attr, EGL_RED_SIZE); gles_push_i32_le(mut cfg_attr, 8)
+        gles_push_i32_le(mut cfg_attr, EGL_GREEN_SIZE); gles_push_i32_le(mut cfg_attr, 8)
+        gles_push_i32_le(mut cfg_attr, EGL_BLUE_SIZE); gles_push_i32_le(mut cfg_attr, 8)
+        gles_push_i32_le(mut cfg_attr, EGL_ALPHA_SIZE); gles_push_i32_le(mut cfg_attr, 8)
+        gles_push_i32_le(mut cfg_attr, EGL_NONE)
+        let cfg_out: Vec<u8> = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+        let num_cfg: Vec<u8> = [0u8, 0u8, 0u8, 0u8]
+        if GlesDynLib.egl_choose_config(fp_choose, dpy, cfg_attr, mut cfg_out, 1, mut num_cfg) != EGL_TRUE_V || gles_read_i32_le(num_cfg) <= 0 {
+            let _ = GlesDynLib.egl_terminate(fp_term, dpy)
+            dyn_close(h_gles)
+            dyn_close(h_egl)
+            ci += 1u64
+            continue
+        }
+        let cfg = gles_read_u64_le(cfg_out)
+        let pb_attr: Vec<u8> = Vec.new()
+        gles_push_i32_le(mut pb_attr, EGL_WIDTH); gles_push_i32_le(mut pb_attr, width.to_i32())
+        gles_push_i32_le(mut pb_attr, EGL_HEIGHT); gles_push_i32_le(mut pb_attr, height.to_i32())
+        gles_push_i32_le(mut pb_attr, EGL_NONE)
+        let surf = GlesDynLib.egl_create_pbuffer_surface(fp_pbuf, dpy, cfg, pb_attr)
+        let ctx_attr: Vec<u8> = Vec.new()
+        gles_push_i32_le(mut ctx_attr, EGL_CONTEXT_CLIENT_VERSION); gles_push_i32_le(mut ctx_attr, 2)
+        gles_push_i32_le(mut ctx_attr, EGL_NONE)
+        let ctx = GlesDynLib.egl_create_context(fp_ctx, dpy, cfg, 0u64, ctx_attr)
+        if surf == 0u64 || ctx == 0u64 || GlesDynLib.egl_make_current(fp_mkcur, dpy, surf, surf, ctx) != EGL_TRUE_V {
+            if ctx != 0u64 && fp_dctx != 0u64 { let _ = GlesDynLib.egl_destroy_context(fp_dctx, dpy, ctx) }
+            if surf != 0u64 && fp_dsurf != 0u64 { let _ = GlesDynLib.egl_destroy_surface(fp_dsurf, dpy, surf) }
+            let _ = GlesDynLib.egl_terminate(fp_term, dpy)
+            dyn_close(h_gles)
+            dyn_close(h_egl)
+            ci += 1u64
+            continue
+        }
+
+        GlesDynLib.gl_viewport(fp_vp, 0, 0, width.to_i32(), height.to_i32())
+        if fp_dis != 0u64 { GlesDynLib.gl_disable(fp_dis, GL_SCISSOR_TEST) }
+        GlesDynLib.gl_clear_color(fp_cc, clear_r, clear_g, clear_b, clear_a)
+        GlesDynLib.gl_clear(fp_clr, GL_COLOR_BUFFER_BIT)
+
+        if layers.len() > 0u64 && fp_en != 0u64 && fp_sc != 0u64 {
+            GlesDynLib.gl_enable(fp_en, GL_SCISSOR_TEST)
+            let li: u64 = 0u64
+            while li < layers.len() {
+                let ly = layers[li]
+                let gl_y = height.to_i32() - (ly.y + ly.h)
+                GlesDynLib.gl_scissor(fp_sc, ly.x, gl_y, ly.w, ly.h)
+                GlesDynLib.gl_clear_color(fp_cc, ly.r, ly.g, ly.b, ly.a)
+                GlesDynLib.gl_clear(fp_clr, GL_COLOR_BUFFER_BIT)
+                li += 1u64
+            }
+            if fp_dis != 0u64 { GlesDynLib.gl_disable(fp_dis, GL_SCISSOR_TEST) }
+        }
+        if fp_fin != 0u64 { GlesDynLib.gl_finish(fp_fin) }
+        if fp_swap != 0u64 { let _ = GlesDynLib.egl_swap_buffers(fp_swap, dpy, surf) }
+
+        let total = width.to_u64() * height.to_u64() * 4u64
+        let raw: Vec<u8> = Vec.with_capacity(total)
+        let zi: u64 = 0u64
+        while zi < total { raw.push(0u8); zi += 1u64 }
+        GlesDynLib.gl_read_pixels(fp_rp, 0, 0, width.to_i32(), height.to_i32(), GL_RGBA, GL_UNSIGNED_BYTE, mut raw)
+
+        let _ = GlesDynLib.egl_make_current(fp_mkcur, dpy, 0u64, 0u64, 0u64)
+        if fp_dctx != 0u64 { let _ = GlesDynLib.egl_destroy_context(fp_dctx, dpy, ctx) }
+        if fp_dsurf != 0u64 { let _ = GlesDynLib.egl_destroy_surface(fp_dsurf, dpy, surf) }
+        let _ = GlesDynLib.egl_terminate(fp_term, dpy)
+        dyn_close(h_gles)
+        dyn_close(h_egl)
+
+        // Flip GLES bottom-left origin to top-left RGBA8888 expected by PNG/BSIMFB01 compositor.
+        let stride = width.to_u64() * 4u64
+        let flipped: Vec<u8> = Vec.with_capacity(total)
+        let y: u64 = 0u64
+        while y < height.to_u64() {
+            let src_row = (height.to_u64() - 1u64 - y) * stride
+            let x: u64 = 0u64
+            while x < stride {
+                flipped.push(raw[src_row + x])
+                x += 1u64
+            }
+            y += 1u64
+        }
+        return Option.Some(flipped)
+    }
+    Option.None
+}

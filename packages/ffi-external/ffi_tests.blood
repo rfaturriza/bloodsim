@@ -166,3 +166,41 @@ test "ExecRegion RW->RX native execution, W^X guard, and BionicShimSlab" {
     }
 }
 
+test "Dynamic EGL/GLESv2 offscreen probe and pixel readback" {
+    provide { std.Unsafe } {
+        provide { PosixExec } {
+            provide { WinExec } {
+                provide { CApiDynLib } {
+                    provide { GlesDynLib } {
+                        let miss = gles_probe("/nonexistent/libEGL.so", "/nonexistent/libGLESv2.so", "auto")
+                        assert !miss.available
+                        assert miss.renderer == "software-fallback"
+
+                        let info = gles_probe("", "", "auto")
+                        if info.available {
+                            assert info.egl_major >= 1
+                            let layers: Vec<GlesRectLayer> = [
+                                GlesRectLayer { x: 8, y: 8, w: 16, h: 16, r: 1.0, g: 0.0, b: 0.0, a: 1.0 },
+                            ]
+                            match gles_render_offscreen("", "", "auto", 32u32, 32u32, 0.0, 0.5, 1.0, 1.0, layers) {
+                                .Some(rgba) => {
+                                    assert rgba.len() == 32u64 * 32u64 * 4u64
+                                    // Top-left (0,0) = clear color (0, ~128, 255, 255)
+                                    assert rgba[0] == 0u8 && rgba[1] >= 126u8 && rgba[1] <= 129u8 && rgba[2] == 255u8 && rgba[3] == 255u8
+                                    // Scissored rect at (12,12) = red (255, 0, 0, 255)
+                                    let off = (12u64 * 32u64 + 12u64) * 4u64
+                                    assert rgba[off] == 255u8 && rgba[off + 1u64] == 0u8 && rgba[off + 2u64] == 0u8 && rgba[off + 3u64] == 255u8
+                                },
+                                .None => assert false,
+                            }
+                        } else {
+                            assert true
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+

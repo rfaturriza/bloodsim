@@ -1,0 +1,94 @@
+// Dynamic host WebView offscreen probe (`packages/ffi-external`).
+// Probes optional host `webview-c` wrapper libraries (WKWebView on macOS, WebKitGTK on Linux,
+// WebView2 on Windows) via `@indirect` symbols with zero new static link dependencies (ADR-0005).
+// Falls back cleanly to `blood-dom-headless` pure-Blood DOM engine when absent.
+namespace ffi_external
+
+pub struct WebViewHostProbe {
+    pub host_wrapper_available: bool,
+    pub backend_name: str,
+    pub library_path: str,
+    pub os_family: str,
+    pub fallback_engine: str,
+}
+
+pub extern service WebViewDynLib {
+    @indirect fn wv_create(fp: u64, width: u32, height: u32) -> u64
+    @indirect fn wv_load_html(fp: u64, handle: u64, @ptr html: [u8], len: std.ffi.CSize) -> i32
+    @indirect fn wv_eval_js(fp: u64, handle: u64, @ptr script: [u8], @ptr mut out_buf: [u8], out_cap: std.ffi.CSize) -> i32
+    @indirect fn wv_capture_rgba(fp: u64, handle: u64, @ptr mut rgba_out: [u8], out_cap: std.ffi.CSize) -> i32
+    @indirect fn wv_destroy(fp: u64, handle: u64)
+}
+
+fn wv_candidates(override_path: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = Vec.new()
+    if override_path.len() > 0u64 {
+        let bname = if std.os.target() is .MacOs {
+            "wkwebview-c"
+        } else if std.os.target() is .Windows {
+            "webview2-c"
+        } else {
+            "webkitgtk-c"
+        }
+        out.push((bname, override_path.clone()))
+        return out
+    }
+    if std.os.target() is .MacOs {
+        out.push(("wkwebview-c", "libbloodsim_wkwebview.dylib"))
+        out.push(("wkwebview-c", "/opt/homebrew/lib/libbloodsim_wkwebview.dylib"))
+    } else if std.os.target() is .Windows {
+        out.push(("webview2-c", "bloodsim_webview2.dll"))
+        out.push(("webview2-c", "WebView2Loader.dll"))
+    } else {
+        out.push(("webkitgtk-c", "libbloodsim_webkitgtk.so"))
+        out.push(("webkitgtk-c", "libwebkit2gtk-4.1.so.0"))
+        out.push(("webkitgtk-c", "libwebkit2gtk-4.0.so.37"))
+    }
+    out
+}
+
+pub fn webview_probe_host(override_path: str) -> WebViewHostProbe needs { CApiDynLib } {
+    let os_fam = if std.os.target() is .MacOs {
+        "macos"
+    } else if std.os.target() is .Windows {
+        "windows"
+    } else {
+        "linux"
+    }
+    let cands = wv_candidates(override_path)
+    let i: u64 = 0u64
+    while i < cands.len() {
+        let (bname, path) = cands[i]
+        let h = dyn_open_path(path)
+        if h != 0u64 {
+            let has_wrapper = dyn_sym(h, c"bsim_wv_create") != 0u64
+                && dyn_sym(h, c"bsim_wv_load_html") != 0u64
+                && dyn_sym(h, c"bsim_wv_capture_rgba") != 0u64
+            dyn_close(h)
+            if has_wrapper {
+                return WebViewHostProbe {
+                    host_wrapper_available: true,
+                    backend_name: bname.clone(),
+                    library_path: path.clone(),
+                    os_family: os_fam,
+                    fallback_engine: "blood-dom-headless",
+                }
+            }
+            return WebViewHostProbe {
+                host_wrapper_available: false,
+                backend_name: "blood-dom-headless",
+                library_path: path.clone(),
+                os_family: os_fam,
+                fallback_engine: "blood-dom-headless",
+            }
+        }
+        i += 1u64
+    }
+    WebViewHostProbe {
+        host_wrapper_available: false,
+        backend_name: "blood-dom-headless",
+        library_path: "",
+        os_family: os_fam,
+        fallback_engine: "blood-dom-headless",
+    }
+}

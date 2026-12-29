@@ -40,6 +40,8 @@ pub struct RenderPipeline {
     pub rehydration_count: u64,
     pub commits: u64,
     pub dl_snapshots: Vec<DisplayList>,
+    pub external_layers: Vec<ExternalLayer>,
+    pub layer_snapshots: Vec<Vec<ExternalLayer>>,
 }
 
 pub fn new_render_pipeline(width: u32, height: u32) -> RenderPipeline {
@@ -56,7 +58,33 @@ pub fn new_render_pipeline(width: u32, height: u32) -> RenderPipeline {
         rehydration_count: 0u64,
         commits: 0u64,
         dl_snapshots: Vec.new(),
+        external_layers: Vec.new(),
+        layer_snapshots: Vec.new(),
     }
+}
+
+pub fn rp_set_external_layer(mut rp: RenderPipeline, layer: ExternalLayer) {
+    let i: u64 = 0u64
+    while i < rp.external_layers.len() {
+        if rp.external_layers[i].layer_id == layer.layer_id {
+            rp.external_layers[i] = clone_external_layer(layer)
+            return
+        }
+        i += 1u64
+    }
+    rp.external_layers.push(clone_external_layer(layer))
+}
+
+pub fn rp_clear_external_layers_by_source(mut rp: RenderPipeline, source: str) {
+    let kept: Vec<ExternalLayer> = Vec.new()
+    let i: u64 = 0u64
+    while i < rp.external_layers.len() {
+        if rp.external_layers[i].source != source {
+            kept.push(clone_external_layer(rp.external_layers[i]))
+        }
+        i += 1u64
+    }
+    rp.external_layers = kept
 }
 
 pub fn rp_resize(mut rp: RenderPipeline, width: u32, height: u32) {
@@ -76,6 +104,14 @@ pub fn rp_replace_pending_dl(mut rp: RenderPipeline, dl: DisplayList) {
     rp.pending_dl = clone_display_list(dl)
 }
 
+fn rp_rasterize_full(rp: RenderPipeline, overlay: Option<OverlayState>) -> Vec<u8> {
+    let rgba = rasterize_display_list(rp.committed_dl, rp.bitmaps, overlay)
+    if rp.external_layers.len() > 0u64 {
+        composite_external_layers(mut rgba, rp.committed_dl.width, rp.committed_dl.height, rp.external_layers)
+    }
+    rgba
+}
+
 pub fn rp_commit_frame(mut rp: RenderPipeline, overlay: Option<OverlayState>) {
     rp.commits += 1u64
     rp.pending_dl.width = rp.width
@@ -84,9 +120,9 @@ pub fn rp_commit_frame(mut rp: RenderPipeline, overlay: Option<OverlayState>) {
     rp.committed_dl = clone_display_list(rp.pending_dl)
     rp.pending_dl.commands.clear()
 
-    // In SemanticOnly, do ZERO pixel rasterization (ADR-0004)
+    // In SemanticOnly, do ZERO pixel rasterization or external layer compositing (ADR-0004)
     if rp.state == RenderState.LiveAttached {
-        rp.last_rgba = rasterize_display_list(rp.committed_dl, rp.bitmaps, overlay)
+        rp.last_rgba = rp_rasterize_full(rp, overlay)
         rp.rasterize_count += 1u64
     }
 }
@@ -97,7 +133,7 @@ pub fn rp_capture_screenshot_png(mut rp: RenderPipeline, overlay: Option<Overlay
         rp.state = RenderState.OnDemandScreenshot
         rp.rehydration_count += 1u64
     }
-    let rgba = rasterize_display_list(rp.committed_dl, rp.bitmaps, overlay)
+    let rgba = rp_rasterize_full(rp, overlay)
     rp.rasterize_count += 1u64
     let png = png_encode_rgba(rp.committed_dl.width, rp.committed_dl.height, rgba)
     rp.last_rgba = rgba
@@ -116,7 +152,7 @@ pub fn rp_attach_viewer(mut rp: RenderPipeline, overlay: Option<OverlayState>) -
     if was_detached {
         rp.rehydration_count += 1u64
     }
-    let rgba = rasterize_display_list(rp.committed_dl, rp.bitmaps, overlay)
+    let rgba = rp_rasterize_full(rp, overlay)
     rp.rasterize_count += 1u64
     rp.last_rgba = rgba
     rp.last_rgba.clone()
@@ -134,6 +170,7 @@ pub fn rp_detach_viewer(mut rp: RenderPipeline) {
 pub fn rp_checkpoint(mut rp: RenderPipeline) {
     let snap = clone_display_list(rp.committed_dl)
     rp.dl_snapshots.push(snap)
+    rp.layer_snapshots.push(clone_external_layers(rp.external_layers))
     bitmap_checkpoint(mut rp.bitmaps)
 }
 
@@ -143,12 +180,18 @@ pub fn rp_rewind(mut rp: RenderPipeline, idx: u64, overlay: Option<OverlayState>
         rp.width = rp.committed_dl.width
         rp.height = rp.committed_dl.height
         rp.pending_dl.commands.clear()
+        if idx < rp.layer_snapshots.len() {
+            rp.external_layers = clone_external_layers(rp.layer_snapshots[idx])
+            while rp.layer_snapshots.len() > idx + 1u64 {
+                try { let _ = rp.layer_snapshots.pop()? } catch { std.NotFound => {} }
+            }
+        }
         bitmap_rewind(mut rp.bitmaps, idx)
         while rp.dl_snapshots.len() > idx + 1u64 {
             try { let _ = rp.dl_snapshots.pop()? } catch { std.NotFound => {} }
         }
         if rp.state == RenderState.LiveAttached {
-            rp.last_rgba = rasterize_display_list(rp.committed_dl, rp.bitmaps, overlay)
+            rp.last_rgba = rp_rasterize_full(rp, overlay)
             rp.rasterize_count += 1u64
         }
     }

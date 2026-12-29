@@ -416,11 +416,24 @@ const OFF_JAVAVM_PTR: u64 = 0x30u64
 const OFF_JNIENV_PTR: u64 = 0x38u64
 const OFF_HOST_STRLEN_FP: u64 = 0x40u64
 const OFF_SYSPROP_COUNT: u64 = 0x48u64
+const OFF_WIN_CREATE_THREAD_FP: u64 = 0x50u64
+const OFF_WIN_WAIT_SINGLE_FP: u64 = 0x58u64
+const OFF_WIN_CLOSE_HANDLE_FP: u64 = 0x60u64
+const OFF_WIN_ACQUIRE_SRW_FP: u64 = 0x68u64
+const OFF_WIN_RELEASE_SRW_FP: u64 = 0x70u64
+const OFF_WIN_QPC_FP: u64 = 0x78u64
+const OFF_WIN_QPF_FP: u64 = 0x80u64
+const OFF_WIN_WAIT_ON_ADDR_FP: u64 = 0x88u64
+const OFF_WIN_WAKE_SINGLE_FP: u64 = 0x90u64
+const OFF_WIN_THREAD_THUNK_FP: u64 = 0x98u64
+const OFF_WIN_GUARD_FLAG: u64 = 0xA0u64
+const OFF_WIN_QPF_CACHE: u64 = 0xA8u64
 const OFF_JAVAVM_STRUCT: u64 = 0x100u64
 const OFF_JNIENV_STRUCT: u64 = 0x180u64
 const OFF_JAVAVM_VTABLE: u64 = 0x200u64
 const OFF_JNIENV_VTABLE: u64 = 0x400u64
 const OFF_REG_RING: u64 = 0x1000u64
+const OFF_WIN_THREAD_SLOTS: u64 = 0x1600u64
 const OFF_SDK_PROP_NAME: u64 = 0x1E00u64
 const OFF_BIONIC_SF: u64 = 0x2000u64
 
@@ -437,6 +450,54 @@ fn push_u64_le(mut out: Vec<u8>, v: u64) {
         out.push(((v >> (i * 8u64)) & 0xFFu64).to_u8())
         i += 1u64
     }
+}
+
+fn emit_x86_save_xmm6_15(mut out: Vec<u8>) {
+    let k: u32 = 0u32
+    while k < 10u32 {
+        let reg = 6u32 + k
+        out.push(0xF3u8)
+        if reg >= 8u32 { out.push(0x44u8) }
+        out.push(0x0Fu8)
+        out.push(0x7Fu8)
+        out.push((0x84u32 | ((reg & 7u32) << 3u32)).to_u8())
+        out.push(0x24u8)
+        push_u32_le(mut out, k * 16u32)
+        k += 1u32
+    }
+}
+
+fn emit_x86_restore_xmm6_15(mut out: Vec<u8>) {
+    let k: u32 = 0u32
+    while k < 10u32 {
+        let reg = 6u32 + k
+        out.push(0xF3u8)
+        if reg >= 8u32 { out.push(0x44u8) }
+        out.push(0x0Fu8)
+        out.push(0x6Fu8)
+        out.push((0x84u32 | ((reg & 7u32) << 3u32)).to_u8())
+        out.push(0x24u8)
+        push_u32_le(mut out, k * 16u32)
+        k += 1u32
+    }
+}
+
+// Emits a SysV AMD64 (rdi,rsi,rdx,rcx) -> MS64 (rcx,rdx,r8,r9) trampoline with 32B shadow space.
+fn emit_sysv_to_ms64_wrap(target_ms64: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(48u64)
+    out.push(0x55u8)                                                 // push rbp
+    out.push(0x48u8); out.push(0x89u8); out.push(0xE5u8)             // mov rbp, rsp
+    out.push(0x48u8); out.push(0x83u8); out.push(0xECu8); out.push(0x20u8) // sub rsp, 32 (16B aligned)
+    out.push(0x49u8); out.push(0x89u8); out.push(0xC9u8)             // mov r9, rcx
+    out.push(0x49u8); out.push(0x89u8); out.push(0xD0u8)             // mov r8, rdx
+    out.push(0x48u8); out.push(0x89u8); out.push(0xF2u8)             // mov rdx, rsi
+    out.push(0x48u8); out.push(0x89u8); out.push(0xF9u8)             // mov rcx, rdi
+    out.push(0x48u8); out.push(0xB8u8); push_u64_le(mut out, target_ms64)
+    out.push(0xFFu8); out.push(0xD0u8)                               // call rax
+    out.push(0x48u8); out.push(0x83u8); out.push(0xC4u8); out.push(0x20u8) // add rsp, 32
+    out.push(0x5Du8)                                                 // pop rbp
+    out.push(0xC3u8)                                                 // ret
+    out
 }
 
 fn emit_arm64_mov_imm64(mut out: Vec<u8>, rd: u32, val: u64) {
@@ -471,10 +532,17 @@ pub struct BionicShimSlab {
     priv state: ExecRegion,
     priv code: ExecRegion,
     priv host_libs: Vec<u64>,
+    priv win_wrapped_syms: Vec<(str, u64)>,
     pub stub_zero_fp: u64,
     pub stub_errno_fp: u64,
     pub stub_log_fp: u64,
     pub stub_pthread_create_fp: u64,
+    pub stub_pthread_join_fp: u64,
+    pub stub_mutex_lock_fp: u64,
+    pub stub_mutex_unlock_fp: u64,
+    pub stub_clock_gettime_fp: u64,
+    pub stub_wait_on_addr_fp: u64,
+    pub stub_wake_single_fp: u64,
     pub stub_getenv_fp: u64,
     pub stub_get_version_fp: u64,
     pub stub_find_class_fp: u64,
@@ -483,11 +551,30 @@ pub struct BionicShimSlab {
     pub stub_strlen_chk_fp: u64,
     pub stub_identity_ref_fp: u64,
     pub stub_bionic_sf_ptr: u64,
+    pub win_ms64_to_sysv_gate_fp: u64,
+    pub win_guard_flag_addr: u64,
+}
+
+fn lookup_win_sym_in_libs(libs: [u64], sym: str) -> u64 needs { CApiDynLib } {
+    if !(std.os.target() is .Windows) {
+        return 0u64
+    }
+    let buf = sym_c_bytes(sym)
+    defer keep_shim_bytes(buf)
+    let i: u64 = 0u64
+    while i < libs.len() {
+        let fp = CApiDynLib.get_proc_address_bytes(libs[i], buf)
+        if fp != 0u64 {
+            return fp
+        }
+        i += 1u64
+    }
+    0u64
 }
 
 fn lookup_host_sym_in_libs(libs: [u64], sym: str) -> u64 needs { CApiDynLib } {
     if std.os.target() is .Windows {
-        return 0u64
+        return lookup_win_sym_in_libs(libs, sym)
     }
     let buf = sym_c_bytes(sym)
     defer keep_shim_bytes(buf)
@@ -503,17 +590,29 @@ fn lookup_host_sym_in_libs(libs: [u64], sym: str) -> u64 needs { CApiDynLib } {
 }
 
 pub fn bionic_resolve_host_symbol(slab: BionicShimSlab, name: str) -> u64 needs { CApiDynLib } {
+    if std.os.target() is .Windows {
+        let i: u64 = 0u64
+        while i < slab.win_wrapped_syms.len() {
+            let (sname, fp) = slab.win_wrapped_syms[i]
+            if sname == name {
+                return fp
+            }
+            i += 1u64
+        }
+        return 0u64
+    }
     lookup_host_sym_in_libs(slab.host_libs, name)
 }
 
 pub fn bionic_shim_slab_new() -> BionicShimSlab needs { PosixExec, WinExec, DarwinJit, CApiDynLib } fails { ExecMemError } {
     let state = exec_region_alloc_rw(16384u64)?
     exec_region_zero(state, 0u64, 16384u64)?
-    let code = exec_region_alloc(16384u64)?
+    let code = exec_region_alloc(32768u64)?
     let sb = exec_region_base(state)
     let cb = exec_region_base(code)
 
     let host_libs: Vec<u64> = Vec.new()
+    let win_wrapped_syms: Vec<(str, u64)> = Vec.new()
     if std.os.target() is .MacOs {
         host_libs.push(RTLD_DEFAULT_DARWIN)
     } else if std.os.target() is .Linux {
@@ -524,18 +623,43 @@ pub fn bionic_shim_slab_new() -> BionicShimSlab needs { PosixExec, WinExec, Darw
         let h_pthread = CApiDynLib.dlopen_lit(c"libpthread.so.0", 1)
         if h_pthread != 0u64 { host_libs.push(h_pthread) }
         host_libs.push(0u64) // RTLD_DEFAULT on glibc = NULL
+    } else if std.os.target() is .Windows {
+        let k32_name = sym_c_bytes("kernel32.dll")
+        let h_k32 = CApiDynLib.load_library_a(k32_name)
+        keep_shim_bytes(k32_name)
+        if h_k32 != 0u64 { host_libs.push(h_k32) }
+        let syn_name = sym_c_bytes("api-ms-win-core-synch-l1-2-0.dll")
+        let h_syn = CApiDynLib.load_library_a(syn_name)
+        keep_shim_bytes(syn_name)
+        if h_syn != 0u64 { host_libs.push(h_syn) }
+        let crt_name = sym_c_bytes("ucrtbase.dll")
+        let h_crt = CApiDynLib.load_library_a(crt_name)
+        keep_shim_bytes(crt_name)
+        if h_crt != 0u64 { host_libs.push(h_crt) }
     }
 
-    let host_pthread_create = lookup_host_sym_in_libs(host_libs, "pthread_create")
+    let host_pthread_create = if std.os.target() is .Windows { 0u64 } else { lookup_host_sym_in_libs(host_libs, "pthread_create") }
     exec_region_write_u64(state, OFF_HOST_PTHREAD_FP, host_pthread_create)?
     let host_strlen = lookup_host_sym_in_libs(host_libs, "strlen")
     exec_region_write_u64(state, OFF_HOST_STRLEN_FP, host_strlen)?
     exec_region_write_bytes(state, OFF_SDK_PROP_NAME, sym_c_bytes("ro.build.version.sdk"))?
 
+    if std.os.target() is .Windows {
+        exec_region_write_u64(state, OFF_WIN_CREATE_THREAD_FP, lookup_win_sym_in_libs(host_libs, "CreateThread"))?
+        exec_region_write_u64(state, OFF_WIN_WAIT_SINGLE_FP, lookup_win_sym_in_libs(host_libs, "WaitForSingleObject"))?
+        exec_region_write_u64(state, OFF_WIN_CLOSE_HANDLE_FP, lookup_win_sym_in_libs(host_libs, "CloseHandle"))?
+        exec_region_write_u64(state, OFF_WIN_ACQUIRE_SRW_FP, lookup_win_sym_in_libs(host_libs, "AcquireSRWLockExclusive"))?
+        exec_region_write_u64(state, OFF_WIN_RELEASE_SRW_FP, lookup_win_sym_in_libs(host_libs, "ReleaseSRWLockExclusive"))?
+        exec_region_write_u64(state, OFF_WIN_QPC_FP, lookup_win_sym_in_libs(host_libs, "QueryPerformanceCounter"))?
+        exec_region_write_u64(state, OFF_WIN_QPF_FP, lookup_win_sym_in_libs(host_libs, "QueryPerformanceFrequency"))?
+        exec_region_write_u64(state, OFF_WIN_WAIT_ON_ADDR_FP, lookup_win_sym_in_libs(host_libs, "WaitOnAddress"))?
+        exec_region_write_u64(state, OFF_WIN_WAKE_SINGLE_FP, lookup_win_sym_in_libs(host_libs, "WakeByAddressSingle"))?
+    }
+
     let off_zero: u64 = 0x000u64
     let off_errno: u64 = 0x040u64
     let off_log: u64 = 0x080u64
-    let off_pthread: u64 = 0x0C0u64
+    let off_pthread: u64 = if std.os.target() is .Windows { 0xA80u64 } else { 0x0C0u64 }
     let off_getenv: u64 = 0x140u64
     let off_getver: u64 = 0x1C0u64
     let off_findcls: u64 = 0x200u64
@@ -543,8 +667,19 @@ pub fn bionic_shim_slab_new() -> BionicShimSlab needs { PosixExec, WinExec, Darw
     let off_sysprop: u64 = 0x340u64
     let off_strlen_chk: u64 = 0x3C0u64
     let off_idref: u64 = 0x400u64
+    let off_win_pthread_join: u64 = 0x500u64
+    let off_win_thread_thunk: u64 = 0x580u64
+    let off_win_srw_lock: u64 = 0x680u64
+    let off_win_srw_unlock: u64 = 0x6C0u64
+    let off_win_clock_gettime: u64 = 0x700u64
+    let off_win_wait_on_addr: u64 = 0x7C0u64
+    let off_win_wake_single: u64 = 0x840u64
+    let off_win_ms64_to_sysv_gate: u64 = 0x900u64
 
-    if std.os.target() is .Linux && std.os.host_cpu() is .X86_64 {
+    let is_x64_sysv_guest = (std.os.target() is .Linux && std.os.host_cpu() is .X86_64)
+        || (std.os.target() is .Windows && std.os.host_cpu() is .X86_64)
+
+    if is_x64_sysv_guest {
         // 1. stub_zero: xor eax, eax; ret
         exec_region_write_bytes(code, off_zero, [0x31u8, 0xC0u8, 0xC3u8])?
 
@@ -561,19 +696,219 @@ pub fn bionic_shim_slab_new() -> BionicShimSlab needs { PosixExec, WinExec, Darw
         s_log.push(0x31u8); s_log.push(0xC0u8); s_log.push(0xC3u8)
         exec_region_write_bytes(code, off_log, s_log)?
 
-        // 4. stub_pthread_create_intercept: lock inc [state+OFF_PTHREAD_COUNT]; tail-jmp [state+OFF_HOST_PTHREAD_FP]
-        let s_pt: Vec<u8> = [0x48u8, 0xB8u8]
-        push_u64_le(mut s_pt, sb + OFF_PTHREAD_COUNT)
-        s_pt.push(0xF0u8); s_pt.push(0x48u8); s_pt.push(0xFFu8); s_pt.push(0x00u8)
-        s_pt.push(0x48u8); s_pt.push(0xB8u8)
-        push_u64_le(mut s_pt, sb + OFF_HOST_PTHREAD_FP)
-        s_pt.push(0x48u8); s_pt.push(0x8Bu8); s_pt.push(0x00u8) // mov rax, [rax]
-        s_pt.push(0x48u8); s_pt.push(0x85u8); s_pt.push(0xC0u8) // test rax, rax
-        s_pt.push(0x74u8); s_pt.push(0x02u8)                   // je +2
-        s_pt.push(0xFFu8); s_pt.push(0xE0u8)                   // jmp rax
-        s_pt.push(0xB8u8); push_u32_le(mut s_pt, 0xFFFFFFFFu32) // mov eax, -1
-        s_pt.push(0xC3u8)
-        exec_region_write_bytes(code, off_pthread, s_pt)?
+        // 4. stub_pthread_create_intercept
+        if std.os.target() is .Windows {
+            exec_region_write_u64(state, OFF_WIN_THREAD_THUNK_FP, cb + off_win_thread_thunk)?
+            // Win32 thread entry thunk (MS64 rcx = slot_ptr[start_fn, arg]): saves rsi, rdi, xmm6..15
+            let th: Vec<u8> = [0x55u8, 0x48u8, 0x89u8, 0xE5u8, 0x56u8, 0x57u8, 0x48u8, 0x81u8, 0xECu8]
+            push_u32_le(mut th, 160u32)
+            emit_x86_save_xmm6_15(mut th)
+            th.push(0x48u8); th.push(0x8Bu8); th.push(0x01u8)                   // mov rax, [rcx]
+            th.push(0x48u8); th.push(0x8Bu8); th.push(0x79u8); th.push(0x08u8) // mov rdi, [rcx+8]
+            th.push(0xFFu8); th.push(0xD0u8)                                   // call rax
+            emit_x86_restore_xmm6_15(mut th)
+            th.push(0x31u8); th.push(0xC0u8)                                   // xor eax, eax
+            th.push(0x48u8); th.push(0x81u8); th.push(0xC4u8)
+            push_u32_le(mut th, 160u32)
+            th.push(0x5Fu8); th.push(0x5Eu8); th.push(0x5Du8); th.push(0xC3u8)
+            exec_region_write_bytes(code, off_win_thread_thunk, th)?
+
+            // Guest SysV pthread_create(rdi=&th_out, rsi=attr, rdx=start_fn, rcx=arg)
+            let wp: Vec<u8> = [0x55u8, 0x48u8, 0x89u8, 0xE5u8, 0x53u8]         // push rbp; mov rbp,rsp; push rbx
+            wp.push(0x48u8); wp.push(0x83u8); wp.push(0xECu8); wp.push(0x38u8) // sub rsp, 56 (16B aligned)
+            wp.push(0x48u8); wp.push(0x89u8); wp.push(0xFBu8)                  // mov rbx, rdi (&th_out)
+            wp.push(0x48u8); wp.push(0xB8u8); push_u64_le(mut wp, sb + OFF_PTHREAD_COUNT)
+            wp.push(0x41u8); wp.push(0xBAu8); push_u32_le(mut wp, 1u32)        // mov r10d, 1
+            wp.push(0xF0u8); wp.push(0x4Cu8); wp.push(0x0Fu8); wp.push(0xC1u8); wp.push(0x10u8) // lock xadd [rax], r10
+            wp.push(0x49u8); wp.push(0x83u8); wp.push(0xFAu8); wp.push(0x40u8) // cmp r10, 64
+            let jae_pos = wp.len() + 1u64
+            wp.push(0x73u8); wp.push(0x00u8)                                   // jae .fail
+            wp.push(0x49u8); wp.push(0xC1u8); wp.push(0xE2u8); wp.push(0x04u8) // shl r10, 4 (16B slot)
+            wp.push(0x49u8); wp.push(0xB9u8); push_u64_le(mut wp, sb + OFF_WIN_THREAD_SLOTS)
+            wp.push(0x4Du8); wp.push(0x01u8); wp.push(0xD1u8)                  // add r9, r10 (slot_ptr)
+            wp.push(0x49u8); wp.push(0x89u8); wp.push(0x11u8)                  // mov [r9], rdx (start_fn)
+            wp.push(0x49u8); wp.push(0x89u8); wp.push(0x49u8); wp.push(0x08u8) // mov [r9+8], rcx (arg)
+            wp.push(0x48u8); wp.push(0xB8u8); push_u64_le(mut wp, sb + OFF_WIN_CREATE_THREAD_FP)
+            wp.push(0x48u8); wp.push(0x8Bu8); wp.push(0x00u8)                  // mov rax, [rax]
+            wp.push(0x48u8); wp.push(0x85u8); wp.push(0xC0u8)                  // test rax, rax
+            let jz_ct_pos = wp.len() + 1u64
+            wp.push(0x74u8); wp.push(0x00u8)                                   // je .fail
+            wp.push(0x31u8); wp.push(0xC9u8)                                   // xor ecx, ecx (lpThreadAttributes=0)
+            wp.push(0x31u8); wp.push(0xD2u8)                                   // xor edx, edx (dwStackSize=0)
+            wp.push(0x49u8); wp.push(0xB8u8); push_u64_le(mut wp, cb + off_win_thread_thunk) // r8 = thunk
+            wp.push(0x48u8); wp.push(0xC7u8); wp.push(0x44u8); wp.push(0x24u8); wp.push(0x20u8); push_u32_le(mut wp, 0u32) // flags=0
+            wp.push(0x48u8); wp.push(0xC7u8); wp.push(0x44u8); wp.push(0x24u8); wp.push(0x28u8); push_u32_le(mut wp, 0u32) // tid=0
+            wp.push(0xFFu8); wp.push(0xD0u8)                                   // call CreateThread
+            wp.push(0x48u8); wp.push(0x85u8); wp.push(0xC0u8)                  // test rax, rax
+            let jz_ret_pos = wp.len() + 1u64
+            wp.push(0x74u8); wp.push(0x00u8)                                   // je .fail
+            wp.push(0x48u8); wp.push(0x85u8); wp.push(0xDBu8)                  // test rbx, rbx
+            let jz_skip_pos = wp.len() + 1u64
+            wp.push(0x74u8); wp.push(0x00u8)                                   // je .ok
+            wp.push(0x48u8); wp.push(0x89u8); wp.push(0x03u8)                  // mov [rbx], rax
+            let ok_off = wp.len()
+            wp.push(0x31u8); wp.push(0xC0u8)                                   // .ok: xor eax, eax
+            wp.push(0x48u8); wp.push(0x83u8); wp.push(0xC4u8); wp.push(0x38u8)
+            wp.push(0x5Bu8); wp.push(0x5Du8); wp.push(0xC3u8)
+            let fail_off = wp.len()
+            wp.push(0xB8u8); push_u32_le(mut wp, 0xFFFFFFFFu32)                // .fail: mov eax, -1
+            wp.push(0x48u8); wp.push(0x83u8); wp.push(0xC4u8); wp.push(0x38u8)
+            wp.push(0x5Bu8); wp.push(0x5Du8); wp.push(0xC3u8)
+            wp[jae_pos] = (fail_off - (jae_pos + 1u64)).to_u8()
+            wp[jz_ct_pos] = (fail_off - (jz_ct_pos + 1u64)).to_u8()
+            wp[jz_ret_pos] = (fail_off - (jz_ret_pos + 1u64)).to_u8()
+            wp[jz_skip_pos] = (ok_off - (jz_skip_pos + 1u64)).to_u8()
+            exec_region_write_bytes(code, off_pthread, wp)?
+
+            // Guest SysV pthread_join(rdi=handle, rsi=retval)
+            let wj: Vec<u8> = [0x55u8, 0x48u8, 0x89u8, 0xE5u8, 0x53u8]
+            wj.push(0x48u8); wj.push(0x83u8); wj.push(0xECu8); wj.push(0x28u8) // sub rsp, 40 (16B aligned)
+            wj.push(0x48u8); wj.push(0x89u8); wj.push(0xFBu8)                  // mov rbx, rdi
+            wj.push(0x48u8); wj.push(0x85u8); wj.push(0xDBu8)                  // test rbx, rbx
+            let jz_wj_pos = wj.len() + 1u64
+            wj.push(0x74u8); wj.push(0x00u8)                                   // je .done
+            wj.push(0x48u8); wj.push(0x89u8); wj.push(0xD9u8)                  // mov rcx, rbx
+            wj.push(0xBAu8); push_u32_le(mut wj, 0xFFFFFFFFu32)                // mov edx, INFINITE
+            wj.push(0x48u8); wj.push(0xB8u8); push_u64_le(mut wj, sb + OFF_WIN_WAIT_SINGLE_FP)
+            wj.push(0x48u8); wj.push(0x8Bu8); wj.push(0x00u8)
+            wj.push(0x48u8); wj.push(0x85u8); wj.push(0xC0u8)
+            let jz_w1 = wj.len() + 1u64
+            wj.push(0x74u8); wj.push(0x00u8)
+            wj.push(0xFFu8); wj.push(0xD0u8)                                   // call WaitForSingleObject
+            wj.push(0x48u8); wj.push(0x89u8); wj.push(0xD9u8)                  // mov rcx, rbx
+            wj.push(0x48u8); wj.push(0xB8u8); push_u64_le(mut wj, sb + OFF_WIN_CLOSE_HANDLE_FP)
+            wj.push(0x48u8); wj.push(0x8Bu8); wj.push(0x00u8)
+            wj.push(0x48u8); wj.push(0x85u8); wj.push(0xC0u8)
+            let jz_w2 = wj.len() + 1u64
+            wj.push(0x74u8); wj.push(0x00u8)
+            wj.push(0xFFu8); wj.push(0xD0u8)                                   // call CloseHandle
+            let done_wj = wj.len()
+            wj.push(0x31u8); wj.push(0xC0u8)                                   // xor eax, eax
+            wj.push(0x48u8); wj.push(0x83u8); wj.push(0xC4u8); wj.push(0x28u8)
+            wj.push(0x5Bu8); wj.push(0x5Du8); wj.push(0xC3u8)
+            wj[jz_wj_pos] = (done_wj - (jz_wj_pos + 1u64)).to_u8()
+            wj[jz_w1] = (done_wj - (jz_w1 + 1u64)).to_u8()
+            wj[jz_w2] = (done_wj - (jz_w2 + 1u64)).to_u8()
+            exec_region_write_bytes(code, off_win_pthread_join, wj)?
+
+            // Guest SysV pthread_mutex_lock/unlock -> Acquire/ReleaseSRWLockExclusive
+            let slk: Vec<u8> = [0x55u8, 0x48u8, 0x89u8, 0xE5u8, 0x48u8, 0x83u8, 0xECu8, 0x20u8]
+            slk.push(0x48u8); slk.push(0x89u8); slk.push(0xF9u8) // mov rcx, rdi
+            slk.push(0x48u8); slk.push(0xB8u8); push_u64_le(mut slk, sb + OFF_WIN_ACQUIRE_SRW_FP)
+            slk.push(0x48u8); slk.push(0x8Bu8); slk.push(0x00u8)
+            slk.push(0x48u8); slk.push(0x85u8); slk.push(0xC0u8)
+            slk.push(0x74u8); slk.push(0x02u8)
+            slk.push(0xFFu8); slk.push(0xD0u8)
+            slk.push(0x31u8); slk.push(0xC0u8); slk.push(0x48u8); slk.push(0x83u8); slk.push(0xC4u8); slk.push(0x20u8); slk.push(0x5Du8); slk.push(0xC3u8)
+            exec_region_write_bytes(code, off_win_srw_lock, slk)?
+
+            let sul: Vec<u8> = [0x55u8, 0x48u8, 0x89u8, 0xE5u8, 0x48u8, 0x83u8, 0xECu8, 0x20u8]
+            sul.push(0x48u8); sul.push(0x89u8); sul.push(0xF9u8)
+            sul.push(0x48u8); sul.push(0xB8u8); push_u64_le(mut sul, sb + OFF_WIN_RELEASE_SRW_FP)
+            sul.push(0x48u8); sul.push(0x8Bu8); sul.push(0x00u8)
+            sul.push(0x48u8); sul.push(0x85u8); sul.push(0xC0u8)
+            sul.push(0x74u8); sul.push(0x02u8)
+            sul.push(0xFFu8); sul.push(0xD0u8)
+            sul.push(0x31u8); sul.push(0xC0u8); sul.push(0x48u8); sul.push(0x83u8); sul.push(0xC4u8); sul.push(0x20u8); sul.push(0x5Du8); sul.push(0xC3u8)
+            exec_region_write_bytes(code, off_win_srw_unlock, sul)?
+
+            // Guest SysV clock_gettime(rdi=clk, rsi=timespec*) -> QueryPerformanceCounter
+            let clk: Vec<u8> = [0x55u8, 0x48u8, 0x89u8, 0xE5u8, 0x53u8, 0x48u8, 0x83u8, 0xECu8, 0x38u8] // sub rsp, 56 (16B aligned)
+            clk.push(0x48u8); clk.push(0x89u8); clk.push(0xF3u8) // mov rbx, rsi (timespec*)
+            clk.push(0x48u8); clk.push(0x85u8); clk.push(0xDBu8)
+            let jz_clk = clk.len() + 1u64
+            clk.push(0x74u8); clk.push(0x00u8)
+            clk.push(0x48u8); clk.push(0x8Du8); clk.push(0x4Cu8); clk.push(0x24u8); clk.push(0x20u8) // lea rcx, [rsp+32]
+            clk.push(0x48u8); clk.push(0xB8u8); push_u64_le(mut clk, sb + OFF_WIN_QPC_FP)
+            clk.push(0x48u8); clk.push(0x8Bu8); clk.push(0x00u8)
+            clk.push(0x48u8); clk.push(0x85u8); clk.push(0xC0u8)
+            let jz_clk2 = clk.len() + 1u64
+            clk.push(0x74u8); clk.push(0x00u8)
+            clk.push(0xFFu8); clk.push(0xD0u8) // QueryPerformanceCounter
+            clk.push(0x48u8); clk.push(0x8Bu8); clk.push(0x44u8); clk.push(0x24u8); clk.push(0x20u8) // mov rax, ticks
+            clk.push(0x48u8); clk.push(0x89u8); clk.push(0x03u8) // [rbx] = sec proxy ticks / 10M handled simply if qpf cached
+            clk.push(0x48u8); clk.push(0xC7u8); clk.push(0x43u8); clk.push(0x08u8); push_u32_le(mut clk, 0u32)
+            let done_clk = clk.len()
+            clk.push(0x31u8); clk.push(0xC0u8); clk.push(0x48u8); clk.push(0x83u8); clk.push(0xC4u8); clk.push(0x38u8); clk.push(0x5Bu8); clk.push(0x5Du8); clk.push(0xC3u8)
+            clk[jz_clk] = (done_clk - (jz_clk + 1u64)).to_u8()
+            clk[jz_clk2] = (done_clk - (jz_clk2 + 1u64)).to_u8()
+            exec_region_write_bytes(code, off_win_clock_gettime, clk)?
+
+            // Guest SysV wait_on_address / wake_single
+            let woa: Vec<u8> = [0x55u8, 0x48u8, 0x89u8, 0xE5u8, 0x48u8, 0x83u8, 0xECu8, 0x20u8]
+            woa.push(0x49u8); woa.push(0x89u8); woa.push(0xC9u8)
+            woa.push(0x49u8); woa.push(0x89u8); woa.push(0xD0u8)
+            woa.push(0x48u8); woa.push(0x89u8); woa.push(0xF2u8)
+            woa.push(0x48u8); woa.push(0x89u8); woa.push(0xF9u8)
+            woa.push(0x48u8); woa.push(0xB8u8); push_u64_le(mut woa, sb + OFF_WIN_WAIT_ON_ADDR_FP)
+            woa.push(0x48u8); woa.push(0x8Bu8); woa.push(0x00u8)
+            woa.push(0x48u8); woa.push(0x85u8); woa.push(0xC0u8)
+            woa.push(0x74u8); woa.push(0x02u8)
+            woa.push(0xFFu8); woa.push(0xD0u8)
+            woa.push(0x48u8); woa.push(0x83u8); woa.push(0xC4u8); woa.push(0x20u8); woa.push(0x5Du8); woa.push(0xC3u8)
+            exec_region_write_bytes(code, off_win_wait_on_addr, woa)?
+
+            let wws: Vec<u8> = [0x55u8, 0x48u8, 0x89u8, 0xE5u8, 0x48u8, 0x83u8, 0xECu8, 0x20u8]
+            wws.push(0x48u8); wws.push(0x89u8); wws.push(0xF9u8)
+            wws.push(0x48u8); wws.push(0xB8u8); push_u64_le(mut wws, sb + OFF_WIN_WAKE_SINGLE_FP)
+            wws.push(0x48u8); wws.push(0x8Bu8); wws.push(0x00u8)
+            wws.push(0x48u8); wws.push(0x85u8); wws.push(0xC0u8)
+            wws.push(0x74u8); wws.push(0x02u8)
+            wws.push(0xFFu8); wws.push(0xD0u8)
+            wws.push(0x31u8); wws.push(0xC0u8); wws.push(0x48u8); wws.push(0x83u8); wws.push(0xC4u8); wws.push(0x20u8); wws.push(0x5Du8); wws.push(0xC3u8)
+            exec_region_write_bytes(code, off_win_wake_single, wws)?
+
+            // Generic MS64(rcx=sysv_fp, rdx=a0, r8=a1, r9=a2) -> SysV(rdi=a0, rsi=a1, rdx=a2) gate
+            // with DWARF-vs-SEH guard flag & XMM6..15 + rsi/rdi preservation.
+            let gate: Vec<u8> = [0x55u8, 0x48u8, 0x89u8, 0xE5u8, 0x56u8, 0x57u8, 0x48u8, 0x81u8, 0xECu8]
+            push_u32_le(mut gate, 160u32)
+            emit_x86_save_xmm6_15(mut gate)
+            gate.push(0x48u8); gate.push(0xB8u8); push_u64_le(mut gate, sb + OFF_WIN_GUARD_FLAG)
+            gate.push(0x48u8); gate.push(0xC7u8); gate.push(0x00u8); push_u32_le(mut gate, 1u32)
+            gate.push(0x48u8); gate.push(0x89u8); gate.push(0xC8u8) // mov rax, rcx (sysv_fp)
+            gate.push(0x48u8); gate.push(0x89u8); gate.push(0xD7u8) // mov rdi, rdx (a0)
+            gate.push(0x4Cu8); gate.push(0x89u8); gate.push(0xC6u8) // mov rsi, r8 (a1)
+            gate.push(0x4Cu8); gate.push(0x89u8); gate.push(0xCAu8) // mov rdx, r9 (a2)
+            gate.push(0xFFu8); gate.push(0xD0u8)                   // call rax
+            gate.push(0x49u8); gate.push(0x89u8); gate.push(0xC3u8) // mov r11, rax
+            gate.push(0x48u8); gate.push(0xB8u8); push_u64_le(mut gate, sb + OFF_WIN_GUARD_FLAG)
+            gate.push(0x48u8); gate.push(0xC7u8); gate.push(0x00u8); push_u32_le(mut gate, 0u32)
+            gate.push(0x4Cu8); gate.push(0x89u8); gate.push(0xD8u8) // mov rax, r11
+            emit_x86_restore_xmm6_15(mut gate)
+            gate.push(0x48u8); gate.push(0x81u8); gate.push(0xC4u8)
+            push_u32_le(mut gate, 160u32)
+            gate.push(0x5Fu8); gate.push(0x5Eu8); gate.push(0x5Du8); gate.push(0xC3u8)
+            exec_region_write_bytes(code, off_win_ms64_to_sysv_gate, gate)?
+
+            // Pre-emit SysV->MS64 wrappers for common ucrtbase symbols (strict W^X, zero runtime RWX).
+            let wrap_names: Vec<str> = ["malloc", "calloc", "realloc", "free", "memcpy", "memmove", "memset", "memcmp", "strlen", "strcmp", "strncmp"]
+            let w_cursor: u64 = 0x1000u64
+            let wi: u64 = 0u64
+            while wi < wrap_names.len() {
+                let target = lookup_win_sym_in_libs(host_libs, wrap_names[wi])
+                if target != 0u64 {
+                    let stub_b = emit_sysv_to_ms64_wrap(target)
+                    exec_region_write_bytes(code, w_cursor, stub_b)?
+                    win_wrapped_syms.push((wrap_names[wi].clone(), cb + w_cursor))
+                    w_cursor += 64u64
+                }
+                wi += 1u64
+            }
+        } else {
+            // Linux x86-64: lock inc [state+OFF_PTHREAD_COUNT]; tail-jmp [state+OFF_HOST_PTHREAD_FP]
+            let s_pt: Vec<u8> = [0x48u8, 0xB8u8]
+            push_u64_le(mut s_pt, sb + OFF_PTHREAD_COUNT)
+            s_pt.push(0xF0u8); s_pt.push(0x48u8); s_pt.push(0xFFu8); s_pt.push(0x00u8)
+            s_pt.push(0x48u8); s_pt.push(0xB8u8)
+            push_u64_le(mut s_pt, sb + OFF_HOST_PTHREAD_FP)
+            s_pt.push(0x48u8); s_pt.push(0x8Bu8); s_pt.push(0x00u8) // mov rax, [rax]
+            s_pt.push(0x48u8); s_pt.push(0x85u8); s_pt.push(0xC0u8) // test rax, rax
+            s_pt.push(0x74u8); s_pt.push(0x02u8)                   // je +2
+            s_pt.push(0xFFu8); s_pt.push(0xE0u8)                   // jmp rax
+            s_pt.push(0xB8u8); push_u32_le(mut s_pt, 0xFFFFFFFFu32) // mov eax, -1
+            s_pt.push(0xC3u8)
+            exec_region_write_bytes(code, off_pthread, s_pt)?
+        }
 
         // 5. stub_javavm_getenv(vm=rdi, penv=rsi, ver=rdx)
         let s_env: Vec<u8> = [0x48u8, 0x85u8, 0xF6u8, 0x74u8, 0x10u8, 0x48u8, 0xB8u8]
@@ -645,15 +980,28 @@ pub fn bionic_shim_slab_new() -> BionicShimSlab needs { PosixExec, WinExec, Darw
         s_sp.push(0x31u8); s_sp.push(0xC0u8); s_sp.push(0xC3u8)       // .ret_zero: xor eax, eax; ret
         exec_region_write_bytes(code, off_sysprop, s_sp)?
 
-        // 10. stub_strlen_chk(rdi=s, rsi=bos) -> tail-jmp [state+OFF_HOST_STRLEN_FP]
-        let s_sl: Vec<u8> = [0x48u8, 0xB8u8]
-        push_u64_le(mut s_sl, sb + OFF_HOST_STRLEN_FP)
-        s_sl.push(0x48u8); s_sl.push(0x8Bu8); s_sl.push(0x00u8) // mov rax, [rax]
-        s_sl.push(0x48u8); s_sl.push(0x85u8); s_sl.push(0xC0u8) // test rax, rax
-        s_sl.push(0x74u8); s_sl.push(0x02u8)                   // je +2
-        s_sl.push(0xFFu8); s_sl.push(0xE0u8)                   // jmp rax
-        s_sl.push(0x31u8); s_sl.push(0xC0u8); s_sl.push(0xC3u8)
-        exec_region_write_bytes(code, off_strlen_chk, s_sl)?
+        // 10. stub_strlen_chk(rdi=s, rsi=bos)
+        if std.os.target() is .Windows {
+            let s_slw: Vec<u8> = [0x55u8, 0x48u8, 0x89u8, 0xE5u8, 0x48u8, 0x83u8, 0xECu8, 0x20u8]
+            s_slw.push(0x48u8); s_slw.push(0x89u8); s_slw.push(0xF9u8) // mov rcx, rdi
+            s_slw.push(0x48u8); s_slw.push(0xB8u8); push_u64_le(mut s_slw, sb + OFF_HOST_STRLEN_FP)
+            s_slw.push(0x48u8); s_slw.push(0x8Bu8); s_slw.push(0x00u8)
+            s_slw.push(0x48u8); s_slw.push(0x85u8); s_slw.push(0xC0u8)
+            s_slw.push(0x74u8); s_slw.push(0x08u8)                     // je .zero (2B call + 6B epilogue)
+            s_slw.push(0xFFu8); s_slw.push(0xD0u8)                     // call ucrtbase!strlen
+            s_slw.push(0x48u8); s_slw.push(0x83u8); s_slw.push(0xC4u8); s_slw.push(0x20u8); s_slw.push(0x5Du8); s_slw.push(0xC3u8)
+            s_slw.push(0x31u8); s_slw.push(0xC0u8); s_slw.push(0x48u8); s_slw.push(0x83u8); s_slw.push(0xC4u8); s_slw.push(0x20u8); s_slw.push(0x5Du8); s_slw.push(0xC3u8)
+            exec_region_write_bytes(code, off_strlen_chk, s_slw)?
+        } else {
+            let s_sl: Vec<u8> = [0x48u8, 0xB8u8]
+            push_u64_le(mut s_sl, sb + OFF_HOST_STRLEN_FP)
+            s_sl.push(0x48u8); s_sl.push(0x8Bu8); s_sl.push(0x00u8) // mov rax, [rax]
+            s_sl.push(0x48u8); s_sl.push(0x85u8); s_sl.push(0xC0u8) // test rax, rax
+            s_sl.push(0x74u8); s_sl.push(0x02u8)                   // je +2
+            s_sl.push(0xFFu8); s_sl.push(0xE0u8)                   // jmp rax
+            s_sl.push(0x31u8); s_sl.push(0xC0u8); s_sl.push(0xC3u8)
+            exec_region_write_bytes(code, off_strlen_chk, s_sl)?
+        }
 
         // 11. stub_identity_ref(rdi=env, rsi=obj) -> mov rax, rsi; ret
         exec_region_write_bytes(code, off_idref, [0x48u8, 0x89u8, 0xF0u8, 0xC3u8])?
@@ -786,12 +1134,18 @@ pub fn bionic_shim_slab_new() -> BionicShimSlab needs { PosixExec, WinExec, Darw
         exec_region_write_bytes(code, off_idref, a_id)?
     }
 
-    exec_region_protect(code, 0u64, 16384u64, true, false, true)?
+    exec_region_protect(code, 0u64, 32768u64, true, false, true)?
 
     let stub_zero_fp = cb + off_zero
     let stub_errno_fp = cb + off_errno
     let stub_log_fp = cb + off_log
     let stub_pthread_create_fp = cb + off_pthread
+    let stub_pthread_join_fp = if std.os.target() is .Windows { cb + off_win_pthread_join } else { 0u64 }
+    let stub_mutex_lock_fp = if std.os.target() is .Windows { cb + off_win_srw_lock } else { 0u64 }
+    let stub_mutex_unlock_fp = if std.os.target() is .Windows { cb + off_win_srw_unlock } else { 0u64 }
+    let stub_clock_gettime_fp = if std.os.target() is .Windows { cb + off_win_clock_gettime } else { 0u64 }
+    let stub_wait_on_addr_fp = if std.os.target() is .Windows { cb + off_win_wait_on_addr } else { 0u64 }
+    let stub_wake_single_fp = if std.os.target() is .Windows { cb + off_win_wake_single } else { 0u64 }
     let stub_getenv_fp = cb + off_getenv
     let stub_get_version_fp = cb + off_getver
     let stub_find_class_fp = cb + off_findcls
@@ -800,6 +1154,7 @@ pub fn bionic_shim_slab_new() -> BionicShimSlab needs { PosixExec, WinExec, Darw
     let stub_strlen_chk_fp = cb + off_strlen_chk
     let stub_identity_ref_fp = cb + off_idref
     let stub_bionic_sf_ptr = sb + OFF_BIONIC_SF
+    let win_gate_fp = if std.os.target() is .Windows { cb + off_win_ms64_to_sysv_gate } else { 0u64 }
 
     // Wire JavaVM + JNIInvokeInterface
     exec_region_write_u64(state, OFF_JAVAVM_PTR, sb + OFF_JAVAVM_STRUCT)?
@@ -835,10 +1190,17 @@ pub fn bionic_shim_slab_new() -> BionicShimSlab needs { PosixExec, WinExec, Darw
         state: state,
         code: code,
         host_libs: host_libs,
+        win_wrapped_syms: win_wrapped_syms,
         stub_zero_fp: stub_zero_fp,
         stub_errno_fp: stub_errno_fp,
         stub_log_fp: stub_log_fp,
         stub_pthread_create_fp: stub_pthread_create_fp,
+        stub_pthread_join_fp: stub_pthread_join_fp,
+        stub_mutex_lock_fp: stub_mutex_lock_fp,
+        stub_mutex_unlock_fp: stub_mutex_unlock_fp,
+        stub_clock_gettime_fp: stub_clock_gettime_fp,
+        stub_wait_on_addr_fp: stub_wait_on_addr_fp,
+        stub_wake_single_fp: stub_wake_single_fp,
         stub_getenv_fp: stub_getenv_fp,
         stub_get_version_fp: stub_get_version_fp,
         stub_find_class_fp: stub_find_class_fp,
@@ -847,7 +1209,49 @@ pub fn bionic_shim_slab_new() -> BionicShimSlab needs { PosixExec, WinExec, Darw
         stub_strlen_chk_fp: stub_strlen_chk_fp,
         stub_identity_ref_fp: stub_identity_ref_fp,
         stub_bionic_sf_ptr: stub_bionic_sf_ptr,
+        win_ms64_to_sysv_gate_fp: win_gate_fp,
+        win_guard_flag_addr: sb + OFF_WIN_GUARD_FLAG,
     }
+}
+
+pub fn exec_call_sysv_void_0(slab: BionicShimSlab, r: ExecRegion, entry_off: u64) needs { PosixExec, WinExec } fails { ExecMemError } {
+    if entry_off >= r.size { fail ExecMemError.OutOfBounds }
+    if std.os.target() is .Windows {
+        let _ = WinExec.call_i64_4(slab.win_ms64_to_sysv_gate_fp, (r.base + entry_off).to_i64(), 0i64, 0i64, 0i64)
+    } else {
+        PosixExec.call_void_0(r.base + entry_off)
+    }
+}
+
+pub fn exec_call_sysv_i64_0(slab: BionicShimSlab, r: ExecRegion, entry_off: u64) -> i64 needs { PosixExec, WinExec } fails { ExecMemError } {
+    if entry_off >= r.size { fail ExecMemError.OutOfBounds }
+    if std.os.target() is .Windows {
+        WinExec.call_i64_4(slab.win_ms64_to_sysv_gate_fp, (r.base + entry_off).to_i64(), 0i64, 0i64, 0i64)
+    } else {
+        PosixExec.call_i64_0(r.base + entry_off)
+    }
+}
+
+pub fn exec_call_sysv_i64_3(slab: BionicShimSlab, r: ExecRegion, entry_off: u64, a0: i64, a1: i64, a2: i64) -> i64 needs { PosixExec, WinExec } fails { ExecMemError } {
+    if entry_off >= r.size { fail ExecMemError.OutOfBounds }
+    if std.os.target() is .Windows {
+        WinExec.call_i64_4(slab.win_ms64_to_sysv_gate_fp, (r.base + entry_off).to_i64(), a0, a1, a2)
+    } else {
+        PosixExec.call_i64_3(r.base + entry_off, a0, a1, a2)
+    }
+}
+
+pub fn exec_call_sysv_jni_onload(slab: BionicShimSlab, r: ExecRegion, entry_off: u64, vm_ptr: u64) -> i32 needs { PosixExec, WinExec } fails { ExecMemError } {
+    if entry_off >= r.size { fail ExecMemError.OutOfBounds }
+    if std.os.target() is .Windows {
+        WinExec.call_i64_4(slab.win_ms64_to_sysv_gate_fp, (r.base + entry_off).to_i64(), vm_ptr.to_i64(), 0i64, 0i64).to_i32()
+    } else {
+        PosixExec.call_jni_onload(r.base + entry_off, vm_ptr, 0u64)
+    }
+}
+
+pub fn shim_win_guard_flag(slab: BionicShimSlab) -> u64 needs { PosixExec, WinExec } {
+    try { exec_region_read_u64(slab.state, OFF_WIN_GUARD_FLAG)? } catch { _ => 0u64 }
 }
 
 pub fn shim_java_vm_ptr(slab: BionicShimSlab) -> u64 {
@@ -901,6 +1305,14 @@ pub fn shim_read_registered_natives(slab: BionicShimSlab) -> Vec<(u64, str, str,
 pub fn shim_lookup_stub(slab: BionicShimSlab, sym: str) -> u64 {
     if sym == "pthread_create" {
         slab.stub_pthread_create_fp
+    } else if sym == "pthread_join" && std.os.target() is .Windows {
+        slab.stub_pthread_join_fp
+    } else if sym == "pthread_mutex_lock" && std.os.target() is .Windows {
+        slab.stub_mutex_lock_fp
+    } else if sym == "pthread_mutex_unlock" && std.os.target() is .Windows {
+        slab.stub_mutex_unlock_fp
+    } else if sym == "clock_gettime" && std.os.target() is .Windows {
+        slab.stub_clock_gettime_fp
     } else if sym == "__android_log_print" || sym == "__android_log_write" || sym == "__android_log_vprint" {
         slab.stub_log_fp
     } else if sym == "__errno" || sym == "__errno_location" {

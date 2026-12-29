@@ -10,10 +10,10 @@
   1. **OS Virtual & Executable Memory:** `mmap`/`munmap`/`mprotect`/`MAP_JIT`/`pthread_jit_write_protect_np` (POSIX/macOS) and `VirtualAlloc`/`VirtualProtect`/`VirtualFree`/`TlsAlloc` (Windows).
   2. **OS Shared Memory & IPC:** `shm_open` + Unix Domain Sockets (POSIX) and `CreateFileMappingW` + Named Pipes with current-user SID DACL (Windows).
   3. **CoW Fault Handler Hooks (if selected over software card table in Phase 1):** POSIX `sigaction` / Windows Vectored Exception Handler.
-  4. **Prebuilt External C-API Wrappers (downloaded by `bloodsim setup`):**
-     - `skia-c` (2D Canvas & text shaping)
-     - `angle-c` + `swiftshader` (Phase 4 Flutter GLES/Impeller)
-     - `webview-c` (Phase 4 `WKWebView` / `WebKitGTK` / `WebView2`)
+  4. **Prebuilt External C-API Wrappers (`@indirect`, zero new static symbols in `package.blood`):**
+     - `skia-c` / `libSkiaSharp.so` (`c_rasterizer.blood`, 2D Canvas & text shaping)
+     - Host EGL 1.5 + GLESv2 (`gles_backend.blood`, verified with Mesa `llvmpipe` on Linux; ANGLE/SwiftShader paths supported when installed)
+     - Host `webview-c` dynamic probe (`webview_host.blood` for `WKWebView` / `WebKitGTK` / `WebView2`, falling back to `blood-dom-headless`)
 
 ## Hard Rules
 - **No wildcard FFI symbol globs:** Every imported C symbol must be explicitly listed in the package manifest.

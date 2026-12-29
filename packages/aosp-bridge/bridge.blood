@@ -49,6 +49,9 @@ pub struct SessionSnapshotMeta {
     pub display_cfg: DisplayConfig,
     pub sb_buffers: Vec<(u32, str)>,
     pub exc_messages: Vec<(u32, str)>,
+    pub flutter_active: bool,
+    pub flutter_vm_service_port: u16,
+    pub webview: WebViewState,
 }
 
 pub struct SimSession {
@@ -88,6 +91,10 @@ pub struct SimSession {
     pub exc_messages: Vec<(u32, str)>,
     pub cp_meta: Vec<SessionSnapshotMeta>,
     pub package_name: str,
+    pub flutter_active: bool,
+    pub flutter_vm_service_port: u16,
+    pub gpu_backend: str,
+    pub webview: WebViewState,
 }
 
 fn clone_view_node(v: ViewNode) -> ViewNode {
@@ -176,6 +183,10 @@ pub fn open_session(package_name: str, initial_wall_ns: u64) -> SimSession needs
         exc_messages: Vec.new(),
         cp_meta: Vec.new(),
         package_name: package_name.clone(),
+        flutter_active: false,
+        flutter_vm_service_port: 0u16,
+        gpu_backend: "software",
+        webview: new_webview_state(),
     }
 }
 
@@ -372,6 +383,48 @@ fn clone_kv_strs(src: [(u32, str)]) -> Vec<(u32, str)> {
     out
 }
 
+pub fn session_sync_webview_nodes(mut s: SimSession) {
+    let kept: Vec<ViewNode> = Vec.new()
+    let i: u64 = 0u64
+    while i < s.views.len() {
+        if s.views[i].source != "webview" {
+            kept.push(clone_view_node(s.views[i]))
+        }
+        i += 1u64
+    }
+    s.views = kept
+    let wid = top_window_id(s.windows)
+    i = 0u64
+    while i < s.webview.dom_nodes.len() {
+        let d = s.webview.dom_nodes[i]
+        let id = s.next_node_id
+        s.next_node_id += 1u32
+        s.views.push(ViewNode {
+            node_id: id,
+            window_id: wid,
+            source: "webview",
+            role: d.role.clone(),
+            text: d.text.clone(),
+            content_desc: d.tag.clone(),
+            test_tag: d.dom_id.clone(),
+            left: d.left,
+            top: d.top,
+            right: d.right,
+            bottom: d.bottom,
+            enabled: true,
+            clickable: d.clickable,
+            focused: false,
+            checked: -1,
+        })
+        i += 1u64
+    }
+    if s.webview.active {
+        let wlayer = webview_render_layer(s.webview, 200u32)
+        render_pipeline.rp_set_external_layer(mut s.render, wlayer)
+    }
+    s.ui_revision += 1u64
+}
+
 pub fn session_checkpoint_create(mut s: SimSession, label: str) -> u32 needs { std.sys.Fs } fails { bsqlite.Error } {
     let cp_id = vm_core.vm_checkpoint_create(mut s.vm, label)
     let _ = s.db.exec("SAVEPOINT cp_${cp_id}")?
@@ -398,6 +451,9 @@ pub fn session_checkpoint_create(mut s: SimSession, label: str) -> u32 needs { s
         display_cfg: clone_display_config(s.display_cfg),
         sb_buffers: clone_kv_strs(s.sb_buffers),
         exc_messages: clone_kv_strs(s.exc_messages),
+        flutter_active: s.flutter_active,
+        flutter_vm_service_port: s.flutter_vm_service_port,
+        webview: webview_clone(s.webview),
     })
     cp_id
 }
@@ -433,6 +489,9 @@ pub fn session_checkpoint_rewind(mut s: SimSession, cp_id: u32) needs { std.sys.
             s.display_cfg = clone_display_config(s.cp_meta[i].display_cfg)
             s.sb_buffers = clone_kv_strs(s.cp_meta[i].sb_buffers)
             s.exc_messages = clone_kv_strs(s.cp_meta[i].exc_messages)
+            s.flutter_active = s.cp_meta[i].flutter_active
+            s.flutter_vm_service_port = s.cp_meta[i].flutter_vm_service_port
+            s.webview = webview_clone(s.cp_meta[i].webview)
             while s.cp_meta.len() > i + 1u64 {
                 try { let _ = s.cp_meta.pop()? } catch { std.NotFound => {} }
             }
@@ -1406,6 +1465,138 @@ fn handle_native_call(
         }
     }
 
+    // ---------- io.flutter.embedding.engine.FlutterJNI & TextureRegistry ----------
+    if class_name == "Lio/flutter/embedding/engine/FlutterJNI;" {
+        if method_name == "attachToNative" {
+            s.flutter_active = true
+            s.logs.push(LogEntry {
+                level: "I", tag: "FlutterJNI", message: "attached",
+                uptime_ms: s.vm.scheduler.clock.uptime_ns / vm_core.NS_PER_MS,
+            })
+            return vm_core.Val.Int(0)
+        }
+        if method_name == "setVmServicePort" && args.len() >= 1u64 {
+            s.flutter_active = true
+            s.flutter_vm_service_port = vm_core.val_as_int(args[0]).to_u16()
+            return vm_core.Val.Int(0)
+        }
+        if method_name == "updateSemanticsNode" && args.len() >= 7u64 {
+            s.flutter_active = true
+            let role = vm_core.get_string(s.vm.heap, vm_core.val_as_ref(args[0]))
+            let text = vm_core.get_string(s.vm.heap, vm_core.val_as_ref(args[1]))
+            let tag = vm_core.get_string(s.vm.heap, vm_core.val_as_ref(args[2]))
+            let wid = top_window_id(s.windows)
+            let id = session_add_compose_node_in_window(
+                mut s, wid, role, text, tag,
+                vm_core.val_as_int(args[3]), vm_core.val_as_int(args[4]),
+                vm_core.val_as_int(args[5]), vm_core.val_as_int(args[6]),
+                role == "button" || role == "input",
+            )
+            let vi = s.views.len() - 1u64
+            if id > 0u32 { s.views[vi].source = "flutter" }
+            return vm_core.Val.Int(id.to_i32())
+        }
+        if method_name == "markFrame" {
+            s.flutter_active = true
+            s.choreographer_frames += 1u64
+            session_sync_display_list(mut s, Option.None)
+            return vm_core.Val.Int(0)
+        }
+        if method_name == "setGpuBackend" && args.len() >= 1u64 {
+            s.gpu_backend = vm_core.get_string(s.vm.heap, vm_core.val_as_ref(args[0]))
+            return vm_core.Val.Int(0)
+        }
+    }
+    if class_name == "Lio/flutter/view/TextureRegistry;" {
+        if method_name == "createSurfaceTexture" {
+            s.flutter_active = true
+            let w: u32 = if args.len() >= 1u64 { vm_core.val_as_int(args[0]).to_u32() } else { 128u32 }
+            let h: u32 = if args.len() >= 2u64 { vm_core.val_as_int(args[1]).to_u32() } else { 128u32 }
+            let argb: u32 = if args.len() >= 3u64 { vm_core.val_as_int(args[2]).to_u32() } else { 0xFF0175C2u32 }
+            let a = ((argb >> 24u32) & 0xFFu32).to_u8()
+            let r = ((argb >> 16u32) & 0xFFu32).to_u8()
+            let g = ((argb >> 8u32) & 0xFFu32).to_u8()
+            let b = (argb & 0xFFu32).to_u8()
+            let n = w.to_u64() * h.to_u64()
+            let rgba: Vec<u8> = Vec.with_capacity(n * 4u64)
+            let i: u64 = 0u64
+            while i < n {
+                rgba.push(r); rgba.push(g); rgba.push(b); rgba.push(a)
+                i += 1u64
+            }
+            render_pipeline.rp_set_external_layer(mut s.render, render_pipeline.ExternalLayer {
+                layer_id: 100u32, source: "flutter", x: 16, y: 140, width: w, height: h, z_order: 10, opacity: 255u8, rgba: rgba,
+            })
+            return vm_core.Val.Int(100)
+        }
+    }
+
+    // ---------- android.webkit.WebView & CookieManager ----------
+    if class_name == "Landroid/webkit/CookieManager;" {
+        if method_name == "setCookie" && args.len() >= 2u64 {
+            let domain = vm_core.get_string(s.vm.heap, vm_core.val_as_ref(args[0]))
+            let kv = vm_core.get_string(s.vm.heap, vm_core.val_as_ref(args[1]))
+            let eq = str_index_of(kv, "=")
+            if eq > 0 {
+                webview_set_cookie(mut s.webview, domain, str_substr(kv, 0u64, eq.to_u64()), str_substr(kv, eq.to_u64() + 1u64, kv.len()))
+            } else {
+                webview_set_cookie(mut s.webview, domain, kv, "")
+            }
+            return vm_core.Val.Int(0)
+        }
+        if method_name == "getCookie" && args.len() >= 1u64 {
+            let url = vm_core.get_string(s.vm.heap, vm_core.val_as_ref(args[0]))
+            return vm_core.Val.Ref(vm_core.alloc_string(mut s.vm.heap, webview_get_cookie_header(s.webview, url)))
+        }
+    }
+    if class_name == "Landroid/webkit/WebView;" {
+        if method_name == "loadData" && args.len() >= 2u64 {
+            let base_url = vm_core.get_string(s.vm.heap, vm_core.val_as_ref(args[0]))
+            let html = vm_core.get_string(s.vm.heap, vm_core.val_as_ref(args[1]))
+            webview_load_data(mut s.webview, base_url, html)
+            session_sync_webview_nodes(mut s)
+            return vm_core.Val.Int(0)
+        }
+        if method_name == "loadUrl" && args.len() >= 1u64 {
+            let url = vm_core.get_string(s.vm.heap, vm_core.val_as_ref(args[0]))
+            let (_rc, rtt_ms) = webview_load_url_via_simnet(mut s.webview, mut s.sim_net, url)
+            if rtt_ms > 0u64 {
+                let _ = vm_core.sched_advance_ms(mut s.vm.scheduler, rtt_ms)
+                s.db.set_clock_wall_ns(s.vm.scheduler.clock.wall_ns.to_i64())
+            }
+            session_sync_webview_nodes(mut s)
+            return vm_core.Val.Int(0)
+        }
+        if method_name == "addJavascriptInterface" && args.len() >= 2u64 {
+            let obj_name = vm_core.get_string(s.vm.heap, vm_core.val_as_ref(args[0]))
+            let cls_name = vm_core.get_string(s.vm.heap, vm_core.val_as_ref(args[1]))
+            webview_add_js_interface(mut s.webview, obj_name, cls_name)
+            return vm_core.Val.Int(0)
+        }
+        if method_name == "evaluateJavascript" && args.len() >= 1u64 {
+            let script = vm_core.get_string(s.vm.heap, vm_core.val_as_ref(args[0]))
+            let (js_res, _cb_opt) = webview_eval_js(mut s.webview, script)
+            session_sync_webview_nodes(mut s)
+            return vm_core.Val.Ref(vm_core.alloc_string(mut s.vm.heap, js_res))
+        }
+        if method_name == "goBack" {
+            let ok = webview_go_back(mut s.webview)
+            if ok { session_sync_webview_nodes(mut s) }
+            return vm_core.Val.Int(if ok { 1 } else { 0 })
+        }
+        if method_name == "goForward" {
+            let ok = webview_go_forward(mut s.webview)
+            if ok { session_sync_webview_nodes(mut s) }
+            return vm_core.Val.Int(if ok { 1 } else { 0 })
+        }
+        if method_name == "getTitle" {
+            return vm_core.Val.Ref(vm_core.alloc_string(mut s.vm.heap, s.webview.title.clone()))
+        }
+        if method_name == "getUrl" {
+            return vm_core.Val.Ref(vm_core.alloc_string(mut s.vm.heap, s.webview.current_url.clone()))
+        }
+    }
+
     // ---------- invoke-polymorphic / invoke-custom ----------
     if class_name == "Ljava/lang/invoke/MethodHandle;" || class_name == "Ljava/lang/invoke/CallSite;" {
         if args.len() == 0u64 { return vm_core.Val.Int(0) }
@@ -1482,6 +1673,29 @@ pub fn session_dispatch_tap(
     }
     let (l, t, r, b, tag) = session_node_bounds(s, target_id)
     s.focused_node_id = target_id
+    if s.webview.active && tag.len() > 0u64 {
+        let nav_href = ""
+        let is_wv_node = false
+        let wi: u64 = 0u64
+        while wi < s.webview.dom_nodes.len() {
+            if s.webview.dom_nodes[wi].dom_id == tag {
+                is_wv_node = true
+                if s.webview.dom_nodes[wi].href.len() > 0u64 {
+                    nav_href = s.webview.dom_nodes[wi].href.clone()
+                }
+                break
+            }
+            wi += 1u64
+        }
+        if is_wv_node && nav_href.len() > 0u64 {
+            let (_rc, rtt_ms) = webview_load_url_via_simnet(mut s.webview, mut s.sim_net, nav_href)
+            if rtt_ms > 0u64 {
+                let _ = vm_core.sched_advance_ms(mut s.vm.scheduler, rtt_ms)
+                s.db.set_clock_wall_ns(s.vm.scheduler.clock.wall_ns.to_i64())
+            }
+            session_sync_webview_nodes(mut s)
+        }
+    }
     s.logs.push(LogEntry {
         level: "I", tag: "InputRouter", message: "tap n_${target_id} (${tag})",
         uptime_ms: s.vm.scheduler.clock.uptime_ns / vm_core.NS_PER_MS,
@@ -1525,6 +1739,10 @@ pub fn session_dispatch_text(
     if target_id == 0u32 { return false }
     let (_l, _t, _r, _b, tag) = session_node_bounds(s, target_id)
     session_set_view_text(mut s, target_id, text)
+    if s.webview.active && tag.len() > 0u64 {
+        let _ = webview_set_input_value(mut s.webview, tag, text)
+        session_sync_webview_nodes(mut s)
+    }
     s.focused_node_id = target_id
     if s.last_event_cb_class.len() > 0u64 && tag.len() > 0u64 {
         let cb_cls = s.last_event_cb_class.clone()
@@ -1745,6 +1963,16 @@ pub fn session_state_digest(s: SimSession) -> u64 {
     }
     if s.custom_cmds.len() > 0u64 {
         h = (h ^ s.custom_cmds.len()) * prime
+    }
+    if s.flutter_active {
+        h = (h ^ 0xF1077E20u64) * prime
+        h = (h ^ s.flutter_vm_service_port.to_u64()) * prime
+    }
+    if s.webview.active {
+        h = (h ^ 0x8EB71E80u64) * prime
+        h = (h ^ s.webview.revision) * prime
+        h = (h ^ s.webview.js_logs.len()) * prime
+        h = (h ^ s.webview.cookies.len()) * prime
     }
     h
 }

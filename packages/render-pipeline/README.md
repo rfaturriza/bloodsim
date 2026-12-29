@@ -2,15 +2,15 @@
 
 - **Specification:** [docs/SPEC-AOSP-GRAPHICS.md](../../docs/SPEC-AOSP-GRAPHICS.md)
 - **ADR:** [ADR-0004](../../docs/adr/0004-unified-offscreen-lazy-render-and-live-attach-gui.md)
-- **Target Phase:** Phase 2 (DisplayList + Skia Lazy Render), Phase 4 (Flutter ANGLE/SwiftShader + Host WebView)
+- **Target Phase:** Phase 2 (DisplayList + Skia Lazy Render), Phase 4 (ExternalLayer Compositor for Flutter EGL/GLESv2 + Headless/Host WebView)
 
 ## Responsibilities
 - Canonical `DisplayList` recorder & CPU-backed `Bitmap` store enabling instant rehydration.
 - 3-state Lazy Pixel Render state machine:
-  1. `SemanticOnly` (headless default — zero Skia calls, zero GPU context).
-  2. `OnDemandScreenshot` (one-shot Skia PNG/WebP render).
+  1. `SemanticOnly` (headless default — zero Skia/compositor calls, zero GPU context).
+  2. `OnDemandScreenshot` (one-shot PNG render with external layer compositing).
   3. `LiveAttached` (60/120 fps compositing into the Shared-Memory Triple-Buffer Ring).
-- Offscreen compositing coordination for **Skia C-API** (2D/text), **ANGLE + SwiftShader** (Flutter GLES/Impeller), and **Host WebView** (`WKWebView` / `WebKitGTK` / `WebView2` DOM + pixel layer).
+- Z-ordered alpha-blended `ExternalLayer` compositor (`compositor.blood`) with checkpoint/rewind snapshots coordinating **Skia C-API** (2D/text), **EGL/GLESv2** (Flutter / Mesa `llvmpipe` / ANGLE / SwiftShader), and **WebView** (`blood-dom-headless` or optional host `webview-c` pixel layer).
 
 ## Strict Boundaries
-- Never imports `std.Unsafe` or external C libraries directly; invokes prebuilt `skia-c`, `angle-c`, `swiftshader`, and `webview-c` only through typed wrappers exposed by [`packages/ffi-external`](../ffi-external/README.md).
+- Never imports `std.Unsafe` or external C libraries directly; invokes prebuilt `skia-c`, EGL/GLESv2, `angle-c`, `swiftshader`, and `webview-c` only through typed wrappers exposed by [`packages/ffi-external`](../ffi-external/README.md).

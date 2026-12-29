@@ -499,6 +499,43 @@ fn adb_read_service(fd: std.os.Fd) -> Option<str> needs { std.sys.Net } fails { 
     Option.Some(std.text.from_utf8_lossy(body))
 }
 
+fn adb_parse_u16(s: str) -> Option<u16> {
+    if s.len() == 0u64 { return Option.None }
+    let acc: u64 = 0u64
+    let i: u64 = 0u64
+    while i < s.len() {
+        let ch = s.byte(i)
+        if ch < 48u8 || ch > 57u8 { return Option.None }
+        acc = acc * 10u64 + (ch - 48u8).to_u64()
+        if acc > 65535u64 { return Option.None }
+        i += 1u64
+    }
+    if acc == 0u64 { Option.None } else { Option.Some(acc.to_u16()) }
+}
+
+fn adb_handle_tcp_relay(fd: std.os.Fd, target_port: u16) needs { std.sys.Net } fails { std.sys.IoError } {
+    let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: target_port }
+    let upstream = match try { Option.Some(std.sys.Net.connect(addr, .None)?) } catch { _ => Option<std.os.Fd>.None } {
+        .Some(u) => u,
+        .None => {
+            adb_send_fail(fd, "connect tcp:${target_port} failed")?
+            return
+        },
+    }
+    defer { std.sys.Net.close_quiet(move upstream) }
+    adb_send_okay(fd)?
+    let req_buf = std.bytes.Bytes.new()
+    let rn = std.sys.Net.recv_upto(fd, mut req_buf, 65536u64)?
+    if rn > 0u64 {
+        std.sys.Net.send(upstream, req_buf.into_vec())?
+        let resp_buf = std.bytes.Bytes.new()
+        let sn = std.sys.Net.recv_upto(upstream, mut resp_buf, 65536u64)?
+        if sn > 0u64 {
+            std.sys.Net.send(fd, resp_buf.into_vec())?
+        }
+    }
+}
+
 fn adb_handle_device_service(fd: std.os.Fd, mut ctrl: McpController) needs { std.sys.Fs, std.sys.Net, std.sys.Random } fails { std.sys.IoError, vm_core.VmError, bsqlite.Error, zip.Error } {
     match adb_read_service(fd)? {
         .Some(req) => {
@@ -506,6 +543,11 @@ fn adb_handle_device_service(fd: std.os.Fd, mut ctrl: McpController) needs { std
                 adb_handle_sync(fd, mut ctrl)?
             } else if adb_starts(req, "shell:") || adb_starts(req, "exec:") || adb_starts(req, "shell,") {
                 adb_handle_shell(fd, mut ctrl, adb_strip_shell_prefix(req))?
+            } else if adb_starts(req, "tcp:") {
+                match adb_parse_u16(adb_substr(req, 4u64, req.len())) {
+                    .Some(port) => adb_handle_tcp_relay(fd, port)?,
+                    .None => adb_send_fail(fd, "invalid tcp port: ${req}")?,
+                }
             } else if req == "jdwp" || req == "track-jdwp" {
                 adb_send_okay_payload(fd, "1000\n")?
             } else {

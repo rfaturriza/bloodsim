@@ -252,6 +252,10 @@ fn open_controller_for_apk(path: str, cache_dir: str) -> mcp_adb.McpController n
             let _ = aosp_bridge.session_invoke(mut s, "LComposeUiTestSuite;", "boot", "V", [])?
         } else if vm_core.vm_find_class_id(s.vm, "LReactNativeApp;") is .Some(_) {
             let _ = aosp_bridge.session_invoke(mut s, "LReactNativeApp;", "boot", "V", [])?
+        } else if vm_core.vm_find_class_id(s.vm, "LFlutterDemoApp;") is .Some(_) {
+            let _ = aosp_bridge.session_invoke(mut s, "LFlutterDemoApp;", "boot", "V", [])?
+        } else if vm_core.vm_find_class_id(s.vm, "LWebViewDemoApp;") is .Some(_) {
+            let _ = aosp_bridge.session_invoke(mut s, "LWebViewDemoApp;", "boot", "V", [])?
         }
         aosp_bridge.session_sync_display_list(mut s, Option.None)
     } catch {
@@ -597,7 +601,7 @@ fn load_apk_native_into_session(
     raw_bytes: [u8],
     run_entry: bool,
 ) -> (u64, u64, i32, i64, u64, bool, u64) needs { ffi_external.PosixExec, ffi_external.WinExec, ffi_external.DarwinJit, ffi_external.CApiDynLib } fails { vm_core.ApkError, elf_abi.ElfLoadError } {
-    if std.os.target() is .Windows {
+    if std.os.target() is .Windows && !(std.os.host_cpu() is .X86_64) {
         return (0u64, 0u64, 0, 0i64, 0u64, false, 0u64)
     }
     let host_abi = elf_abi.host_expected_android_abi()
@@ -898,12 +902,122 @@ fn cmd_test_parallel(path: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.S
     if summary.failed > 0u64 { 1u8 } else { 0u8 }
 }
 
+fn cmd_win64_elf_probe() -> u8 needs { std.sys.Stdio, ffi_external.PosixExec, ffi_external.WinExec, ffi_external.DarwinJit, ffi_external.CApiDynLib } fails { std.sys.IoError, elf_abi.ElfLoadError } {
+    let fixture = elf_abi.win64_build_synthetic_elf64_fixture()
+    let tr_ms2s = elf_abi.win64_emit_ms64_to_sysv_trampoline(0x12345678u64, 6u8)
+    let tr_s2m = elf_abi.win64_emit_sysv_to_ms64_trampoline(0x12345678u64, 6u8)
+    let guard_b = elf_abi.win64_emit_seh_dwarf_guard(0x12345678u64, 0x20000000u64)
+    let fs_sample: Vec<u8> = [
+        0x64u8, 0x48u8, 0x8Bu8, 0x04u8, 0x25u8, 0x28u8, 0x00u8, 0x00u8, 0x00u8,
+        0x64u8, 0x48u8, 0x3Bu8, 0x04u8, 0x25u8, 0x28u8, 0x00u8, 0x00u8, 0x00u8,
+    ]
+    let fs_rep = elf_abi.win64_scan_and_rewrite_fs_tls(mut fs_sample, 0x304u64, 0x2000u64)
+    let shim_tbl = elf_abi.win32_bionic_mapping_table()
+
+    let executed = false
+    let jni_ver: i32 = 0
+    let reg_nat: u64 = 0u64
+    let add_res: i64 = 0i64
+    let spawn_res: i64 = 0i64
+    let win_fs_patches: u64 = 0u64
+    let guard_after: u64 = 0u64
+    let vm_mode = "ModeA_Deterministic"
+
+    if std.os.host_cpu() is .X86_64 {
+        let reg = elf_abi.elf_registry_new()?
+        defer { elf_abi.elf_registry_free(move reg) }
+        let idx = elf_abi.elf_registry_load(mut reg, "libwin64fixture.so", fixture)?
+        executed = true
+        jni_ver = reg.libs[idx].jni_onload_version
+        reg_nat = reg.libs[idx].registered_natives.len()
+        win_fs_patches = reg.libs[idx].win64_fs_patches
+        add_res = elf_abi.elf_registry_call_i64_3(mut reg, "nativeWin64Add", 10i64, 20i64, 12i64) ?? -1i64
+        spawn_res = elf_abi.elf_registry_call_i64_3(mut reg, "nativeWin64Spawn", 0i64, 0i64, 0i64) ?? -1i64
+        if reg.mode_b_triggered {
+            vm_mode = "ModeB_MultiThread"
+        }
+        guard_after = ffi_external.shim_win_guard_flag(reg.shim)
+    }
+
+    std.sys.Stdio.write_out(
+        "{\"status\":\"ok\",\"ms64_to_sysv_bytes\":${tr_ms2s.len()},\"sysv_to_ms64_bytes\":${tr_s2m.len()},\"dwarf_guard_bytes\":${guard_b.len()},\"fs_rewrites\":${fs_rep.patched_offsets.len()},\"fs_unrecognized\":${fs_rep.unrecognized_offsets.len()},\"win32_shim_mappings\":${shim_tbl.len()},\"executed\":${if executed { "true" } else { "false" }},\"jni_onload_version\":${jni_ver},\"registered_natives\":${reg_nat},\"add_result\":${add_res},\"spawn_result\":${spawn_res},\"win64_fs_patches\":${win_fs_patches},\"guard_flag_after\":${guard_after},\"vm_mode\":\"${vm_mode}\"}\n",
+    )?
+    0u8
+}
+
+fn cmd_gles_probe() -> u8 needs { std.sys.Env, std.sys.Stdio, ffi_external.PosixExec, ffi_external.WinExec, ffi_external.CApiDynLib, ffi_external.GlesDynLib } fails { std.sys.IoError } {
+    let egl_path = find_flag_value("--egl")
+    let gles_path = find_flag_value("--gles")
+    let gpu_mode = find_flag_value("--gpu")
+    let verify_px = has_flag("--verify-pixels")
+    let info = ffi_external.gles_probe(egl_path, gles_path, gpu_mode)
+    if verify_px && info.available {
+        let layers: Vec<ffi_external.GlesRectLayer> = [
+            ffi_external.GlesRectLayer { x: 8, y: 8, w: 16, h: 16, r: 1.0, g: 0.0, b: 0.0, a: 1.0 },
+        ]
+        match ffi_external.gles_render_offscreen(egl_path, gles_path, gpu_mode, 32u32, 32u32, 0.0, 0.5, 1.0, 1.0, layers) {
+            .Some(rgba) => {
+                let dig = render_pipeline.pixels_fnv1a_digest(rgba)
+                let o1 = (12u64 * 32u64 + 12u64) * 4u64
+                std.sys.Stdio.write_out(
+                    "{\"status\":\"ok\",\"available\":true,\"egl_lib\":\"${info.egl_lib}\",\"gles_lib\":\"${info.gles_lib}\",\"egl_major\":${info.egl_major},\"egl_minor\":${info.egl_minor},\"vendor\":\"${info.vendor}\",\"renderer\":\"${info.renderer}\",\"version\":\"${info.version}\",\"gpu_mode\":\"${info.gpu_mode}\",\"bytes\":${rgba.len()},\"pixels_digest\":${dig},\"px_0_0\":[${rgba[0]},${rgba[1]},${rgba[2]},${rgba[3]}],\"px_12_12\":[${rgba[o1]},${rgba[o1+1u64]},${rgba[o1+2u64]},${rgba[o1+3u64]}]}\n",
+                )?
+                return 0u8
+            },
+            .None => {},
+        }
+    }
+    std.sys.Stdio.write_out(
+        "{\"status\":\"ok\",\"available\":${if info.available { "true" } else { "false" }},\"egl_lib\":\"${info.egl_lib}\",\"gles_lib\":\"${info.gles_lib}\",\"egl_major\":${info.egl_major},\"egl_minor\":${info.egl_minor},\"vendor\":\"${info.vendor}\",\"renderer\":\"${info.renderer}\",\"version\":\"${info.version}\",\"gpu_mode\":\"${info.gpu_mode}\",\"bytes\":0}\n",
+    )?
+    0u8
+}
+
+fn cmd_webview_probe() -> u8 needs { std.sys.Env, std.sys.Stdio, ffi_external.CApiDynLib } fails { std.sys.IoError } {
+    let wv_path = find_flag_value("--webview")
+    let info = ffi_external.webview_probe_host(wv_path)
+    std.sys.Stdio.write_out(
+        "{\"status\":\"ok\",\"host_wrapper_available\":${if info.host_wrapper_available { "true" } else { "false" }},\"backend_name\":\"${info.backend_name}\",\"library_path\":\"${info.library_path}\",\"os_family\":\"${info.os_family}\",\"fallback_engine\":\"${info.fallback_engine}\"}\n",
+    )?
+    0u8
+}
+
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError, zip.Error, vm_core.ApkError, vm_core.DexError, vm_core.VmError, aosp_bridge.ArscError, aosp_bridge.SetupError, bsqlite.Error, mcp.Error, elf_abi.ElfLoadError, ffi_external.ExecMemError } {
     let cmd = std.sys.Env.arg(0u64) ?? "--version"
     let cache_dir = find_flag_value("--cache-dir")
     if cmd == "--version" || cmd == "-v" {
-        std.sys.Stdio.write_out("bloodsim 0.3.0-phase3 (blood 0.0.26, ModeA/B Zero-JVM, API 36, MCP+ADB+ELF64+Tier2+WebPreview)\n")?
+        std.sys.Stdio.write_out("bloodsim 0.4.0-phase4 (blood 0.0.26, ModeA/B Zero-JVM, API 36, Win64ELF64+FlutterGLES+WebView+MCP+ADB+Tier2)\n")?
         0u8
+    } else if cmd == "win64-elf-probe" {
+        provide { std.Unsafe } {
+            provide { ffi_external.PosixExec } {
+                provide { ffi_external.WinExec } {
+                    provide { ffi_external.DarwinJit } {
+                        provide { ffi_external.CApiDynLib } {
+                            cmd_win64_elf_probe()?
+                        }
+                    }
+                }
+            }
+        }
+    } else if cmd == "gles-probe" {
+        provide { std.Unsafe } {
+            provide { ffi_external.PosixExec } {
+                provide { ffi_external.WinExec } {
+                    provide { ffi_external.CApiDynLib } {
+                        provide { ffi_external.GlesDynLib } {
+                            cmd_gles_probe()?
+                        }
+                    }
+                }
+            }
+        }
+    } else if cmd == "webview-probe" {
+        provide { std.Unsafe } {
+            provide { ffi_external.CApiDynLib } {
+                cmd_webview_probe()?
+            }
+        }
     } else if cmd == "bench-snapshot" {
         run_bench_snapshot()?
     } else if cmd == "bench-tier2" {
@@ -1134,7 +1248,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random
             0u8
         }
     } else {
-        std.sys.Stdio.write_out("usage: bloodsim [--version | setup | render-probe | compat <apk> [--json] | elf-verify <apk> | bench-snapshot | bench-tier2 [--cache-dir <d>] | test <apk|--demo> [--parallel auto|N] [--repeat K] [--har <h>] | adb <apk|--demo> --port <p> | serve <apk|--demo> --port <p> | conformance | info <apk> | exec-dex | run <apk|--demo> [--mcp|--window] | serve-live | attach | replay]\n")?
+        std.sys.Stdio.write_out("usage: bloodsim [--version | setup | render-probe | gles-probe [--egl <p> --gles <p> --gpu auto|hardware|swiftshader --verify-pixels] | webview-probe [--webview <p>] | win64-elf-probe | compat <apk> [--json] | elf-verify <apk> | bench-snapshot | bench-tier2 [--cache-dir <d>] | test <apk|--demo> [--parallel auto|N] [--repeat K] [--har <h>] | adb <apk|--demo> --port <p> | serve <apk|--demo> --port <p> | conformance | info <apk> | exec-dex | run <apk|--demo> [--mcp|--window] | serve-live | attach | replay]\n")?
         2u8
     }
 }

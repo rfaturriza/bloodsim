@@ -70,3 +70,44 @@ test "DrawPath renders vector segments and closing edge deterministically" {
     assert rgba[off_diag + 1u64] == 255u8
 }
 
+test "ExternalLayer compositor respects z-order, alpha, SemanticOnly, and rewind" {
+    let rp = new_render_pipeline(16u32, 16u32)
+    rp_push_cmd(mut rp, DrawCmd.Clear(0xFF0000FFu32)) // blue bg
+    rp_commit_frame(mut rp, Option.None)
+    assert rp.rasterize_count == 0u64
+    rp_checkpoint(mut rp) // idx 0: zero layers
+
+    let red_px: Vec<u8> = Vec.with_capacity(4u64 * 4u64 * 4u64)
+    let i: u64 = 0u64
+    while i < 16u64 {
+        red_px.push(255u8); red_px.push(0u8); red_px.push(0u8); red_px.push(255u8)
+        i += 1u64
+    }
+    let green_px: Vec<u8> = Vec.with_capacity(4u64 * 4u64 * 4u64)
+    i = 0u64
+    while i < 16u64 {
+        green_px.push(0u8); green_px.push(255u8); green_px.push(0u8); green_px.push(128u8)
+        i += 1u64
+    }
+    rp_set_external_layer(mut rp, ExternalLayer { layer_id: 2u32, source: "webview", x: 4, y: 4, width: 4u32, height: 4u32, z_order: 20, opacity: 255u8, rgba: green_px })
+    rp_set_external_layer(mut rp, ExternalLayer { layer_id: 1u32, source: "flutter", x: 4, y: 4, width: 4u32, height: 4u32, z_order: 10, opacity: 255u8, rgba: red_px })
+    rp_push_cmd(mut rp, DrawCmd.Clear(0xFF0000FFu32))
+    rp_commit_frame(mut rp, Option.None)
+    assert rp.rasterize_count == 0u64 // still headless SemanticOnly
+
+    let rgba = rp_attach_viewer(mut rp, Option.None)
+    // Corner (0,0) remains blue
+    assert rgba[0] == 0u8 && rgba[1] == 0u8 && rgba[2] == 255u8
+    // Overlap (5,5) has ~50% green over red
+    let ov = (5u64 * 16u64 + 5u64) * 4u64
+    assert rgba[ov] >= 125u8 && rgba[ov] <= 130u8
+    assert rgba[ov + 1u64] >= 126u8 && rgba[ov + 1u64] <= 131u8
+    assert rgba[ov + 2u64] == 0u8
+
+    // Rewind to idx 0 restores pure blue background
+    rp_rewind(mut rp, 0u64, Option.None)
+    assert rp.external_layers.len() == 0u64
+    assert rp.last_rgba[ov] == 0u8 && rp.last_rgba[ov + 1u64] == 0u8 && rp.last_rgba[ov + 2u64] == 255u8
+}
+
+

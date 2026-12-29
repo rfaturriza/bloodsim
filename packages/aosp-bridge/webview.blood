@@ -1,0 +1,587 @@
+// Pure-Blood headless offscreen WebView engine (`packages/aosp-bridge`).
+// Supports deterministic HTML DOM parsing, `shouldInterceptRequest` routed through `SimNet`,
+// `CookieManager`, navigation history (`goBack`/`goForward`), minimal `evaluateJavascript`,
+// `@JavascriptInterface` bridge calls, click/type DOM mutations, offscreen RGBA layer generation,
+// and full CoW checkpoint/rewind cloning. Zero FFI, zero host browser required.
+namespace aosp_bridge
+
+pub struct WebViewDomNode {
+    pub dom_id: str,
+    pub tag: str,
+    pub role: str,
+    pub text: str,
+    pub href: str,
+    pub input_value: str,
+    pub clickable: bool,
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
+pub struct WebViewCookie {
+    pub domain: str,
+    pub name: str,
+    pub value: str,
+}
+
+pub struct WebViewBridgeBinding {
+    pub object_name: str,
+    pub class_name: str,
+}
+
+pub struct WebViewState {
+    pub active: bool,
+    pub backend: str,
+    pub current_url: str,
+    pub title: str,
+    pub html: str,
+    pub history: Vec<str>,
+    pub history_html: Vec<str>,
+    pub history_idx: i32,
+    pub dom_nodes: Vec<WebViewDomNode>,
+    pub cookies: Vec<WebViewCookie>,
+    pub bindings: Vec<WebViewBridgeBinding>,
+    pub last_js_result: str,
+    pub js_logs: Vec<str>,
+    pub left: i32,
+    pub top: i32,
+    pub width: u32,
+    pub height: u32,
+    pub revision: u64,
+}
+
+pub fn new_webview_state() -> WebViewState {
+    WebViewState {
+        active: false,
+        backend: "blood-dom-headless",
+        current_url: "about:blank",
+        title: "",
+        html: "",
+        history: Vec.new(),
+        history_html: Vec.new(),
+        history_idx: -1,
+        dom_nodes: Vec.new(),
+        cookies: Vec.new(),
+        bindings: Vec.new(),
+        last_js_result: "",
+        js_logs: Vec.new(),
+        left: 0,
+        top: 64,
+        width: 360u32,
+        height: 480u32,
+        revision: 0u64,
+    }
+}
+
+pub fn webview_clone(w: WebViewState) -> WebViewState {
+    let nodes: Vec<WebViewDomNode> = Vec.with_capacity(w.dom_nodes.len())
+    let i: u64 = 0u64
+    while i < w.dom_nodes.len() {
+        let n = w.dom_nodes[i]
+        nodes.push(WebViewDomNode {
+            dom_id: n.dom_id.clone(),
+            tag: n.tag.clone(),
+            role: n.role.clone(),
+            text: n.text.clone(),
+            href: n.href.clone(),
+            input_value: n.input_value.clone(),
+            clickable: n.clickable,
+            left: n.left,
+            top: n.top,
+            right: n.right,
+            bottom: n.bottom,
+        })
+        i += 1u64
+    }
+    let cooks: Vec<WebViewCookie> = Vec.with_capacity(w.cookies.len())
+    i = 0u64
+    while i < w.cookies.len() {
+        let c = w.cookies[i]
+        cooks.push(WebViewCookie {
+            domain: c.domain.clone(),
+            name: c.name.clone(),
+            value: c.value.clone(),
+        })
+        i += 1u64
+    }
+    let binds: Vec<WebViewBridgeBinding> = Vec.with_capacity(w.bindings.len())
+    i = 0u64
+    while i < w.bindings.len() {
+        let b = w.bindings[i]
+        binds.push(WebViewBridgeBinding {
+            object_name: b.object_name.clone(),
+            class_name: b.class_name.clone(),
+        })
+        i += 1u64
+    }
+    let hist: Vec<str> = Vec.with_capacity(w.history.len())
+    i = 0u64
+    while i < w.history.len() { hist.push(w.history[i].clone()); i += 1u64 }
+    let hhtml: Vec<str> = Vec.with_capacity(w.history_html.len())
+    i = 0u64
+    while i < w.history_html.len() { hhtml.push(w.history_html[i].clone()); i += 1u64 }
+    let jlogs: Vec<str> = Vec.with_capacity(w.js_logs.len())
+    i = 0u64
+    while i < w.js_logs.len() { jlogs.push(w.js_logs[i].clone()); i += 1u64 }
+
+    WebViewState {
+        active: w.active,
+        backend: w.backend.clone(),
+        current_url: w.current_url.clone(),
+        title: w.title.clone(),
+        html: w.html.clone(),
+        history: hist,
+        history_html: hhtml,
+        history_idx: w.history_idx,
+        dom_nodes: nodes,
+        cookies: cooks,
+        bindings: binds,
+        last_js_result: w.last_js_result.clone(),
+        js_logs: jlogs,
+        left: w.left,
+        top: w.top,
+        width: w.width,
+        height: w.height,
+        revision: w.revision,
+    }
+}
+
+fn wv_lower_ascii(s: str) -> str {
+    let out: Vec<u8> = Vec.with_capacity(s.len())
+    let i: u64 = 0u64
+    while i < s.len() {
+        let ch = s.byte(i)
+        if ch >= 65u8 && ch <= 90u8 { out.push(ch + 32u8) } else { out.push(ch) }
+        i += 1u64
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+fn wv_trim(s: str) -> str {
+    let st: u64 = 0u64
+    while st < s.len() {
+        let b = s.byte(st)
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 { st += 1u64 } else { break }
+    }
+    let en = s.len()
+    while en > st {
+        let b = s.byte(en - 1u64)
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 { en -= 1u64 } else { break }
+    }
+    str_substr(s, st, en)
+}
+
+fn wv_extract_attr(tag_body: str, attr_name: str) -> str {
+    let low = wv_lower_ascii(tag_body)
+    let needle = "${wv_lower_ascii(attr_name)}="
+    let pos = str_index_of(low, needle)
+    if pos < 0 { return "" }
+    let idx = pos.to_u64() + needle.len()
+    if idx >= tag_body.len() { return "" }
+    let q = tag_body.byte(idx)
+    if q == 34u8 || q == 39u8 {
+        let start = idx + 1u64
+        let end = start
+        while end < tag_body.len() && tag_body.byte(end) != q {
+            end += 1u64
+        }
+        return str_substr(tag_body, start, end)
+    }
+    let end = idx
+    while end < tag_body.len() && tag_body.byte(end) != 32u8 && tag_body.byte(end) != 62u8 && tag_body.byte(end) != 47u8 {
+        end += 1u64
+    }
+    str_substr(tag_body, idx, end)
+}
+
+fn wv_tag_name(tag_body: str) -> str {
+    let start: u64 = 0u64
+    if tag_body.len() > 0u64 && tag_body.byte(0u64) == 47u8 { start = 1u64 }
+    let end = start
+    while end < tag_body.len() {
+        let ch = tag_body.byte(end)
+        if ch == 32u8 || ch == 9u8 || ch == 10u8 || ch == 13u8 || ch == 47u8 { break }
+        end += 1u64
+    }
+    wv_lower_ascii(str_substr(tag_body, start, end))
+}
+
+fn wv_strip_quotes(s: str) -> str {
+    let t = wv_trim(s)
+    if t.len() >= 2u64 {
+        let f = t.byte(0u64)
+        let l = t.byte(t.len() - 1u64)
+        if (f == 34u8 && l == 34u8) || (f == 39u8 && l == 39u8) {
+            return str_substr(t, 1u64, t.len() - 1u64)
+        }
+    }
+    t
+}
+
+pub fn webview_parse_html(mut w: WebViewState, html: str) {
+    w.html = html.clone()
+    w.title = ""
+    w.dom_nodes.clear()
+    let y = w.top + 12
+    let auto_id: u32 = 1u32
+    let i: u64 = 0u64
+    while i < html.len() {
+        if html.byte(i) == 60u8 { // '<'
+            let gt = i + 1u64
+            while gt < html.len() && html.byte(gt) != 62u8 { gt += 1u64 }
+            if gt >= html.len() { break }
+            let body = str_substr(html, i + 1u64, gt)
+            let tname = wv_tag_name(body)
+            let is_close = body.len() > 0u64 && body.byte(0u64) == 47u8
+            if !is_close {
+                if tname == "input" {
+                    let dom_id = wv_extract_attr(body, "id")
+                    if dom_id.len() == 0u64 { dom_id = "wv_el_${auto_id}"; auto_id += 1u32 }
+                    let val = wv_extract_attr(body, "value")
+                    let placeholder = wv_extract_attr(body, "placeholder")
+                    w.dom_nodes.push(WebViewDomNode {
+                        dom_id: dom_id,
+                        tag: "input",
+                        role: "input",
+                        text: if val.len() > 0u64 { val.clone() } else { placeholder },
+                        href: "",
+                        input_value: val,
+                        clickable: true,
+                        left: w.left + 12,
+                        top: y,
+                        right: w.left + w.width.to_i32() - 12,
+                        bottom: y + 36,
+                    })
+                    y += 44
+                } else if tname == "title" || tname == "h1" || tname == "h2" || tname == "p" || tname == "button" || tname == "a" || tname == "span" || tname == "div" {
+                    let close_pat = "</${tname}>"
+                    let low_rest = wv_lower_ascii(str_substr(html, gt + 1u64, html.len()))
+                    let cpos = str_index_of(low_rest, close_pat)
+                    if cpos >= 0 {
+                        let inner = wv_trim(str_substr(html, gt + 1u64, gt + 1u64 + cpos.to_u64()))
+                        // Only emit leaf text/interactive elements to avoid duplicating outer <div> containers.
+                        if tname == "title" {
+                            w.title = inner
+                        } else if inner.len() > 0u64 && str_index_of(inner, "<") < 0 {
+                            let dom_id = wv_extract_attr(body, "id")
+                            if dom_id.len() == 0u64 { dom_id = "wv_el_${auto_id}"; auto_id += 1u32 }
+                            let href = wv_extract_attr(body, "href")
+                            let role = if tname == "button" || tname == "a" { "button" } else { "text" }
+                            let h_px = if tname == "h1" { 34 } else if tname == "button" || tname == "a" { 38 } else { 28 }
+                            w.dom_nodes.push(WebViewDomNode {
+                                dom_id: dom_id,
+                                tag: tname.clone(),
+                                role: role,
+                                text: inner,
+                                href: href,
+                                input_value: "",
+                                clickable: tname == "button" || tname == "a",
+                                left: w.left + 12,
+                                top: y,
+                                right: w.left + w.width.to_i32() - 12,
+                                bottom: y + h_px,
+                            })
+                            y += h_px + 8
+                        }
+                        if tname != "div" {
+                            i = gt + 1u64 + cpos.to_u64() + close_pat.len()
+                            continue
+                        }
+                    }
+                }
+            }
+            i = gt + 1u64
+        } else {
+            i += 1u64
+        }
+    }
+    w.active = true
+    w.revision += 1u64
+}
+
+pub fn webview_set_cookie(mut w: WebViewState, domain: str, name: str, value: str) {
+    let i: u64 = 0u64
+    while i < w.cookies.len() {
+        if w.cookies[i].domain == domain && w.cookies[i].name == name {
+            w.cookies[i].value = value.clone()
+            w.revision += 1u64
+            return
+        }
+        i += 1u64
+    }
+    w.cookies.push(WebViewCookie { domain: domain.clone(), name: name.clone(), value: value.clone() })
+    w.revision += 1u64
+}
+
+pub fn webview_get_cookie_header(w: WebViewState, url: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    let count: u64 = 0u64
+    while i < w.cookies.len() {
+        let c = w.cookies[i]
+        if c.domain.len() == 0u64 || str_index_of(url, c.domain) >= 0 {
+            if count > 0u64 { out.push_str("; ") }
+            out.push_str("${c.name}=${c.value}")
+            count += 1u64
+        }
+        i += 1u64
+    }
+    out.into_str_lossy()
+}
+
+pub fn webview_add_js_interface(mut w: WebViewState, obj_name: str, class_name: str) {
+    let i: u64 = 0u64
+    while i < w.bindings.len() {
+        if w.bindings[i].object_name == obj_name {
+            w.bindings[i].class_name = class_name.clone()
+            return
+        }
+        i += 1u64
+    }
+    w.bindings.push(WebViewBridgeBinding { object_name: obj_name.clone(), class_name: class_name.clone() })
+}
+
+fn wv_push_history(mut w: WebViewState, url: str, html: str) {
+    while w.history.len() > 0u64 && w.history_idx >= 0 && w.history.len().to_i32() > w.history_idx + 1 {
+        try { let _ = w.history.pop()? } catch { std.NotFound => {} }
+        try { let _ = w.history_html.pop()? } catch { std.NotFound => {} }
+    }
+    w.history.push(url.clone())
+    w.history_html.push(html.clone())
+    w.history_idx = w.history.len().to_i32() - 1
+}
+
+pub fn webview_load_data(mut w: WebViewState, base_url: str, html: str) {
+    w.current_url = base_url.clone()
+    webview_parse_html(mut w, html)
+    wv_push_history(mut w, base_url, html)
+}
+
+fn wv_split_url(url: str) -> (str, i32, str) {
+    let port: i32 = 443
+    let rest_start: u64 = 0u64
+    if str_index_of(url, "https://") == 0 {
+        port = 443
+        rest_start = 8u64
+    } else if str_index_of(url, "http://") == 0 {
+        port = 80
+        rest_start = 7u64
+    }
+    let rest = str_substr(url, rest_start, url.len())
+    let slash = str_index_of(rest, "/")
+    let host_port = if slash >= 0 { str_substr(rest, 0u64, slash.to_u64()) } else { rest.clone() }
+    let path = if slash >= 0 { str_substr(rest, slash.to_u64(), rest.len()) } else { "/" }
+    let colon = str_index_of(host_port, ":")
+    if colon >= 0 {
+        let host = str_substr(host_port, 0u64, colon.to_u64())
+        let p_str = str_substr(host_port, colon.to_u64() + 1u64, host_port.len())
+        let acc: i32 = 0
+        let i: u64 = 0u64
+        while i < p_str.len() {
+            let ch = p_str.byte(i)
+            if ch >= 48u8 && ch <= 57u8 { acc = acc * 10 + (ch - 48u8).to_i32() }
+            i += 1u64
+        }
+        if acc > 0 { port = acc }
+        return (host, port, path)
+    }
+    (host_port, port, path)
+}
+
+fn wv_strip_http_headers(resp: str) -> str {
+    if str_index_of(resp, "HTTP/") == 0 {
+        let sep = str_index_of(resp, "\r\n\r\n")
+        if sep >= 0 {
+            return str_substr(resp, sep.to_u64() + 4u64, resp.len())
+        }
+        let sep_lf = str_index_of(resp, "\n\n")
+        if sep_lf >= 0 {
+            return str_substr(resp, sep_lf.to_u64() + 2u64, resp.len())
+        }
+    }
+    resp.clone()
+}
+
+// Intercepts URL loads through deterministic `SimNet` (Replay / HAR / Offline).
+pub fn webview_load_url_via_simnet(mut w: WebViewState, mut net: SimNet, url: str) -> (i32, u64) {
+    let (host, port, path) = wv_split_url(url)
+    let fd = simnet_socket(mut net)
+    let _ = simnet_connect(mut net, fd, host, port)
+    let cookie_hdr = webview_get_cookie_header(w, url)
+    let req = if cookie_hdr.len() > 0u64 {
+        "GET ${path} HTTP/1.1\r\nHost: ${host}\r\nCookie: ${cookie_hdr}\r\n\r\n"
+    } else {
+        "GET ${path} HTTP/1.1\r\nHost: ${host}\r\n\r\n"
+    }
+    let (rc, rtt_ms) = simnet_send(mut net, fd, req)
+    let raw_resp = simnet_recv(mut net, fd)
+    let _ = simnet_close(mut net, fd)
+    w.current_url = url.clone()
+    let body = wv_strip_http_headers(raw_resp)
+    if body.len() > 0u64 {
+        webview_parse_html(mut w, body)
+        wv_push_history(mut w, url, body)
+    } else {
+        let fb_html = "<html><head><title>Offline</title></head><body><h1>Offline</h1><p>${url}</p></body></html>"
+        webview_parse_html(mut w, fb_html)
+        wv_push_history(mut w, url, fb_html)
+    }
+    (rc, rtt_ms)
+}
+
+pub fn webview_can_go_back(w: WebViewState) -> bool { w.history_idx > 0 }
+
+pub fn webview_go_back(mut w: WebViewState) -> bool {
+    if w.history_idx <= 0 { return false }
+    w.history_idx -= 1
+    let idx = w.history_idx.to_u64()
+    w.current_url = w.history[idx].clone()
+    webview_parse_html(mut w, w.history_html[idx].clone())
+    true
+}
+
+pub fn webview_go_forward(mut w: WebViewState) -> bool {
+    if w.history_idx < 0 || (w.history_idx + 1).to_u64() >= w.history.len() { return false }
+    w.history_idx += 1
+    let idx = w.history_idx.to_u64()
+    w.current_url = w.history[idx].clone()
+    webview_parse_html(mut w, w.history_html[idx].clone())
+    true
+}
+
+pub fn webview_set_input_value(mut w: WebViewState, dom_id: str, val: str) -> bool {
+    let i: u64 = 0u64
+    while i < w.dom_nodes.len() {
+        if w.dom_nodes[i].dom_id == dom_id {
+            w.dom_nodes[i].input_value = val.clone()
+            w.dom_nodes[i].text = val.clone()
+            w.revision += 1u64
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+pub fn webview_eval_js(mut w: WebViewState, script_in: str) -> (str, Option<(str, str, str)>) {
+    let s = wv_trim(script_in)
+    if s == "document.title" {
+        w.last_js_result = w.title.clone()
+        return (w.last_js_result.clone(), Option.None)
+    }
+    if s == "location.href" || s == "window.location.href" {
+        w.last_js_result = w.current_url.clone()
+        return (w.last_js_result.clone(), Option.None)
+    }
+    if s == "document.cookie" {
+        w.last_js_result = webview_get_cookie_header(w, w.current_url)
+        return (w.last_js_result.clone(), Option.None)
+    }
+    // document.getElementById('id').textContent = 'new'  OR  read
+    let get_el_pat = "document.getElementById("
+    if str_index_of(s, get_el_pat) == 0 {
+        let lp = get_el_pat.len()
+        let rp = str_index_of(str_substr(s, lp, s.len()), ")")
+        if rp > 0 {
+            let id_raw = str_substr(s, lp, lp + rp.to_u64())
+            let dom_id = wv_strip_quotes(id_raw)
+            let rest = str_substr(s, lp + rp.to_u64() + 1u64, s.len())
+            if str_index_of(rest, ".textContent") == 0 {
+                let eq = str_index_of(rest, "=")
+                let i: u64 = 0u64
+                if eq >= 0 {
+                    let nv = wv_strip_quotes(str_substr(rest, eq.to_u64() + 1u64, rest.len()))
+                    while i < w.dom_nodes.len() {
+                        if w.dom_nodes[i].dom_id == dom_id {
+                            w.dom_nodes[i].text = nv.clone()
+                            w.revision += 1u64
+                        }
+                        i += 1u64
+                    }
+                    w.last_js_result = nv
+                    return (w.last_js_result.clone(), Option.None)
+                }
+                while i < w.dom_nodes.len() {
+                    if w.dom_nodes[i].dom_id == dom_id {
+                        w.last_js_result = w.dom_nodes[i].text.clone()
+                        return (w.last_js_result.clone(), Option.None)
+                    }
+                    i += 1u64
+                }
+            } else if str_index_of(rest, ".value") == 0 {
+                let eq = str_index_of(rest, "=")
+                let i: u64 = 0u64
+                if eq >= 0 {
+                    let nv = wv_strip_quotes(str_substr(rest, eq.to_u64() + 1u64, rest.len()))
+                    let _ = webview_set_input_value(mut w, dom_id, nv)
+                    w.last_js_result = nv
+                    return (w.last_js_result.clone(), Option.None)
+                }
+                while i < w.dom_nodes.len() {
+                    if w.dom_nodes[i].dom_id == dom_id {
+                        w.last_js_result = w.dom_nodes[i].input_value.clone()
+                        return (w.last_js_result.clone(), Option.None)
+                    }
+                    i += 1u64
+                }
+            }
+        }
+    }
+    // Check @JavascriptInterface calls: window.<obj>.<method>('arg') or <obj>.<method>('arg')
+    let bi: u64 = 0u64
+    while bi < w.bindings.len() {
+        let b = w.bindings[bi]
+        let p1 = "window.${b.object_name}."
+        let p2 = "${b.object_name}."
+        let prefix = if str_index_of(s, p1) == 0 { p1 } else if str_index_of(s, p2) == 0 { p2 } else { "" }
+        if prefix.len() > 0u64 {
+            let tail = str_substr(s, prefix.len(), s.len())
+            let open_p = str_index_of(tail, "(")
+            let close_p = str_index_of(tail, ")")
+            if open_p > 0 && close_p > open_p {
+                let mname = wv_trim(str_substr(tail, 0u64, open_p.to_u64()))
+                let arg = wv_strip_quotes(str_substr(tail, open_p.to_u64() + 1u64, close_p.to_u64()))
+                w.js_logs.push("${b.object_name}.${mname}(${arg})")
+                w.last_js_result = "dispatched:${b.object_name}.${mname}"
+                return (w.last_js_result.clone(), Option.Some((b.class_name.clone(), mname, arg)))
+            }
+        }
+        bi += 1u64
+    }
+    w.last_js_result = ""
+    ("", Option.None)
+}
+
+pub fn webview_render_layer(w: WebViewState, layer_id: u32) -> render_pipeline.ExternalLayer {
+    let dl = render_pipeline.empty_display_list(w.width, w.height)
+    dl.commands.push(render_pipeline.DrawCmd.Clear(0xFFFFFFFFu32))
+    let i: u64 = 0u64
+    while i < w.dom_nodes.len() {
+        let n = w.dom_nodes[i]
+        let ry0 = n.top - w.top
+        let ry1 = n.bottom - w.top
+        let bg = if n.role == "button" { 0xFF1A73E8u32 } else if n.role == "input" { 0xFFF1F3F4u32 } else { 0xFFFFFFFFu32 }
+        let fg = if n.role == "button" { 0xFFFFFFFFu32 } else { 0xFF202124u32 }
+        dl.commands.push(render_pipeline.DrawCmd.DrawRoundRect {
+            left: 8, top: ry0, right: w.width.to_i32() - 8, bottom: ry1, radius: 4, argb: bg,
+        })
+        dl.commands.push(render_pipeline.DrawCmd.DrawText {
+            x: 16, y: ry0 + 8, text: n.text.clone(), argb: fg, scale: 1,
+        })
+        i += 1u64
+    }
+    let bm = render_pipeline.new_bitmap_store()
+    let rgba = render_pipeline.rasterize_display_list(dl, bm, Option.None)
+    render_pipeline.ExternalLayer {
+        layer_id: layer_id,
+        source: "webview",
+        x: w.left,
+        y: w.top,
+        width: w.width,
+        height: w.height,
+        z_order: 15,
+        opacity: 255u8,
+        rgba: rgba,
+    }
+}
