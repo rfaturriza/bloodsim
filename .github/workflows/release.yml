@@ -1,0 +1,212 @@
+name: release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to build/publish (e.g. v0.4.0-alpha.1)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  create-release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          if [ -n "$INPUT_TAG" ]; then
+            TAG="$INPUT_TAG"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+      - name: Extract notes from CHANGELOG.md and create/update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          VER="${TAG#v}"
+          python3 - "$VER" "$RUNNER_TEMP/release-notes.md" <<'PY'
+          import pathlib, re, sys
+          ver, out_path = sys.argv[1], sys.argv[2]
+          text = pathlib.Path("CHANGELOG.md").read_text(encoding="utf-8")
+          pat = re.compile(rf"^## \[{re.escape(ver)}\][^\n]*\n(.*?)(?=^## \[|\Z)", re.M | re.S)
+          m = pat.search(text)
+          if m:
+              notes = m.group(1).strip() + "\n"
+          else:
+              notes = f"Experimental release `{ver}` of `bloodsim` built with pinned `anomalyco/blood v0.0.26`.\n"
+          pathlib.Path(out_path).write_text(notes, encoding="utf-8")
+          PY
+          PRERELEASE_FLAG=()
+          if [[ "$TAG" == *-* ]]; then
+            PRERELEASE_FLAG=(--prerelease)
+          fi
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" --title "bloodsim $TAG (Experimental)" --notes-file "$RUNNER_TEMP/release-notes.md" "${PRERELEASE_FLAG[@]}"
+          else
+            gh release create "$TAG" --title "bloodsim $TAG (Experimental)" --notes-file "$RUNNER_TEMP/release-notes.md" "${PRERELEASE_FLAG[@]}"
+          fi
+
+  build-linux-x86_64:
+    needs: create-release
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.create-release.outputs.tag }}
+      - name: Install host GLESv2/Mesa & C toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang gcc libegl1 libgles2 libgl1-mesa-dri libgbm1
+      - name: Install pinned Blood v0.0.26 (SHA-256 verified)
+        run: bash scripts/setup-blood.sh
+      - name: Verify, build, package, and upload Linux x86_64 asset
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.create-release.outputs.tag }}
+        run: |
+          export PATH="$HOME/.local/blood:$PATH"
+          blood check
+          blood test
+          PKG="$RUNNER_TEMP/pkg-linux"
+          mkdir -p "$PKG"
+          blood build --release -o "$PKG/bloodsim" packages/cli
+          size_b=$(wc -c < "$PKG/bloodsim")
+          echo "linux bloodsim bytes=$size_b"
+          test "$size_b" -le 26214400
+          "$PKG/bloodsim" --version
+          snap=$("$PKG/bloodsim" bench-snapshot)
+          echo "$snap"
+          echo "$snap" | grep -q "digest=16089207636296603048"
+          cp LICENSE NOTICE README.md CHANGELOG.md "$PKG/"
+          ART="bloodsim-${TAG}-linux-x86_64.tar.gz"
+          tar -C "$PKG" -czf "$RUNNER_TEMP/$ART" bloodsim LICENSE NOTICE README.md CHANGELOG.md
+          (cd "$RUNNER_TEMP" && sha256sum "$ART" > "${ART}.sha256")
+          cat "$RUNNER_TEMP/${ART}.sha256"
+          gh release upload "$TAG" "$RUNNER_TEMP/$ART" "$RUNNER_TEMP/${ART}.sha256" --clobber
+
+  build-windows-x86_64:
+    needs: create-release
+    runs-on: windows-2025
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          clean: true
+          ref: ${{ needs.create-release.outputs.tag }}
+      - name: Configure VS x64 Native Tools and LLVM (Clang + lld-link)
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if ([string]::IsNullOrWhiteSpace($vsPath)) {
+            throw "Visual Studio C++ Build Tools (x64) not found."
+          }
+          Import-Module (Join-Path $vsPath "Common7\Tools\Microsoft.VisualStudio.DevShell.dll")
+          $before = $env:PATH -split ';'
+          Enter-VsDevShell -VsInstallPath $vsPath -Arch amd64 -HostArch amd64 -SkipAutomaticLocation | Out-Null
+          ($env:PATH -split ';') | Where-Object { $_ -and ($before -notcontains $_) } | ForEach-Object {
+            $_ | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          }
+          foreach ($v in @("INCLUDE", "LIB", "LIBPATH", "WindowsSdkDir", "WindowsSDKVersion", "VCToolsInstallDir")) {
+            $val = [Environment]::GetEnvironmentVariable($v)
+            if (-not [string]::IsNullOrWhiteSpace($val)) {
+              "$v=$val" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+            }
+          }
+          if (-not (Get-Command clang -ErrorAction SilentlyContinue)) {
+            if (Test-Path "C:\Program Files\LLVM\bin\clang.exe") {
+              "C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+            } else {
+              choco install llvm -y --no-progress
+              "C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+            }
+          }
+      - name: Install pinned Blood v0.0.26 (SHA-256 verified)
+        run: pwsh -File scripts/setup-blood.ps1
+      - name: Verify, build, package, and upload Windows x86_64 asset
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.create-release.outputs.tag }}
+        run: |
+          $env:PATH = "$env:USERPROFILE\.local\blood;$env:PATH"
+          blood check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          blood test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $pkg = Join-Path $env:RUNNER_TEMP "pkg-win"
+          New-Item -ItemType Directory -Force -Path $pkg | Out-Null
+          $exe = Join-Path $pkg "bloodsim.exe"
+          blood build --release -o $exe packages/cli
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $sz = (Get-Item $exe).Length
+          Write-Host "windows bloodsim.exe bytes=$sz"
+          if ($sz -gt 26214400) { throw "Binary exceeds 25 MB limit: $sz" }
+          & $exe --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $snap = & $exe bench-snapshot
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Write-Host $snap
+          if ($snap -notmatch "digest=16089207636296603048") { throw "Unexpected bench-snapshot digest: $snap" }
+          Copy-Item LICENSE, NOTICE, README.md, CHANGELOG.md -Destination $pkg
+          $art = "bloodsim-${env:TAG}-windows-x86_64.zip"
+          $zipPath = Join-Path $env:RUNNER_TEMP $art
+          Compress-Archive -Path "$pkg\*" -DestinationPath $zipPath -Force
+          $hash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLower()
+          $shaPath = "${zipPath}.sha256"
+          "$hash  $art" | Out-File -FilePath $shaPath -Encoding ascii -NoNewline
+          Write-Host "$hash  $art"
+          gh release upload "$env:TAG" $zipPath $shaPath --clobber
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+  build-macos-arm64:
+    needs: create-release
+    runs-on: macos-26
+    timeout-minutes: 25
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.create-release.outputs.tag }}
+      - name: Install pinned Blood v0.0.26 (SHA-256 verified)
+        run: bash scripts/setup-blood.sh
+      - name: Verify, build, package, and upload macOS arm64 asset
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.create-release.outputs.tag }}
+        run: |
+          export PATH="$HOME/.local/blood:$PATH"
+          blood check
+          blood test
+          PKG="$RUNNER_TEMP/pkg-macos"
+          mkdir -p "$PKG"
+          blood build --release -o "$PKG/bloodsim" packages/cli
+          size_b=$(wc -c < "$PKG/bloodsim")
+          echo "macos bloodsim bytes=$size_b"
+          test "$size_b" -le 26214400
+          "$PKG/bloodsim" --version
+          snap=$("$PKG/bloodsim" bench-snapshot)
+          echo "$snap"
+          echo "$snap" | grep -q "digest=16089207636296603048"
+          cp LICENSE NOTICE README.md CHANGELOG.md "$PKG/"
+          ART="bloodsim-${TAG}-macos-arm64.tar.gz"
+          tar -C "$PKG" -czf "$RUNNER_TEMP/$ART" bloodsim LICENSE NOTICE README.md CHANGELOG.md
+          (cd "$RUNNER_TEMP" && shasum -a 256 "$ART" > "${ART}.sha256")
+          cat "$RUNNER_TEMP/${ART}.sha256"
+          gh release upload "$TAG" "$RUNNER_TEMP/$ART" "$RUNNER_TEMP/${ART}.sha256" --clobber
