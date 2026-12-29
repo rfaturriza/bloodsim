@@ -1,0 +1,108 @@
+// Phase 0 Spike 2: Pure-Blood dynamic C-API offscreen 2D canvas -> PNG.
+// Uses the exact ADR-0003 / ADR-0005 pattern (dlopen + dlsym + @indirect opaque handles)
+// with zero local C/asm source files. Exercises system libcairo.so.2 identically to prebuilt skia-c.
+namespace c_api_canvas
+
+extern service DynLib {
+    fn dlopen(name: std.ffi.CStr, flags: i32) -> u64 = "dlopen"
+    fn dlsym(handle: u64, symbol: std.ffi.CStr) -> u64 = "dlsym"
+    fn dlclose(handle: u64) -> i32 = "dlclose"
+    @indirect fn surface_create(fp: u64, format: i32, width: i32, height: i32) -> u64
+    @indirect fn cairo_create(fp: u64, surface: u64) -> u64
+    @indirect fn set_source_rgba(fp: u64, cr: u64, r: f64, g: f64, b: f64, a: f64)
+    @indirect fn rectangle(fp: u64, cr: u64, x: f64, y: f64, w: f64, h: f64)
+    @indirect fn fill(fp: u64, cr: u64)
+    @indirect fn surface_flush(fp: u64, surface: u64)
+    @indirect fn surface_get_data(fp: u64, surface: u64) -> u64
+    @indirect fn surface_write_to_png(fp: u64, surface: u64, path: std.ffi.CStr) -> i32
+    @indirect fn destroy(fp: u64, handle: u64)
+}
+
+const RTLD_LAZY: i32 = 1
+const CAIRO_FORMAT_ARGB32: i32 = 0
+const CAIRO_STATUS_SUCCESS: i32 = 0
+const OUT_PNG: str = "/tmp/bloodsim_phase0_canvas.png"
+
+fn must_sym(lib: u64, name: std.ffi.CStr) -> u64 needs { DynLib } {
+    let fp = DynLib.dlsym(lib, name)
+    assert fp != 0u64
+    fp
+}
+
+fn render_and_check() -> u64 needs { std.Unsafe, DynLib, std.sys.Fs } fails { std.sys.IoError } {
+    let lib = DynLib.dlopen(c"libcairo.so.2", RTLD_LAZY)
+    if lib == 0u64 {
+        return 0u64
+    }
+    defer { let _ = DynLib.dlclose(lib) }
+
+    let fn_surface_create = must_sym(lib, c"cairo_image_surface_create")
+    let fn_create = must_sym(lib, c"cairo_create")
+    let fn_rgba = must_sym(lib, c"cairo_set_source_rgba")
+    let fn_rect = must_sym(lib, c"cairo_rectangle")
+    let fn_fill = must_sym(lib, c"cairo_fill")
+    let fn_flush = must_sym(lib, c"cairo_surface_flush")
+    let fn_get_data = must_sym(lib, c"cairo_image_surface_get_data")
+    let fn_write_png = must_sym(lib, c"cairo_surface_write_to_png")
+    let fn_cr_destroy = must_sym(lib, c"cairo_destroy")
+    let fn_surf_destroy = must_sym(lib, c"cairo_surface_destroy")
+
+    let surf = DynLib.surface_create(fn_surface_create, CAIRO_FORMAT_ARGB32, 128, 128)
+    assert surf != 0u64
+    let cr = DynLib.cairo_create(fn_create, surf)
+    assert cr != 0u64
+
+    // Fill 128x128 background with crimson (R=0.80, G=0.13, B=0.20, A=1.0)
+    DynLib.set_source_rgba(fn_rgba, cr, 0.80, 0.13, 0.20, 1.0)
+    DynLib.rectangle(fn_rect, cr, 0.0, 0.0, 128.0, 128.0)
+    DynLib.fill(fn_fill, cr)
+
+    // Draw white inner badge rectangle at (32, 32, 64, 64)
+    DynLib.set_source_rgba(fn_rgba, cr, 1.0, 1.0, 1.0, 1.0)
+    DynLib.rectangle(fn_rect, cr, 32.0, 32.0, 64.0, 64.0)
+    DynLib.fill(fn_fill, cr)
+
+    DynLib.surface_flush(fn_flush, surf)
+
+    // Verify raw pixel buffer bytes directly (BGRA little-endian on x86_64)
+    let pixels = DynLib.surface_get_data(fn_get_data, surf)
+    assert pixels != 0u64
+    let p0 = std.ffi.Ptr.from_raw<u32>(pixels)
+    let corner_px = p0.read()
+    let center_px = p0.add(64u64 * 128u64 + 64u64).read()
+    assert corner_px != 0u32
+    assert center_px == 0xFFFFFFFFu32
+
+    let status = DynLib.surface_write_to_png(fn_write_png, surf, c"/tmp/bloodsim_phase0_canvas.png")
+    DynLib.destroy(fn_cr_destroy, cr)
+    DynLib.destroy(fn_surf_destroy, surf)
+    assert status == CAIRO_STATUS_SUCCESS
+
+    let data = std.sys.Fs.read_regular_bounded(OUT_PNG, 1024u64 * 1024u64)?
+    let n = data.len()
+    assert n > 100u64
+    assert data.byte(0u64) == 0x89u8 && data.byte(1u64) == 0x50u8 && data.byte(2u64) == 0x4Eu8 && data.byte(3u64) == 0x47u8
+    assert data.byte(4u64) == 0x0Du8 && data.byte(5u64) == 0x0Au8 && data.byte(6u64) == 0x1Au8 && data.byte(7u64) == 0x0Au8
+    n
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    let png_len = provide { std.Unsafe } {
+        provide { DynLib } {
+            render_and_check()?
+        }
+    }
+    std.sys.Stdio.write_out("PASS c_api_canvas: rendered 128x128 PNG via libcairo.so.2 (${png_len} bytes, magic verified)\n")?
+    0u8
+}
+
+test "dynamic C-API renders valid PNG offscreen" {
+    let png_len = provide { std.sys.SystemFs } {
+        provide { std.Unsafe } {
+            provide { DynLib } {
+                render_and_check()?
+            }
+        }
+    }
+    assert png_len > 100u64
+}

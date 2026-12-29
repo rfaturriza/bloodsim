@@ -32,11 +32,11 @@ This register tracks the highest-impact technical, toolchain, ABI, and schedule 
   - File minimal reproducible issues upstream. Only maintain a minimal internal compiler fork as a last resort if a P0 bug remains unfixed and blocks a Go/No-Go gate.
 
 ### R-02: Pure-Blood FFI Limits on COM / Obj-C / Windows SEH
-- **Context:** Blood FFI supports `@repr(C)` structs, `extern` functions, and callbacks, yet lacks inline assembly, custom `sysv_abi` annotations, native COM vtable syntax (`WebView2`), and Obj-C block/`objc_msgSend` ergonomics (`WKWebView`). Real-world Blood apps on Windows (`VeinExplorer`) currently use small C helpers for Win32/COM.
-- **Trigger:** Phase 0 spike fails to call `Skia`, `WebView2`/COM, or `VirtualAlloc` trampolines cleanly without writing C/asm.
+- **Context:** Blood FFI supports `@repr(C)` structs, `extern` functions, and callbacks, yet lacks inline assembly, custom `sysv_abi` annotations, and native COM vtable syntax (`WebView2`). Real-world Blood apps on Windows (`VeinExplorer`) currently use small C helpers for Win32/COM. **Phase 0 update ([PHASE-0-REPORT.md](PHASE-0-REPORT.md)):** `anomalyco/blood` v0.0.26 **does** ship `@indirect` (verified live on Linux `x86_64` for `mmap` RW→RX trampolines and `dlopen`/`dlsym`), `@objc`/`@objc_block` (`pkg/objc`), and `@c_fn(signal_safe: true)` — materially lowering macOS and trampoline risks.
+- **Trigger:** macOS/Windows Phase 0 spike fails to call `Skia`, `WebView2`/COM, or `VirtualAlloc` trampolines cleanly without writing C/asm.
 - **Mitigation:**
-  - Primary design uses **prebuilt external C-API wrappers** (`skia-c`, `angle-c`, `webview-c`) fetched during `bloodsim setup` plus Pure-Blood runtime machine-code emitters.
-  - Pre-agreed escape hatch in [ADR-0005](adr/0005-pure-blood-policy-and-phase-0-escape-hatch.md): if Phase 0 fails on Windows SEH/COM/Obj-C, formally amend ADR-0005 to permit either (a) one strictly isolated `<500 LOC` auditable PAL C shim, or (b) deferring Windows WebView/ELF until Blood compiler support matures.
+  - Primary design uses **prebuilt external C-API wrappers** (`skia-c`, `angle-c`, `webview-c`) fetched during `bloodsim setup` plus Pure-Blood runtime machine-code emitters invoked via `@indirect`.
+  - Pre-agreed escape hatch in [ADR-0005](adr/0005-pure-blood-policy-and-phase-0-escape-hatch.md): if Windows Phase 0 fails on SEH/COM, formally amend ADR-0005 to permit either (a) one strictly isolated `<500 LOC` auditable PAL C shim, or (b) deferring Windows WebView/ELF until Blood compiler support matures.
 
 ### R-03: AOSP API 36/37 JNI Bootstrapping Cliff
 - **Context:** Booting `ActivityThread`, `Resources`, and `ComposeView` triggers hundreds of undocumented/subtle native calls (`java.lang.Class`, `MethodHandle`, `sun.misc.Unsafe`, `ICU`, `AssetManager`, `Paint`/`FontMetrics`).
@@ -46,7 +46,7 @@ This register tracks the highest-impact technical, toolchain, ABI, and schedule 
   - Prioritize call-graph tracing (implement JNI methods strictly driven by real boot stack traces rather than speculatively implementing all of AOSP).
 
 ### R-04: Windows Native ELF64 `%fs:` TLS & DWARF/SEH Unwinding
-- **Context:** Linux `x86_64` `.so` libraries heavily use `%fs:0x28` stack canaries and `%fs:` TLS; Windows reserves `GS` for the TEB and forbids user-mode `FS` base changes. C++ DWARF `.eh_frame` unwinding conflicts with Windows SEH `.pdata`.
+- **Context:** Linux `x86_64` `.so` libraries heavily use `%fs:0x28` stack canaries and `%fs:` TLS; Windows reserves `GS` for the TEB and forbids user-mode `FS` base changes. C++ DWARF `.eh_frame` unwinding conflicts with Windows SEH `.pdata`. **Phase 0 update ([PHASE-0-REPORT.md](PHASE-0-REPORT.md)):** Blood v0.0.26's first-party `pkg/binfmt` already provides `elf64.blood`, `pe.blood`, `x86_isa_scan.blood`, and `patch.blood` (verified parsing ELF64 headers on Linux `x86_64`), giving `packages/elf-abi` a pure-Blood starting point.
 - **Trigger:** `libhermes.so` or `libflutter.so` fails binary rewrite coverage or crashes during C++ exception throw across JNI.
 - **Mitigation:**
   - Build a dedicated ELF rewrite verification test suite (`bloodsim compat` reports every unhandled `0x64` instruction pattern before launch).

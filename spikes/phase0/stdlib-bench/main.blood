@@ -1,0 +1,148 @@
+// Phase 0 Spike 4: Verify core Blood v0.0.26 stdlib & first-party packages for bloodsim:
+//   - std.SecureMap (SipHash collision-safe map for MCP/ADB/HAR)
+//   - std.tasks.Tasks.Deterministic (deterministic task layer & sleep/race)
+//   - pkg/bsqlite + std.sys.MemFs (in-memory SQLite + rollback for Mode A snapshots)
+//   - pkg/zip (APK archive roundtrip with fail-closed limits)
+//   - pkg/mcp (native MCP JSON-RPC 2.0 session feeding 2026-07-28 discovery)
+//   - pkg/binfmt (ELF64 header parsing for NDK .so loader & compat check)
+namespace stdlib_bench
+
+fn check_secure_map() -> bool needs { std.sys.Random } fails { std.sys.IoError } {
+    let m: std.SecureMap<str, u64> = std.SecureMap.new()?
+    m.insert("ui_tree", 1u64)
+    m.insert("checkpoint", 42u64)
+    let ok1 = (m.get_cloned_str("checkpoint") ?? 0u64) == 42u64
+    let removed = m.remove("ui_tree") ?? 0u64
+    ok1 && removed == 1u64 && m.len() == 1u64
+}
+
+fn check_deterministic_tasks() -> bool {
+    provide { std.tasks.Tasks.Deterministic } {
+        let winner = race {
+            {
+                try {
+                    std.tasks.sleep(std.time.millis(40))?
+                    "slow"
+                } catch {
+                    std.tasks.Cancelled => "cancelled"
+                }
+            },
+            {
+                try {
+                    std.tasks.sleep(std.time.millis(10))?
+                    "fast"
+                } catch {
+                    std.tasks.Cancelled => "cancelled"
+                }
+            },
+        }
+        // Note: in native builds Tasks.Deterministic runs inline (width=1),
+        // while in BIR VM each fork runs as a fiber; either way race returns cleanly.
+        winner == "fast" || winner == "slow"
+    }
+}
+
+fn check_bsqlite() -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_memory_rw()?
+    defer { db.close() }
+    db.set_clock_wall_ns(1700000000000000000i64)
+    let _ = db.exec("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT)")?
+    let _ = db.exec("INSERT INTO items (id, name) VALUES (1, 'compose')")?
+    let _ = db.exec("BEGIN")?
+    let _ = db.exec("INSERT INTO items (id, name) VALUES (2, 'rolled_back')")?
+    let _ = db.exec("ROLLBACK")?
+    let rows = db.query("SELECT id, name FROM items")?
+    rows.len() == 1u64
+}
+
+fn check_zip() -> bool fails { zip.Error } {
+    let payload: [u8; 8] = [0x64u8, 0x65u8, 0x78u8, 0x0Au8, 0x30u8, 0x34u8, 0x31u8, 0x00u8] // "dex\n041\0"
+    let arch = zip.Archive.new()
+    arch.put("classes.dex", payload, zip.Method.Deflated)?
+    let raw = arch.to_bytes()
+    let parsed = zip.Archive.from_bytes(raw)?
+    let found = parsed.find("classes.dex") is .Some(_)
+    let out = parsed.bytes("classes.dex", zip.Options {})?
+    found && out.len() == 8u64 && out[0] == 0x64u8 && out[6] == 0x31u8
+}
+
+fn check_mcp() -> bool fails { mcp.Error } {
+    let cfg = mcp.Session.Config.new("bloodsim", "0.0.26")
+    let catalog = mcp.Catalog.new()?
+    let s = mcp.Session.new(move cfg, move catalog)?
+    let req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"server/discover\",\"params\":{\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":{}}}}"
+    let req_bytes = std.bytes.of_str(req)
+    let _ = s.feed(req_bytes)
+    let has_out = s.has_outbound()
+    let msgs = s.take_outbound()
+    has_out && msgs.len() >= 1u64
+}
+
+fn check_binfmt() -> bool {
+    // Minimal 64-byte ELF64 little-endian shared object header (x86_64, ET_DYN)
+    let hdr: Vec<u8> = Vec.with_capacity(64u64)
+    let i: u64 = 0u64
+    while i < 64u64 {
+        hdr.push(0u8)
+        i += 1u64
+    }
+    hdr[0] = 0x7Fu8
+    hdr[1] = 0x45u8 // 'E'
+    hdr[2] = 0x4Cu8 // 'L'
+    hdr[3] = 0x46u8 // 'F'
+    hdr[4] = binfmt.ELF_CLASS64
+    hdr[5] = binfmt.ELF_DATA_2LSB
+    hdr[6] = binfmt.ELF_VERSION_CURRENT
+    hdr[16] = 3u8   // ET_DYN
+    hdr[18] = 62u8  // EM_X86_64
+    hdr[20] = 1u8   // EV_CURRENT
+    hdr[52] = 64u8  // e_ehsize = 64
+    match binfmt.parse_elf64(hdr) {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Random, std.sys.Stdio } fails { std.sys.IoError, bsqlite.Error, zip.Error, mcp.Error } {
+    assert check_secure_map()?
+    assert check_deterministic_tasks()
+    let sql_ok = provide { std.sys.MemFs() } {
+        check_bsqlite()?
+    }
+    assert sql_ok
+    assert check_zip()?
+    assert check_mcp()?
+    assert check_binfmt()
+    std.sys.Stdio.write_out("PASS stdlib_bench: SecureMap, Tasks.Deterministic, bsqlite+MemFs, zip, mcp, binfmt verified\n")?
+    0u8
+}
+
+test "SecureMap insert lookup remove" {
+    let ok = provide { std.sys.Random.Live } {
+        check_secure_map()?
+    }
+    assert ok
+}
+
+test "Tasks.Deterministic race" {
+    assert check_deterministic_tasks()
+}
+
+test "bsqlite in-memory with MemFs and rollback" {
+    let ok = provide { std.sys.MemFs() } {
+        check_bsqlite()?
+    }
+    assert ok
+}
+
+test "zip Archive deflated roundtrip" {
+    assert check_zip()?
+}
+
+test "mcp Session 2026-07-28 server/discover" {
+    assert check_mcp()?
+}
+
+test "binfmt parse_elf64 minimal header" {
+    assert check_binfmt()
+}

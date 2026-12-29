@@ -1,0 +1,281 @@
+// Phase 0 Spike 3: Pure-Blood Shared-Memory Triple-Buffer Ring (BSIMFB01)
+// + Live Attach / Detach / Re-Attach IPC without restarting the headless producer.
+namespace shm_ipc
+
+extern service PosixShm {
+    fn shm_open(name: std.ffi.CStr, oflag: i32, mode: u32) -> i32 = "shm_open"
+    fn shm_unlink(name: std.ffi.CStr) -> i32 = "shm_unlink"
+    fn ftruncate(fd: i32, len: i64) -> i32 = "ftruncate"
+    fn mmap(addr: u64, len: std.ffi.CSize, prot: i32, flags: i32, fd: i32, offset: i64) -> u64 = "mmap"
+    fn munmap(addr: u64, len: std.ffi.CSize) -> i32 = "munmap"
+    fn close(fd: i32) -> i32 = "close"
+}
+
+const O_RDONLY: i32 = 0
+const O_RDWR: i32 = 2
+const O_CREAT: i32 = 64
+const SHM_MODE: u32 = 0o600u32
+const PROT_READ: i32 = 1
+const PROT_WRITE: i32 = 2
+const MAP_SHARED: i32 = 1
+const MAP_FAILED: u64 = 18446744073709551615u64
+
+const MAGIC_BSIMFB01: u64 = 0x313042464D495342u64 // "BSIMFB01" little-endian
+const HEADER_VERSION: u32 = 1u32
+const HEADER_SIZE: u64 = 4096u64
+const FB_WIDTH: u32 = 64u32
+const FB_HEIGHT: u32 = 64u32
+const FB_STRIDE: u32 = 256u32
+const SLOT_BYTES: u64 = 16384u64 // 64 * 64 * 4
+const TOTAL_SHM_BYTES: u64 = 53248u64 // HEADER_SIZE + 3 * SLOT_BYTES
+
+const RENDER_SEMANTIC_ONLY: u32 = 0u32
+const RENDER_LIVE_ATTACHED: u32 = 2u32
+const LEASE_AGENT_OWNED: u32 = 0u32
+
+// Header offsets (mirrors docs/ARCHITECTURE.md)
+const OFF_MAGIC: u64 = 0u64
+const OFF_VERSION: u64 = 8u64
+const OFF_WIDTH: u64 = 12u64
+const OFF_HEIGHT: u64 = 16u64
+const OFF_STRIDE: u64 = 20u64
+const OFF_WRITE_SEQ: u64 = 24u64
+const OFF_READ_SEQ: u64 = 32u64
+const OFF_RENDER_STATE: u64 = 40u64
+const OFF_INPUT_LEASE: u64 = 44u64
+const OFF_CHECKPOINT_EPOCH: u64 = 48u64
+const OFF_ACTIVE_SLOT: u64 = 56u64
+
+fn write_u32(base: u64, off: u64, val: u32) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<u32>(base + off).write(val)
+}
+
+fn read_u32(base: u64, off: u64) -> u32 needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<u32>(base + off).read()
+}
+
+fn write_u64(base: u64, off: u64, val: u64) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<u64>(base + off).write(val)
+}
+
+fn read_u64(base: u64, off: u64) -> u64 needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<u64>(base + off).read()
+}
+
+fn init_header(base: u64) needs { std.Unsafe } {
+    write_u64(base, OFF_MAGIC, MAGIC_BSIMFB01)
+    write_u32(base, OFF_VERSION, HEADER_VERSION)
+    write_u32(base, OFF_WIDTH, FB_WIDTH)
+    write_u32(base, OFF_HEIGHT, FB_HEIGHT)
+    write_u32(base, OFF_STRIDE, FB_STRIDE)
+    write_u64(base, OFF_WRITE_SEQ, 0u64)
+    write_u64(base, OFF_READ_SEQ, 0u64)
+    write_u32(base, OFF_RENDER_STATE, RENDER_SEMANTIC_ONLY)
+    write_u32(base, OFF_INPUT_LEASE, LEASE_AGENT_OWNED)
+    write_u64(base, OFF_CHECKPOINT_EPOCH, 0u64)
+    write_u32(base, OFF_ACTIVE_SLOT, 0u32)
+}
+
+fn slot_color(seq: u64) -> u32 {
+    if seq == 1u64 { 0xFFCC2233u32 }
+    else if seq == 2u64 { 0xFF11AA55u32 }
+    else { 0xFF2288EEu32 }
+}
+
+fn publish_frame(base: u64, seq: u64) needs { std.Unsafe } {
+    let slot = (seq - 1u64) % 3u64
+    let color = slot_color(seq)
+    let slot_base = base + HEADER_SIZE + slot * SLOT_BYTES
+    let p = std.ffi.MutPtr.from_raw<u32>(slot_base)
+    let count: u64 = (FB_WIDTH * FB_HEIGHT).to_u64()
+    let i: u64 = 0u64
+    while i < count {
+        p.write_at(i, color)
+        i += 1u64
+    }
+    write_u32(base, OFF_ACTIVE_SLOT, slot.to_u32())
+    write_u64(base, OFF_WRITE_SEQ, seq)
+}
+
+fn verify_frame(base: u64, expected_seq: u64) -> bool needs { std.Unsafe } {
+    if read_u64(base, OFF_MAGIC) != MAGIC_BSIMFB01 { return false }
+    if read_u32(base, OFF_VERSION) != HEADER_VERSION { return false }
+    if read_u32(base, OFF_WIDTH) != FB_WIDTH { return false }
+    if read_u32(base, OFF_HEIGHT) != FB_HEIGHT { return false }
+    if read_u32(base, OFF_RENDER_STATE) != RENDER_LIVE_ATTACHED { return false }
+    let seq = read_u64(base, OFF_WRITE_SEQ)
+    if seq != expected_seq { return false }
+    let slot = read_u32(base, OFF_ACTIVE_SLOT).to_u64()
+    let slot_base = base + HEADER_SIZE + slot * SLOT_BYTES
+    let p = std.ffi.Ptr.from_raw<u32>(slot_base)
+    let expected_color = slot_color(expected_seq)
+    let ok = p.read_at(0u64) == expected_color && p.read_at(2048u64) == expected_color && p.read_at(4095u64) == expected_color
+    if ok {
+        write_u64(base, OFF_READ_SEQ, seq)
+    }
+    ok
+}
+
+fn send_cmd(port: u16, cmd: [u8]) -> u8 needs { std.sys.Net } fails { std.sys.IoError } {
+    let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: port }
+    let fd = std.sys.Net.connect(addr, .None)?
+    defer { std.sys.Net.close_quiet(move fd) }
+    std.sys.Net.send(fd, cmd)?
+    let buf = std.bytes.Bytes.new()
+    let n = std.sys.Net.recv_upto(fd, mut buf, 16u64)?
+    assert n >= 1u64
+    buf.byte(0u64)
+}
+
+fn run_producer(port: u16) -> u8 needs { std.Unsafe, PosixShm, std.sys.Net, std.sys.Stdio } fails { std.sys.IoError } {
+    let shm_name = c"/bloodsim_phase0_fb"
+    let _ = PosixShm.shm_unlink(shm_name)
+    let fd = PosixShm.shm_open(shm_name, O_CREAT | O_RDWR, SHM_MODE)
+    assert fd >= 0
+    assert PosixShm.ftruncate(fd, TOTAL_SHM_BYTES.to_i64()) == 0
+    let base = PosixShm.mmap(0u64, std.ffi.CSize.from_u64(TOTAL_SHM_BYTES), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0i64)
+    let _ = PosixShm.close(fd)
+    assert base != 0u64 && base != MAP_FAILED
+    defer {
+        let _ = PosixShm.munmap(base, std.ffi.CSize.from_u64(TOTAL_SHM_BYTES))
+        let _ = PosixShm.shm_unlink(shm_name)
+    }
+
+    init_header(base)
+    let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: port }
+    let opts = std.sys.ListenOptions { reuse_addr: true, backlog: 8 }
+    let listener = std.sys.Net.listen(addr, opts)?
+    defer { std.sys.Net.close_quiet(move listener) }
+
+    std.sys.Stdio.write_out("READY ${port}\n")?
+
+    let seq: u64 = 0u64
+    let running = true
+    while running {
+        let conn = std.sys.Net.accept(listener)?
+        defer { std.sys.Net.close_quiet(move conn) }
+        let buf = std.bytes.Bytes.new()
+        let n = std.sys.Net.recv_upto(conn, mut buf, 16u64)?
+        if n >= 1u64 {
+            let cmd = buf.byte(0u64)
+            if cmd == 65u8 || cmd == 70u8 { // 'A' attach or 'F' frame
+                write_u32(base, OFF_RENDER_STATE, RENDER_LIVE_ATTACHED)
+                seq += 1u64
+                publish_frame(base, seq)
+                std.sys.Net.send(conn, [75u8])? // 'K'
+            } else if cmd == 68u8 { // 'D' detach
+                write_u32(base, OFF_RENDER_STATE, RENDER_SEMANTIC_ONLY)
+                std.sys.Net.send(conn, [75u8])?
+            } else if cmd == 81u8 { // 'Q' quit
+                std.sys.Net.send(conn, [75u8])?
+                running = false
+            } else {
+                std.sys.Net.send(conn, [69u8])? // 'E'
+            }
+        }
+    }
+    std.sys.Stdio.write_out("PASS producer: served ${seq} live frames with attach/detach/re-attach\n")?
+    0u8
+}
+
+fn run_viewer(port: u16, phase: u8) -> u8 needs { std.Unsafe, PosixShm, std.sys.Net, std.sys.Stdio } fails { std.sys.IoError } {
+    let shm_name = c"/bloodsim_phase0_fb"
+    let fd = PosixShm.shm_open(shm_name, O_RDWR, 0u32)
+    assert fd >= 0
+    let base = PosixShm.mmap(0u64, std.ffi.CSize.from_u64(TOTAL_SHM_BYTES), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0i64)
+    let _ = PosixShm.close(fd)
+    assert base != 0u64 && base != MAP_FAILED
+    defer { let _ = PosixShm.munmap(base, std.ffi.CSize.from_u64(TOTAL_SHM_BYTES)) }
+
+    if phase == 1u8 {
+        // Producer must start SemanticOnly with 0 frames written
+        assert read_u32(base, OFF_RENDER_STATE) == RENDER_SEMANTIC_ONLY
+        assert read_u64(base, OFF_WRITE_SEQ) == 0u64
+        assert send_cmd(port, [65u8])? == 75u8 // 'A' attach
+        assert verify_frame(base, 1u64)
+        assert send_cmd(port, [70u8])? == 75u8 // 'F' frame 2
+        assert verify_frame(base, 2u64)
+        assert send_cmd(port, [68u8])? == 75u8 // 'D' detach
+        assert read_u32(base, OFF_RENDER_STATE) == RENDER_SEMANTIC_ONLY
+        std.sys.Stdio.write_out("PASS viewer1: attached (0->Live), verified frames 1 & 2, detached (Live->SemanticOnly)\n")?
+    } else {
+        // Re-attach must see producer still alive in SemanticOnly with write_seq=2
+        assert read_u32(base, OFF_RENDER_STATE) == RENDER_SEMANTIC_ONLY
+        assert read_u64(base, OFF_WRITE_SEQ) == 2u64
+        assert send_cmd(port, [65u8])? == 75u8 // 'A' re-attach
+        assert verify_frame(base, 3u64)
+        assert send_cmd(port, [81u8])? == 75u8 // 'Q' quit
+        std.sys.Stdio.write_out("PASS viewer2: re-attached without restart, verified frame 3, shut down cleanly\n")?
+    }
+    0u8
+}
+
+fn parse_port(s: str) -> u16 {
+    let v = std.num.parse_u64(s) ?? 19876u64
+    v.to_u16()
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Stdio } fails { std.sys.IoError } {
+    let mode = std.sys.Env.arg(0u64) ?? "selftest"
+    let port = parse_port(std.sys.Env.arg(1u64) ?? "19876")
+    provide { std.Unsafe } {
+        provide { PosixShm } {
+            if mode == "producer" {
+                run_producer(port)?
+            } else if mode == "viewer1" {
+                run_viewer(port, 1u8)?
+            } else if mode == "viewer2" {
+                run_viewer(port, 2u8)?
+            } else {
+                // Single-process selftest for `blood run`
+                let shm_name = c"/bloodsim_phase0_self"
+                let _ = PosixShm.shm_unlink(shm_name)
+                let fd = PosixShm.shm_open(shm_name, O_CREAT | O_RDWR, SHM_MODE)
+                assert fd >= 0
+                assert PosixShm.ftruncate(fd, TOTAL_SHM_BYTES.to_i64()) == 0
+                let base = PosixShm.mmap(0u64, std.ffi.CSize.from_u64(TOTAL_SHM_BYTES), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0i64)
+                let _ = PosixShm.close(fd)
+                assert base != 0u64 && base != MAP_FAILED
+                init_header(base)
+                write_u32(base, OFF_RENDER_STATE, RENDER_LIVE_ATTACHED)
+                publish_frame(base, 1u64)
+                assert verify_frame(base, 1u64)
+                publish_frame(base, 2u64)
+                assert verify_frame(base, 2u64)
+                publish_frame(base, 3u64)
+                assert verify_frame(base, 3u64)
+                let _ = PosixShm.munmap(base, std.ffi.CSize.from_u64(TOTAL_SHM_BYTES))
+                let _ = PosixShm.shm_unlink(shm_name)
+                std.sys.Stdio.write_out("PASS shm_ipc selftest: BSIMFB01 triple-buffer ring verified\n")?
+                0u8
+            }
+        }
+    }
+}
+
+test "BSIMFB01 triple-buffer header and slots roundtrip" {
+    provide { std.Unsafe } {
+        provide { PosixShm } {
+            let shm_name = c"/bloodsim_phase0_test"
+            let _ = PosixShm.shm_unlink(shm_name)
+            let fd = PosixShm.shm_open(shm_name, O_CREAT | O_RDWR, SHM_MODE)
+            assert fd >= 0
+            assert PosixShm.ftruncate(fd, TOTAL_SHM_BYTES.to_i64()) == 0
+            let base = PosixShm.mmap(0u64, std.ffi.CSize.from_u64(TOTAL_SHM_BYTES), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0i64)
+            let _ = PosixShm.close(fd)
+            assert base != 0u64 && base != MAP_FAILED
+            init_header(base)
+            assert read_u64(base, OFF_MAGIC) == MAGIC_BSIMFB01
+            assert read_u32(base, OFF_RENDER_STATE) == RENDER_SEMANTIC_ONLY
+            write_u32(base, OFF_RENDER_STATE, RENDER_LIVE_ATTACHED)
+            publish_frame(base, 1u64)
+            assert verify_frame(base, 1u64)
+            publish_frame(base, 2u64)
+            assert verify_frame(base, 2u64)
+            publish_frame(base, 3u64)
+            assert verify_frame(base, 3u64)
+            let _ = PosixShm.munmap(base, std.ffi.CSize.from_u64(TOTAL_SHM_BYTES))
+            let _ = PosixShm.shm_unlink(shm_name)
+        }
+    }
+}

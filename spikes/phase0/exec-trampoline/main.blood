@@ -1,0 +1,91 @@
+// Phase 0 Spike 1: Pure-Blood dynamic executable memory trampoline (W^X RW -> RX).
+// Emits real x86_64 System V machine code directly from Blood bytes with zero C/asm source files.
+namespace exec_trampoline
+
+extern service ExecMem {
+    fn mmap(addr: u64, len: std.ffi.CSize, prot: i32, flags: i32, fd: i32, offset: i64) -> u64 = "mmap"
+    fn mprotect(addr: u64, len: std.ffi.CSize, prot: i32) -> i32 = "mprotect"
+    fn munmap(addr: u64, len: std.ffi.CSize) -> i32 = "munmap"
+    @indirect fn invoke_i64_3(fp: u64, a: i64, b: i64, c: i64) -> i64
+    @indirect fn invoke_sysv_shuffle(fp: u64, a: i64, b: i64) -> i64
+}
+
+const PROT_READ: i32 = 1
+const PROT_WRITE: i32 = 2
+const PROT_EXEC: i32 = 4
+const MAP_PRIVATE: i32 = 2
+const MAP_FAILED: u64 = 18446744073709551615u64
+const PAGE_SIZE: u64 = 4096u64
+
+fn map_anon_flags() -> i32 {
+    match std.os.target() {
+        .MacOs => MAP_PRIVATE | 0x1000 | 0x0800, // MAP_ANON | MAP_JIT
+        _ => MAP_PRIVATE | 0x20,                  // Linux MAP_ANONYMOUS
+    }
+}
+
+fn write_code_bytes(base: u64, offset: u64, code: [u8]) needs { std.Unsafe } {
+    let i: u64 = 0u64
+    while i < code.len() {
+        let p = std.ffi.MutPtr.from_raw<u8>(base + offset + i)
+        p.write(code[i])
+        i += 1u64
+    }
+}
+
+fn run_spike() -> bool needs { std.Unsafe, ExecMem } {
+    let size = std.ffi.CSize.from_u64(PAGE_SIZE)
+    let page = ExecMem.mmap(0u64, size, PROT_READ | PROT_WRITE, map_anon_flags(), -1, 0i64)
+    if page == 0u64 || page == MAP_FAILED {
+        return false
+    }
+
+    // Routine 1 (offset 0): x86_64 SysV `a + b + c`
+    //   lea rax, [rdi + rsi]   -> 48 8d 04 37
+    //   add rax, rdx           -> 48 01 d0
+    //   ret                    -> c3
+    let code_add3: [u8; 8] = [0x48u8, 0x8du8, 0x04u8, 0x37u8, 0x48u8, 0x01u8, 0xd0u8, 0xc3u8]
+    write_code_bytes(page, 0u64, code_add3)
+
+    // Routine 2 (offset 64): x86_64 SysV `(a * 3) - b` (register-shuffling thunk smoke test)
+    //   lea rax, [rdi + rdi*2] -> 48 8d 04 7f
+    //   sub rax, rsi           -> 48 29 f0
+    //   ret                    -> c3
+    let code_thunk: [u8; 8] = [0x48u8, 0x8du8, 0x04u8, 0x7fu8, 0x48u8, 0x29u8, 0xf0u8, 0xc3u8]
+    write_code_bytes(page, 64u64, code_thunk)
+
+    // Enforce strict W^X transition: RW -> RX before execution
+    if ExecMem.mprotect(page, size, PROT_READ | PROT_EXEC) != 0 {
+        let _ = ExecMem.munmap(page, size)
+        return false
+    }
+
+    let r1 = ExecMem.invoke_i64_3(page, 10i64, 20i64, 12i64)
+    let r2 = ExecMem.invoke_sysv_shuffle(page + 64u64, 15i64, 5i64)
+    let rc = ExecMem.munmap(page, size)
+    r1 == 42i64 && r2 == 40i64 && rc == 0
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let ok = provide { std.Unsafe } {
+        provide { ExecMem } {
+            run_spike()
+        }
+    }
+    if ok {
+        std.sys.Stdio.write_out("PASS exec_trampoline: add3=42 thunk=40 munmap=0 (RW->RX W^X verified)\n")?
+        0u8
+    } else {
+        std.sys.Stdio.write_out("FAIL exec_trampoline\n")?
+        1u8
+    }
+}
+
+test "dynamic x86_64 trampoline executes under W^X RW->RX" {
+    let ok = provide { std.Unsafe } {
+        provide { ExecMem } {
+            run_spike()
+        }
+    }
+    assert ok
+}

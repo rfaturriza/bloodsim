@@ -1,0 +1,10 @@
+Package {
+    name: "shm_ipc"
+    entry: "shm_ipc.main"
+    toolchain: "0.0.26"
+    caps: [.Env, .Net, .Stdio]
+    ffi: Ffi {
+        symbols: ["shm_open", "shm_unlink", "ftruncate", "mmap", "munmap", "close"]
+        linux: Link { libs: ["rt"] }
+    }
+}

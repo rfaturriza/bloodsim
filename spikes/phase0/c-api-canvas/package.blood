@@ -1,0 +1,9 @@
+Package {
+    name: "c_api_canvas"
+    entry: "c_api_canvas.main"
+    toolchain: "0.0.26"
+    caps: [.Fs, .Stdio]
+    ffi: Ffi {
+        symbols: ["dlopen", "dlsym", "dlclose", "@indirect"]
+    }
+}

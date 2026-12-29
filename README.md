@@ -1,6 +1,6 @@
 # bloodsim
 
-> **Status: Phase 0 Blueprint & Architecture Freeze** — Documentation, technical specifications, Architecture Decision Records (ADRs), and Phase 0–4 engineering roadmap are published here ahead of the Phase 0 `anomalyco/blood` toolchain verification spike. No `.blood` source code is committed until Phase 0 Go/No-Go gates pass.
+> **Status: Phase 0 Linux `x86_64` GREEN** — All 4 Pure-Blood `anomalyco/blood` v0.0.26 toolchain spikes pass on Linux `x86_64` with zero local C/asm source files (see [docs/PHASE-0-REPORT.md](docs/PHASE-0-REPORT.md)). Cross-host macOS `arm64` and Windows `x86_64` verification remains open before moving code into `packages/*`.
 
 **`bloodsim`** is a **Zero-JVM, deterministic, cross-platform Android APK simulator** designed to be written in [Blood (`anomalyco/blood`)](https://github.com/anomalyco/blood) for **AI coding agents**, **headless CI test runners**, and **interactive human-in-the-loop desktop debugging**.
 
@@ -104,6 +104,7 @@ bloodsim test --app app-debug.apk --test-apk app-debug-androidTest.apk --paralle
 | [docs/SPEC-MCP-ADB.md](docs/SPEC-MCP-ADB.md) | MCP JSON-RPC 2.0 tool schemas, Semantics Tree JSON, Input Arbiter FSM, `.simrec`, `adb` wire protocol |
 | [docs/PLAN.md](docs/PLAN.md) | 6–18 month Phase 0–4 WBS, task checklists, Go/No-Go benchmark gates, conformance harness |
 | [docs/RISK-REGISTER.md](docs/RISK-REGISTER.md) | Ranked technical, Blood pre-alpha/no-PR, ABI, and schedule risks with quantitative triggers & mitigations |
+| [docs/PHASE-0-REPORT.md](docs/PHASE-0-REPORT.md) | Verified Linux `x86_64` Phase 0 spike results, real Blood v0.0.26 benchmarks, and remaining cross-host gates |
 
 ### Architecture Decision Records (ADRs)
 See [docs/adr/README.md](docs/adr/README.md) for the complete index:

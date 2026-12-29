@@ -21,18 +21,20 @@ Because `bloodsim` builds a Zero-JVM DEX VM, hybrid AOSP JNI bridge, and cross-p
 ## 2. Phase-by-Phase Work Breakdown Structure (WBS)
 
 ### Phase 0 — Toolchain Verification Spike (Weeks 1–3)
-**Objective:** De-risk `anomalyco/blood` v0.0.26+ FFI, executable memory, Skia C-API, and `pkg/ui` Shm windowing on **macOS arm64, Linux `x86_64`/`arm64`, and Windows `x86_64`**.
+**Objective:** De-risk `anomalyco/blood` v0.0.26+ FFI, executable memory, Skia C-API, and `pkg/ui` Shm windowing on **macOS arm64, Linux `x86_64`/`arm64`, and Windows `x86_64`**.  
+**Status:** **Linux `x86_64` = GREEN** ([PHASE-0-REPORT.md](PHASE-0-REPORT.md)); macOS `arm64`, Windows `x86_64`, and desktop `pkg/ui` (`wgpu-native v29` + Clang 19+) remain open.
 
-- [ ] Pin exact `anomalyco/blood` release version, binary SHA-256, and install automation (`scripts/README.md`).
-- [ ] Spike 1 (`ffi-external`): Allocate `mmap`/`VirtualAlloc` memory, emit a minimal `x86_64` & `arm64` native trampoline from pure Blood bytes, flip RW→RX (`MAP_JIT` on macOS), and invoke it cleanly from Blood.
-- [ ] Spike 2 (`skia-c`): Link prebuilt Skia C-API wrapper via local `ffi` package (`allow_ffi: true`, `std.Unsafe`) and emit a verified offscreen PNG on all 3 OSes.
-- [ ] Spike 3 (`gui-shell`): Open a Blood `pkg/ui` window attached to a Shm Triple-Buffer Ring written by a separate headless process; test live attach → detach → re-attach.
-- [ ] Spike 4 (Windows compiler & incremental timing): Measure `blood check`, full release link time, and `std.SecureMap` / `pkg/bsqlite` / `pkg/zip` behavior on Windows `x86_64`.
-- [ ] Write Phase 0 verification report and decide [ADR-0005](adr/0005-pure-blood-policy-and-phase-0-escape-hatch.md) status (Pure-Blood greenlight vs. escape hatch amendment).
+- [x] Pin exact `anomalyco/blood` release version (`v0.0.26`), binary SHA-256, and fail-closed install automation (`scripts/setup-blood.sh`).
+- [x] Spike 1 (`exec-trampoline`): Allocate `mmap` RW memory, emit `x86_64` machine code from pure Blood bytes, flip `RW → RX` (`mprotect`), and invoke via `@indirect` on Linux `x86_64`. *(macOS `MAP_JIT` `arm64` & Windows `VirtualAlloc` still open.)*
+- [x] Spike 2 (`c-api-canvas`): Dynamically load opaque C-API (`dlopen`/`dlsym`/`@indirect` against `libcairo.so.2`) and emit a verified offscreen PNG on Linux `x86_64`. *(Prebuilt `skia-c` + macOS/Windows still open.)*
+- [x] Spike 3 (`shm-ipc`): Multi-process `BSIMFB01` Shared-Memory Triple-Buffer Ring live attach → detach → re-attach without producer restart on Linux `x86_64`. *(Blood `pkg/ui` desktop window requires Clang 19+ and `wgpu-native v29` on Linux; macOS/Windows pending.)*
+- [x] Spike 4 (`stdlib-bench`): Verify `std.SecureMap`, `std.tasks.Tasks.Deterministic`, `pkg/bsqlite` + `std.sys.MemFs`, `pkg/zip`, `pkg/mcp`, and `pkg/binfmt`, and record real incremental `blood check`, `blood test`, `blood build`, cold start, and binary size benchmarks on Linux `x86_64`. *(Windows `x86_64` timing still open.)*
+- [x] Write Phase 0 Linux `x86_64` verification report ([PHASE-0-REPORT.md](PHASE-0-REPORT.md)); keep [ADR-0005](adr/0005-pure-blood-policy-and-phase-0-escape-hatch.md) Pure-Blood policy unchanged for Linux `x86_64`.
+- [ ] Run cross-host Phase 0 spike matrix on **macOS Apple Silicon (`arm64`)** and **Windows (`x86_64`)** before marking full cross-OS Gate 0 complete.
 
 **Go/No-Go Gate 0:**
-- All 3 core primitives pass on Linux & macOS.
-- On Windows `x86_64`: if Blood FFI blocks executable trampolines, COM (`WebView2`), or SEH boundaries, formally pause to execute the [ADR-0005](adr/0005-pure-blood-policy-and-phase-0-escape-hatch.md) amendment (`<500 LOC` auditable PAL C shim vs. deferring affected Windows features) **before** starting Phase 1.
+- Linux `x86_64` core primitives: **PASS** (zero local C/asm source files; `bsqlite`, `zip`, `mcp`, `binfmt`, `@indirect` verified).
+- On macOS `arm64` & Windows `x86_64`: if Blood FFI blocks executable trampolines, COM (`WebView2`), or SEH boundaries, formally execute the [ADR-0005](adr/0005-pure-blood-policy-and-phase-0-escape-hatch.md) amendment (`<500 LOC` auditable PAL C shim vs. deferring affected platform features).
 
 ---
 
