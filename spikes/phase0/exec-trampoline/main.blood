@@ -1,13 +1,29 @@
-// Phase 0 Spike 1: Pure-Blood dynamic executable memory trampoline (W^X RW -> RX).
-// Emits real x86_64 System V machine code directly from Blood bytes with zero C/asm source files.
+// Phase 0 Spike 1: Cross-OS Pure-Blood dynamic executable memory trampoline (W^X RW -> RX).
+// Emits real machine code directly from Blood bytes with zero local C/asm source files:
+//   - Linux x86_64:   mmap(RW) -> SysV x86_64 bytes -> mprotect(RX) -> @indirect -> munmap
+//   - macOS arm64:    mmap(MAP_JIT) -> pthread_jit_write_protect_np(0) -> AAPCS64 bytes -> (1) -> sys_icache_invalidate -> @indirect -> munmap
+//   - Windows x86_64: VirtualAlloc(RW) -> MS x64 bytes -> VirtualProtect(RX) -> @indirect -> VirtualFree
 namespace exec_trampoline
 
-extern service ExecMem {
+extern service PosixExec {
     fn mmap(addr: u64, len: std.ffi.CSize, prot: i32, flags: i32, fd: i32, offset: i64) -> u64 = "mmap"
     fn mprotect(addr: u64, len: std.ffi.CSize, prot: i32) -> i32 = "mprotect"
     fn munmap(addr: u64, len: std.ffi.CSize) -> i32 = "munmap"
     @indirect fn invoke_i64_3(fp: u64, a: i64, b: i64, c: i64) -> i64
-    @indirect fn invoke_sysv_shuffle(fp: u64, a: i64, b: i64) -> i64
+    @indirect fn invoke_thunk(fp: u64, a: i64, b: i64) -> i64
+}
+
+extern service DarwinJit {
+    fn pthread_jit_write_protect_np(enabled: i32) = "pthread_jit_write_protect_np"
+    fn sys_icache_invalidate(start: u64, len: std.ffi.CSize) = "sys_icache_invalidate"
+}
+
+extern service WinExec {
+    fn virtual_alloc(addr: u64, size: std.ffi.CSize, alloc_type: u32, protect: u32) -> u64 = "VirtualAlloc"
+    fn virtual_protect(addr: u64, size: std.ffi.CSize, new_protect: u32, mut old_protect: u32) -> i32 = "VirtualProtect"
+    fn virtual_free(addr: u64, size: std.ffi.CSize, free_type: u32) -> i32 = "VirtualFree"
+    @indirect fn invoke_i64_3(fp: u64, a: i64, b: i64, c: i64) -> i64
+    @indirect fn invoke_thunk(fp: u64, a: i64, b: i64) -> i64
 }
 
 const PROT_READ: i32 = 1
@@ -15,14 +31,12 @@ const PROT_WRITE: i32 = 2
 const PROT_EXEC: i32 = 4
 const MAP_PRIVATE: i32 = 2
 const MAP_FAILED: u64 = 18446744073709551615u64
-const PAGE_SIZE: u64 = 4096u64
-
-fn map_anon_flags() -> i32 {
-    match std.os.target() {
-        .MacOs => MAP_PRIVATE | 0x1000 | 0x0800, // MAP_ANON | MAP_JIT
-        _ => MAP_PRIVATE | 0x20,                  // Linux MAP_ANONYMOUS
-    }
-}
+const LINUX_PAGE_SIZE: u64 = 4096u64
+const DARWIN_PAGE_SIZE: u64 = 16384u64
+const WIN_MEM_COMMIT_RESERVE: u32 = 0x3000u32
+const WIN_PAGE_READWRITE: u32 = 0x04u32
+const WIN_PAGE_EXECUTE_READ: u32 = 0x20u32
+const WIN_MEM_RELEASE: u32 = 0x8000u32
 
 fn write_code_bytes(base: u64, offset: u64, code: [u8]) needs { std.Unsafe } {
     let i: u64 = 0u64
@@ -33,47 +47,119 @@ fn write_code_bytes(base: u64, offset: u64, code: [u8]) needs { std.Unsafe } {
     }
 }
 
-fn run_spike() -> bool needs { std.Unsafe, ExecMem } {
-    let size = std.ffi.CSize.from_u64(PAGE_SIZE)
-    let page = ExecMem.mmap(0u64, size, PROT_READ | PROT_WRITE, map_anon_flags(), -1, 0i64)
+fn run_linux_x64() -> bool needs { std.Unsafe, PosixExec } {
+    let size = std.ffi.CSize.from_u64(LINUX_PAGE_SIZE)
+    let page = PosixExec.mmap(0u64, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | 0x20, -1, 0i64)
     if page == 0u64 || page == MAP_FAILED {
         return false
     }
-
-    // Routine 1 (offset 0): x86_64 SysV `a + b + c`
-    //   lea rax, [rdi + rsi]   -> 48 8d 04 37
-    //   add rax, rdx           -> 48 01 d0
-    //   ret                    -> c3
+    // SysV x86_64: rdi, rsi, rdx -> rax
     let code_add3: [u8; 8] = [0x48u8, 0x8du8, 0x04u8, 0x37u8, 0x48u8, 0x01u8, 0xd0u8, 0xc3u8]
     write_code_bytes(page, 0u64, code_add3)
-
-    // Routine 2 (offset 64): x86_64 SysV `(a * 3) - b` (register-shuffling thunk smoke test)
-    //   lea rax, [rdi + rdi*2] -> 48 8d 04 7f
-    //   sub rax, rsi           -> 48 29 f0
-    //   ret                    -> c3
+    // SysV x86_64: (rdi * 3) - rsi -> rax
     let code_thunk: [u8; 8] = [0x48u8, 0x8du8, 0x04u8, 0x7fu8, 0x48u8, 0x29u8, 0xf0u8, 0xc3u8]
     write_code_bytes(page, 64u64, code_thunk)
 
-    // Enforce strict W^X transition: RW -> RX before execution
-    if ExecMem.mprotect(page, size, PROT_READ | PROT_EXEC) != 0 {
-        let _ = ExecMem.munmap(page, size)
+    if PosixExec.mprotect(page, size, PROT_READ | PROT_EXEC) != 0 {
+        let _ = PosixExec.munmap(page, size)
         return false
     }
-
-    let r1 = ExecMem.invoke_i64_3(page, 10i64, 20i64, 12i64)
-    let r2 = ExecMem.invoke_sysv_shuffle(page + 64u64, 15i64, 5i64)
-    let rc = ExecMem.munmap(page, size)
+    let r1 = PosixExec.invoke_i64_3(page, 10i64, 20i64, 12i64)
+    let r2 = PosixExec.invoke_thunk(page + 64u64, 15i64, 5i64)
+    let rc = PosixExec.munmap(page, size)
     r1 == 42i64 && r2 == 40i64 && rc == 0
 }
 
+fn run_macos_arm64() -> bool needs { std.Unsafe, PosixExec, DarwinJit } {
+    let size = std.ffi.CSize.from_u64(DARWIN_PAGE_SIZE)
+    // MAP_PRIVATE (0x02) | MAP_JIT (0x0800) | MAP_ANON (0x1000) = 0x1802
+    let page = PosixExec.mmap(0u64, size, PROT_READ | PROT_WRITE | PROT_EXEC, 0x1802, -1, 0i64)
+    if page == 0u64 || page == MAP_FAILED {
+        return false
+    }
+    DarwinJit.pthread_jit_write_protect_np(0)
+    // AAPCS64: add x0, x0, x1; add x0, x0, x2; ret
+    let code_add3: [u8; 12] = [
+        0x00u8, 0x00u8, 0x01u8, 0x8bu8,
+        0x00u8, 0x00u8, 0x02u8, 0x8bu8,
+        0xc0u8, 0x03u8, 0x5fu8, 0xd6u8,
+    ]
+    write_code_bytes(page, 0u64, code_add3)
+    // AAPCS64: add x0, x0, x0, lsl #1; sub x0, x0, x1; ret
+    let code_thunk: [u8; 12] = [
+        0x00u8, 0x04u8, 0x00u8, 0x8bu8,
+        0x00u8, 0x00u8, 0x01u8, 0xcbu8,
+        0xc0u8, 0x03u8, 0x5fu8, 0xd6u8,
+    ]
+    write_code_bytes(page, 64u64, code_thunk)
+    DarwinJit.pthread_jit_write_protect_np(1)
+    DarwinJit.sys_icache_invalidate(page, size)
+
+    let r1 = PosixExec.invoke_i64_3(page, 10i64, 20i64, 12i64)
+    let r2 = PosixExec.invoke_thunk(page + 64u64, 15i64, 5i64)
+    let rc = PosixExec.munmap(page, size)
+    r1 == 42i64 && r2 == 40i64 && rc == 0
+}
+
+fn run_windows_x64() -> bool needs { std.Unsafe, WinExec } {
+    let size = std.ffi.CSize.from_u64(LINUX_PAGE_SIZE)
+    let page = WinExec.virtual_alloc(0u64, size, WIN_MEM_COMMIT_RESERVE, WIN_PAGE_READWRITE)
+    if page == 0u64 {
+        return false
+    }
+    // MS x64: rcx, rdx, r8 -> rax
+    //   lea rax, [rcx + rdx] -> 48 8d 04 11
+    //   add rax, r8          -> 4c 01 c0
+    //   ret                  -> c3
+    let code_add3: [u8; 8] = [0x48u8, 0x8du8, 0x04u8, 0x11u8, 0x4cu8, 0x01u8, 0xc0u8, 0xc3u8]
+    write_code_bytes(page, 0u64, code_add3)
+    // MS x64: (rcx * 3) - rdx -> rax
+    //   lea rax, [rcx + rcx*2] -> 48 8d 04 49
+    //   sub rax, rdx           -> 48 29 d0
+    //   ret                    -> c3
+    let code_thunk: [u8; 8] = [0x48u8, 0x8du8, 0x04u8, 0x49u8, 0x48u8, 0x29u8, 0xd0u8, 0xc3u8]
+    write_code_bytes(page, 64u64, code_thunk)
+
+    let old_prot: u32 = 0u32
+    if WinExec.virtual_protect(page, size, WIN_PAGE_EXECUTE_READ, mut old_prot) == 0 {
+        let _ = WinExec.virtual_free(page, std.ffi.CSize.from_u64(0u64), WIN_MEM_RELEASE)
+        return false
+    }
+    let r1 = WinExec.invoke_i64_3(page, 10i64, 20i64, 12i64)
+    let r2 = WinExec.invoke_thunk(page + 64u64, 15i64, 5i64)
+    let ok_free = WinExec.virtual_free(page, std.ffi.CSize.from_u64(0u64), WIN_MEM_RELEASE) != 0
+    r1 == 42i64 && r2 == 40i64 && ok_free
+}
+
 pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
-    let ok = provide { std.Unsafe } {
-        provide { ExecMem } {
-            run_spike()
+    let ok = if std.os.target() is .MacOs {
+        provide { std.Unsafe } {
+            provide { PosixExec } {
+                provide { DarwinJit } {
+                    run_macos_arm64()
+                }
+            }
+        }
+    } else if std.os.target() is .Windows {
+        provide { std.Unsafe } {
+            provide { WinExec } {
+                run_windows_x64()
+            }
+        }
+    } else {
+        provide { std.Unsafe } {
+            provide { PosixExec } {
+                run_linux_x64()
+            }
         }
     }
     if ok {
-        std.sys.Stdio.write_out("PASS exec_trampoline: add3=42 thunk=40 munmap=0 (RW->RX W^X verified)\n")?
+        let label = match std.os.target() {
+            .MacOs => "macos-arm64 MAP_JIT",
+            .Windows => "windows-x64 VirtualAlloc RW->RX",
+            _ => "linux-x64 mmap RW->RX",
+        }
+        std.sys.Stdio.write_out("PASS exec_trampoline (${label}): add3=42 thunk=40 (W^X verified)\n")?
         0u8
     } else {
         std.sys.Stdio.write_out("FAIL exec_trampoline\n")?
@@ -81,10 +167,26 @@ pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     }
 }
 
-test "dynamic x86_64 trampoline executes under W^X RW->RX" {
-    let ok = provide { std.Unsafe } {
-        provide { ExecMem } {
-            run_spike()
+test "dynamic native trampoline executes under W^X" {
+    let ok = if std.os.target() is .MacOs {
+        provide { std.Unsafe } {
+            provide { PosixExec } {
+                provide { DarwinJit } {
+                    run_macos_arm64()
+                }
+            }
+        }
+    } else if std.os.target() is .Windows {
+        provide { std.Unsafe } {
+            provide { WinExec } {
+                run_windows_x64()
+            }
+        }
+    } else {
+        provide { std.Unsafe } {
+            provide { PosixExec } {
+                run_linux_x64()
+            }
         }
     }
     assert ok

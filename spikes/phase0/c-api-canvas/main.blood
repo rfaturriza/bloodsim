@@ -29,8 +29,17 @@ fn must_sym(lib: u64, name: std.ffi.CStr) -> u64 needs { DynLib } {
     fp
 }
 
+fn open_cairo() -> u64 needs { DynLib } {
+    if std.os.target() is .MacOs {
+        let h = DynLib.dlopen(c"/opt/homebrew/lib/libcairo.2.dylib", RTLD_LAZY)
+        if h != 0u64 { h } else { DynLib.dlopen(c"libcairo.2.dylib", RTLD_LAZY) }
+    } else {
+        DynLib.dlopen(c"libcairo.so.2", RTLD_LAZY)
+    }
+}
+
 fn render_and_check() -> u64 needs { std.Unsafe, DynLib, std.sys.Fs } fails { std.sys.IoError } {
-    let lib = DynLib.dlopen(c"libcairo.so.2", RTLD_LAZY)
+    let lib = open_cairo()
     if lib == 0u64 {
         return 0u64
     }

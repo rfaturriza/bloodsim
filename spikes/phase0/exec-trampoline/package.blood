@@ -3,6 +3,17 @@ Package {
     entry: "exec_trampoline.main"
     toolchain: "0.0.26"
     ffi: Ffi {
-        symbols: ["mmap", "mprotect", "munmap", "@indirect"]
+        symbols: [
+            "mmap",
+            "mprotect",
+            "munmap",
+            "pthread_jit_write_protect_np",
+            "sys_icache_invalidate",
+            "VirtualAlloc",
+            "VirtualProtect",
+            "VirtualFree",
+            "@indirect",
+        ]
+        windows: Link { libs: ["kernel32"] }
     }
 }

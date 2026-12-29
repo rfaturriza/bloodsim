@@ -19,3 +19,56 @@ jobs:
         run: bash scripts/setup-blood.sh
       - name: Run all 4 Phase 0 Pure-Blood spikes
         run: bash scripts/phase0-verify.sh
+
+  macos-arm64:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Cairo runtime via Homebrew
+        run: brew install cairo
+      - name: Install pinned Blood v0.0.26 (SHA-256 verified)
+        run: bash scripts/setup-blood.sh
+      - name: Run all 4 Phase 0 Pure-Blood spikes (arm64 MAP_JIT + Cairo dylib + Shm IPC + crates)
+        run: bash scripts/phase0-verify.sh
+
+  windows-x86_64:
+    runs-on: windows-2025
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          clean: true
+      - name: Configure VS x64 Native Tools and LLVM (Clang + lld-link)
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if ([string]::IsNullOrWhiteSpace($vsPath)) {
+            throw "Visual Studio C++ Build Tools (x64) not found."
+          }
+          Import-Module (Join-Path $vsPath "Common7\Tools\Microsoft.VisualStudio.DevShell.dll")
+          $before = $env:PATH -split ';'
+          Enter-VsDevShell -VsInstallPath $vsPath -Arch amd64 -HostArch amd64 -SkipAutomaticLocation | Out-Null
+          ($env:PATH -split ';') | Where-Object { $_ -and ($before -notcontains $_) } | ForEach-Object {
+            $_ | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          }
+          foreach ($v in @("INCLUDE", "LIB", "LIBPATH", "WindowsSdkDir", "WindowsSDKVersion", "VCToolsInstallDir")) {
+            $val = [Environment]::GetEnvironmentVariable($v)
+            if (-not [string]::IsNullOrWhiteSpace($val)) {
+              "$v=$val" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+            }
+          }
+          if (-not (Get-Command clang -ErrorAction SilentlyContinue)) {
+            if (Test-Path "C:\Program Files\LLVM\bin\clang.exe") {
+              "C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+            } else {
+              choco install llvm -y --no-progress
+              "C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+            }
+          }
+      - name: Install pinned Blood v0.0.26 (SHA-256 verified)
+        run: pwsh -File scripts/setup-blood.ps1
+      - name: Run Windows x86_64 Phase 0 spikes
+        run: pwsh -File scripts/phase0-verify.ps1

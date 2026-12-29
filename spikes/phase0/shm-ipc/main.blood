@@ -13,7 +13,9 @@ extern service PosixShm {
 
 const O_RDONLY: i32 = 0
 const O_RDWR: i32 = 2
-const O_CREAT: i32 = 64
+fn o_creat() -> i32 {
+    if std.os.target() is .MacOs { 512 } else { 64 }
+}
 const SHM_MODE: u32 = 0o600u32
 const PROT_READ: i32 = 1
 const PROT_WRITE: i32 = 2
@@ -130,7 +132,7 @@ fn send_cmd(port: u16, cmd: [u8]) -> u8 needs { std.sys.Net } fails { std.sys.Io
 fn run_producer(port: u16) -> u8 needs { std.Unsafe, PosixShm, std.sys.Net, std.sys.Stdio } fails { std.sys.IoError } {
     let shm_name = c"/bloodsim_phase0_fb"
     let _ = PosixShm.shm_unlink(shm_name)
-    let fd = PosixShm.shm_open(shm_name, O_CREAT | O_RDWR, SHM_MODE)
+    let fd = PosixShm.shm_open(shm_name, o_creat() | O_RDWR, SHM_MODE)
     assert fd >= 0
     assert PosixShm.ftruncate(fd, TOTAL_SHM_BYTES.to_i64()) == 0
     let base = PosixShm.mmap(0u64, std.ffi.CSize.from_u64(TOTAL_SHM_BYTES), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0i64)
@@ -230,7 +232,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Stdio } fails { st
                 // Single-process selftest for `blood run`
                 let shm_name = c"/bloodsim_phase0_self"
                 let _ = PosixShm.shm_unlink(shm_name)
-                let fd = PosixShm.shm_open(shm_name, O_CREAT | O_RDWR, SHM_MODE)
+                let fd = PosixShm.shm_open(shm_name, o_creat() | O_RDWR, SHM_MODE)
                 assert fd >= 0
                 assert PosixShm.ftruncate(fd, TOTAL_SHM_BYTES.to_i64()) == 0
                 let base = PosixShm.mmap(0u64, std.ffi.CSize.from_u64(TOTAL_SHM_BYTES), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0i64)
@@ -258,7 +260,7 @@ test "BSIMFB01 triple-buffer header and slots roundtrip" {
         provide { PosixShm } {
             let shm_name = c"/bloodsim_phase0_test"
             let _ = PosixShm.shm_unlink(shm_name)
-            let fd = PosixShm.shm_open(shm_name, O_CREAT | O_RDWR, SHM_MODE)
+            let fd = PosixShm.shm_open(shm_name, o_creat() | O_RDWR, SHM_MODE)
             assert fd >= 0
             assert PosixShm.ftruncate(fd, TOTAL_SHM_BYTES.to_i64()) == 0
             let base = PosixShm.mmap(0u64, std.ffi.CSize.from_u64(TOTAL_SHM_BYTES), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0i64)
