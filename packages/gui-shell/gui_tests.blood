@@ -1,0 +1,32 @@
+// Unit tests for BSIMFB01 file-backed Shm triple-buffer ring and frame verification.
+namespace gui_shell
+
+test "BSIMFB01 Shm ring triple-buffer rotation and overlay roundtrip" {
+    provide { std.sys.MemFs() } {
+        let path = "bloodsim_gui_test.shm"
+        fs_shm_init(path, 16u32, 16u32)?
+        let h0 = fs_shm_read_header(path)?
+        assert h0.magic == MAGIC_BSIMFB01
+        assert h0.render_state == 0u32
+        assert h0.write_seq == 0u64
+
+        let px: Vec<u8> = Vec.with_capacity(1024u64)
+        let i: u64 = 0u64
+        while i < 1024u64 {
+            px.push(if i < 400u64 { 0xEEu8 } else { 0x22u8 })
+            i += 1u64
+        }
+        fs_shm_publish_frame(path, 16u32, 16u32, 1u64, 2u32, 2u32, 4u64, 99u64, px, "{\"lease\":\"HUMAN TAKEOVER\"}")?
+        let (h1, frame1) = fs_shm_read_active_frame(path)?
+        assert h1.write_seq == 1u64
+        assert h1.active_slot == 0u32
+        assert h1.render_state == 2u32
+        assert h1.input_lease == 2u32
+        assert shell_verify_frame_nonzero(frame1)
+        assert fs_shm_read_overlay(path)? == "{\"lease\":\"HUMAN TAKEOVER\"}"
+
+        fs_shm_publish_frame(path, 16u32, 16u32, 2u64, 2u32, 0u32, 4u64, 120u64, px, "{}")?
+        let h2 = fs_shm_read_header(path)?
+        assert h2.active_slot == 1u32
+    }
+}

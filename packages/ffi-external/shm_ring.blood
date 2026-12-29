@@ -1,0 +1,307 @@
+// OS-Native BSIMFB01 Shared-Memory Triple-Buffer Ring (`packages/ffi-external`).
+// This is the SOLE workspace package declaring `extern service` and `std.Unsafe` (ADR-0005).
+// All raw pointers remain private inside `OsShmRing`.
+namespace ffi_external
+
+pub extern service PosixShm {
+    fn shm_open(name: std.ffi.CStr, oflag: i32, mode: u32) -> i32 = "shm_open"
+    fn shm_unlink(name: std.ffi.CStr) -> i32 = "shm_unlink"
+    fn ftruncate(fd: i32, len: i64) -> i32 = "ftruncate"
+    fn mmap(addr: u64, len: std.ffi.CSize, prot: i32, flags: i32, fd: i32, offset: i64) -> u64 = "mmap"
+    fn munmap(addr: u64, len: std.ffi.CSize) -> i32 = "munmap"
+    fn close(fd: i32) -> i32 = "close"
+}
+
+pub extern service WinShm {
+    fn CreateFileMappingA(
+        h_file: u64,
+        attrs: u64,
+        protect: u32,
+        max_high: u32,
+        max_low: u32,
+        name: std.ffi.CStr,
+    ) -> u64 = "CreateFileMappingA"
+    fn OpenFileMappingA(access: u32, inherit: i32, name: std.ffi.CStr) -> u64 = "OpenFileMappingA"
+    fn MapViewOfFile(h_map: u64, access: u32, off_high: u32, off_low: u32, bytes: std.ffi.CSize) -> u64 = "MapViewOfFile"
+    fn UnmapViewOfFile(addr: u64) -> i32 = "UnmapViewOfFile"
+    fn CloseHandle(h: u64) -> i32 = "CloseHandle"
+}
+
+pub const MAGIC_BSIMFB01: u64 = 0x313042464D495342u64 // "BSIMFB01" little-endian
+pub const HEADER_VERSION: u32 = 1u32
+pub const HEADER_SIZE: u64 = 4096u64
+
+pub const RENDER_SEMANTIC_ONLY: u32 = 0u32
+pub const RENDER_ON_DEMAND: u32 = 1u32
+pub const RENDER_LIVE_ATTACHED: u32 = 2u32
+
+pub const LEASE_AGENT_OWNED: u32 = 0u32
+pub const LEASE_HUMAN_PAUSED: u32 = 1u32
+pub const LEASE_HUMAN_TAKEOVER: u32 = 2u32
+
+const OFF_MAGIC: u64 = 0u64
+const OFF_VERSION: u64 = 8u64
+const OFF_WIDTH: u64 = 12u64
+const OFF_HEIGHT: u64 = 16u64
+const OFF_STRIDE: u64 = 20u64
+const OFF_WRITE_SEQ: u64 = 24u64
+const OFF_READ_SEQ: u64 = 32u64
+const OFF_RENDER_STATE: u64 = 40u64
+const OFF_INPUT_LEASE: u64 = 44u64
+const OFF_CHECKPOINT_EPOCH: u64 = 48u64
+const OFF_UPTIME_NS: u64 = 56u64
+const OFF_ACTIVE_SLOT: u64 = 64u64
+const OFF_OVERLAY_OFF: u64 = 68u64
+const OFF_OVERLAY_LEN: u64 = 72u64
+
+const O_RDWR: i32 = 2
+const SHM_MODE: u32 = 0o600u32
+const PROT_READ: i32 = 1
+const PROT_WRITE: i32 = 2
+const MAP_SHARED: i32 = 1
+const MAP_FAILED: u64 = 18446744073709551615u64
+const INVALID_HANDLE_VALUE: u64 = 18446744073709551615u64
+const PAGE_READWRITE: u32 = 0x04u32
+const FILE_MAP_WRITE: u32 = 0x0002u32
+const FILE_MAP_READ: u32 = 0x0004u32
+
+fn posix_o_creat() -> i32 {
+    if std.os.target() is .MacOs { 512 } else { 64 }
+}
+
+@derive(Eq, Show, Copy)
+pub enum ShmError {
+    OpenFailed,
+    ResizeFailed,
+    MapFailed,
+    BadMagic,
+    OutOfBounds,
+}
+
+@derive(Eq, Show, Copy)
+pub struct ShmHeader {
+    pub magic: u64,
+    pub version: u32,
+    pub width: u32,
+    pub height: u32,
+    pub stride: u32,
+    pub write_seq: u64,
+    pub read_seq: u64,
+    pub render_state: u32,
+    pub input_lease: u32,
+    pub checkpoint_epoch: u64,
+    pub uptime_ns: u64,
+    pub active_slot: u32,
+    pub overlay_offset: u32,
+    pub overlay_len: u32,
+}
+
+pub struct OsShmRing {
+    priv base: u64,
+    priv total_bytes: u64,
+    priv slot_bytes: u64,
+    priv win_handle: u64,
+    priv is_owner: bool,
+    priv is_windows: bool,
+}
+
+fn wr_u32(base: u64, off: u64, v: u32) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<u32>(base + off).write(v)
+}
+
+fn rd_u32(base: u64, off: u64) -> u32 needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<u32>(base + off).read()
+}
+
+fn wr_u64(base: u64, off: u64, v: u64) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<u64>(base + off).write(v)
+}
+
+fn rd_u64(base: u64, off: u64) -> u64 needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<u64>(base + off).read()
+}
+
+pub fn os_shm_create(
+    name: std.ffi.CStr,
+    width: u32,
+    height: u32,
+) -> OsShmRing needs { std.Unsafe, PosixShm, WinShm } fails { ShmError } {
+    let slot_bytes = width.to_u64() * height.to_u64() * 4u64
+    let total_bytes = HEADER_SIZE + 3u64 * slot_bytes
+    if std.os.target() is .Windows {
+        let h = WinShm.CreateFileMappingA(
+            INVALID_HANDLE_VALUE,
+            0u64,
+            PAGE_READWRITE,
+            (total_bytes >> 32u64).to_u32(),
+            (total_bytes & 0xFFFFFFFFu64).to_u32(),
+            name,
+        )
+        if h == 0u64 {
+            fail ShmError.OpenFailed
+        }
+        let base = WinShm.MapViewOfFile(h, FILE_MAP_READ | FILE_MAP_WRITE, 0u32, 0u32, std.ffi.CSize.from_u64(total_bytes))
+        if base == 0u64 {
+            let _ = WinShm.CloseHandle(h)
+            fail ShmError.MapFailed
+        }
+        OsShmRing {
+            base: base,
+            total_bytes: total_bytes,
+            slot_bytes: slot_bytes,
+            win_handle: h,
+            is_owner: true,
+            is_windows: true,
+        }
+    } else {
+        let _ = PosixShm.shm_unlink(name)
+        let fd = PosixShm.shm_open(name, posix_o_creat() | O_RDWR, SHM_MODE)
+        if fd < 0 {
+            fail ShmError.OpenFailed
+        }
+        if PosixShm.ftruncate(fd, total_bytes.to_i64()) != 0 {
+            let _ = PosixShm.close(fd)
+            fail ShmError.ResizeFailed
+        }
+        let base = PosixShm.mmap(0u64, std.ffi.CSize.from_u64(total_bytes), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0i64)
+        let _ = PosixShm.close(fd)
+        if base == 0u64 || base == MAP_FAILED {
+            let _ = PosixShm.shm_unlink(name)
+            fail ShmError.MapFailed
+        }
+        OsShmRing {
+            base: base,
+            total_bytes: total_bytes,
+            slot_bytes: slot_bytes,
+            win_handle: 0u64,
+            is_owner: true,
+            is_windows: false,
+        }
+    }
+}
+
+pub fn os_shm_open(
+    name: std.ffi.CStr,
+    width: u32,
+    height: u32,
+) -> OsShmRing needs { std.Unsafe, PosixShm, WinShm } fails { ShmError } {
+    let slot_bytes = width.to_u64() * height.to_u64() * 4u64
+    let total_bytes = HEADER_SIZE + 3u64 * slot_bytes
+    if std.os.target() is .Windows {
+        let h = WinShm.OpenFileMappingA(FILE_MAP_READ | FILE_MAP_WRITE, 0, name)
+        if h == 0u64 {
+            fail ShmError.OpenFailed
+        }
+        let base = WinShm.MapViewOfFile(h, FILE_MAP_READ | FILE_MAP_WRITE, 0u32, 0u32, std.ffi.CSize.from_u64(total_bytes))
+        if base == 0u64 {
+            let _ = WinShm.CloseHandle(h)
+            fail ShmError.MapFailed
+        }
+        OsShmRing {
+            base: base,
+            total_bytes: total_bytes,
+            slot_bytes: slot_bytes,
+            win_handle: h,
+            is_owner: false,
+            is_windows: true,
+        }
+    } else {
+        let fd = PosixShm.shm_open(name, O_RDWR, 0u32)
+        if fd < 0 {
+            fail ShmError.OpenFailed
+        }
+        let base = PosixShm.mmap(0u64, std.ffi.CSize.from_u64(total_bytes), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0i64)
+        let _ = PosixShm.close(fd)
+        if base == 0u64 || base == MAP_FAILED {
+            fail ShmError.MapFailed
+        }
+        OsShmRing {
+            base: base,
+            total_bytes: total_bytes,
+            slot_bytes: slot_bytes,
+            win_handle: 0u64,
+            is_owner: false,
+            is_windows: false,
+        }
+    }
+}
+
+pub fn os_shm_close(ring: OsShmRing, name: std.ffi.CStr) needs { std.Unsafe, PosixShm, WinShm } {
+    if std.os.target() is .Windows {
+        let _ = WinShm.UnmapViewOfFile(ring.base)
+        let _ = WinShm.CloseHandle(ring.win_handle)
+    } else {
+        let _ = PosixShm.munmap(ring.base, std.ffi.CSize.from_u64(ring.total_bytes))
+        if ring.is_owner {
+            let _ = PosixShm.shm_unlink(name)
+        }
+    }
+}
+
+pub fn os_shm_write_header(ring: OsShmRing, hdr: ShmHeader) needs { std.Unsafe } {
+    let b = ring.base
+    wr_u64(b, OFF_MAGIC, hdr.magic)
+    wr_u32(b, OFF_VERSION, hdr.version)
+    wr_u32(b, OFF_WIDTH, hdr.width)
+    wr_u32(b, OFF_HEIGHT, hdr.height)
+    wr_u32(b, OFF_STRIDE, hdr.stride)
+    wr_u64(b, OFF_WRITE_SEQ, hdr.write_seq)
+    wr_u64(b, OFF_READ_SEQ, hdr.read_seq)
+    wr_u32(b, OFF_RENDER_STATE, hdr.render_state)
+    wr_u32(b, OFF_INPUT_LEASE, hdr.input_lease)
+    wr_u64(b, OFF_CHECKPOINT_EPOCH, hdr.checkpoint_epoch)
+    wr_u64(b, OFF_UPTIME_NS, hdr.uptime_ns)
+    wr_u32(b, OFF_ACTIVE_SLOT, hdr.active_slot)
+    wr_u32(b, OFF_OVERLAY_OFF, hdr.overlay_offset)
+    wr_u32(b, OFF_OVERLAY_LEN, hdr.overlay_len)
+}
+
+pub fn os_shm_read_header(ring: OsShmRing) -> ShmHeader needs { std.Unsafe } fails { ShmError } {
+    let b = ring.base
+    let magic = rd_u64(b, OFF_MAGIC)
+    if magic != MAGIC_BSIMFB01 {
+        fail ShmError.BadMagic
+    }
+    ShmHeader {
+        magic: magic,
+        version: rd_u32(b, OFF_VERSION),
+        width: rd_u32(b, OFF_WIDTH),
+        height: rd_u32(b, OFF_HEIGHT),
+        stride: rd_u32(b, OFF_STRIDE),
+        write_seq: rd_u64(b, OFF_WRITE_SEQ),
+        read_seq: rd_u64(b, OFF_READ_SEQ),
+        render_state: rd_u32(b, OFF_RENDER_STATE),
+        input_lease: rd_u32(b, OFF_INPUT_LEASE),
+        checkpoint_epoch: rd_u64(b, OFF_CHECKPOINT_EPOCH),
+        uptime_ns: rd_u64(b, OFF_UPTIME_NS),
+        active_slot: rd_u32(b, OFF_ACTIVE_SLOT),
+        overlay_offset: rd_u32(b, OFF_OVERLAY_OFF),
+        overlay_len: rd_u32(b, OFF_OVERLAY_LEN),
+    }
+}
+
+pub fn os_shm_write_slot_rgba(ring: OsShmRing, slot: u32, rgba: [u8]) needs { std.Unsafe } fails { ShmError } {
+    if slot >= 3u32 || rgba.len() > ring.slot_bytes {
+        fail ShmError.OutOfBounds
+    }
+    let dst = std.ffi.MutPtr.from_raw<u8>(ring.base + HEADER_SIZE + slot.to_u64() * ring.slot_bytes)
+    let i: u64 = 0u64
+    while i < rgba.len() {
+        dst.write_at(i, rgba[i])
+        i += 1u64
+    }
+}
+
+pub fn os_shm_read_slot_rgba(ring: OsShmRing, slot: u32) -> Vec<u8> needs { std.Unsafe } fails { ShmError } {
+    if slot >= 3u32 {
+        fail ShmError.OutOfBounds
+    }
+    let src = std.ffi.Ptr.from_raw<u8>(ring.base + HEADER_SIZE + slot.to_u64() * ring.slot_bytes)
+    let out: Vec<u8> = Vec.with_capacity(ring.slot_bytes)
+    let i: u64 = 0u64
+    while i < ring.slot_bytes {
+        out.push(src.read_at(i))
+        i += 1u64
+    }
+    out
+}

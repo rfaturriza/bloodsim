@@ -1,0 +1,134 @@
+// Compose/Views DisplayConfig, ActivityRecord, hit-testing, and DisplayList synthesizer.
+// Pure Blood, zero std.Unsafe.
+namespace aosp_bridge
+
+pub struct DisplayConfig {
+    pub width_px: u32,
+    pub height_px: u32,
+    pub density_x100: u32,
+    pub orientation: str,
+    pub theme: str,
+    pub locale: str,
+    pub font_scale_x100: u32,
+    pub posture: str,
+}
+
+pub struct ActivityRecord {
+    pub name: str,
+    pub state: str,
+    pub window_id: u32,
+}
+
+pub fn default_display_config() -> DisplayConfig {
+    DisplayConfig {
+        width_px: 360u32,
+        height_px: 640u32,
+        density_x100: 200u32,
+        orientation: "portrait",
+        theme: "light",
+        locale: "en-US",
+        font_scale_x100: 100u32,
+        posture: "flat",
+    }
+}
+
+pub fn clone_display_config(c: DisplayConfig) -> DisplayConfig {
+    DisplayConfig {
+        width_px: c.width_px,
+        height_px: c.height_px,
+        density_x100: c.density_x100,
+        orientation: c.orientation.clone(),
+        theme: c.theme.clone(),
+        locale: c.locale.clone(),
+        font_scale_x100: c.font_scale_x100,
+        posture: c.posture.clone(),
+    }
+}
+
+pub fn clone_activities(src: [ActivityRecord]) -> Vec<ActivityRecord> {
+    let out: Vec<ActivityRecord> = Vec.with_capacity(src.len())
+    let i: u64 = 0u64
+    while i < src.len() {
+        out.push(ActivityRecord {
+            name: src[i].name.clone(),
+            state: src[i].state.clone(),
+            window_id: src[i].window_id,
+        })
+        i += 1u64
+    }
+    out
+}
+
+pub fn build_display_list_from_views(
+    cfg: DisplayConfig,
+    views: [ViewNode],
+    active_activity: str,
+    revision: u64,
+) -> render_pipeline.DisplayList {
+    let is_dark = cfg.theme == "dark"
+    let bg = if is_dark { 0xFF121212u32 } else { 0xFFF5F7FAu32 }
+    let bar = if is_dark { 0xFF1F2937u32 } else { 0xFF1A73E8u32 }
+    let fg = if is_dark { 0xFFF3F4F6u32 } else { 0xFF111827u32 }
+    let card_bg = if is_dark { 0xFF1E293Bu32 } else { 0xFFFFFFFFu32 }
+    let btn_bg = if is_dark { 0xFF3B82F6u32 } else { 0xFF1A73E8u32 }
+    let border = if is_dark { 0xFF334155u32 } else { 0xFFD1D5DBu32 }
+
+    let dl = render_pipeline.DisplayList {
+        width: cfg.width_px,
+        height: cfg.height_px,
+        commands: Vec.new(),
+        revision: revision,
+    }
+    dl.commands.push(render_pipeline.DrawCmd.Clear(bg))
+    // Top app bar
+    dl.commands.push(render_pipeline.DrawCmd.DrawRect {
+        left: 0, top: 0, right: cfg.width_px.to_i32(), bottom: 48, argb: bar, stroke_px: 0,
+    })
+    dl.commands.push(render_pipeline.DrawCmd.DrawText {
+        x: 14, y: 18, text: active_activity.clone(), argb: 0xFFFFFFFFu32, scale: 2,
+    })
+
+    let i: u64 = 0u64
+    while i < views.len() {
+        let v = views[i]
+        if v.role == "button" {
+            dl.commands.push(render_pipeline.DrawCmd.DrawRoundRect {
+                left: v.left, top: v.top, right: v.right, bottom: v.bottom, radius: 8, argb: btn_bg,
+            })
+            dl.commands.push(render_pipeline.DrawCmd.DrawText {
+                x: v.left + 12, y: v.top + 12, text: v.text.clone(), argb: 0xFFFFFFFFu32, scale: 1,
+            })
+        } else if v.role == "input" {
+            dl.commands.push(render_pipeline.DrawCmd.DrawRect {
+                left: v.left, top: v.top, right: v.right, bottom: v.bottom, argb: card_bg, stroke_px: 0,
+            })
+            dl.commands.push(render_pipeline.DrawCmd.DrawRect {
+                left: v.left, top: v.top, right: v.right, bottom: v.bottom, argb: border, stroke_px: 2,
+            })
+            dl.commands.push(render_pipeline.DrawCmd.DrawText {
+                x: v.left + 10, y: v.top + 12, text: v.text.clone(), argb: fg, scale: 1,
+            })
+        } else {
+            dl.commands.push(render_pipeline.DrawCmd.DrawRoundRect {
+                left: v.left, top: v.top, right: v.right, bottom: v.bottom, radius: 6, argb: card_bg,
+            })
+            dl.commands.push(render_pipeline.DrawCmd.DrawText {
+                x: v.left + 10, y: v.top + 10, text: v.text.clone(), argb: fg, scale: 1,
+            })
+        }
+        i += 1u64
+    }
+    dl
+}
+
+pub fn hit_test_nodes(nodes: [ViewNode], x: i32, y: i32) -> Option<u32> {
+    let i = nodes.len()
+    while i > 0u64 {
+        i -= 1u64
+        let n = nodes[i]
+        if n.enabled && n.clickable && x >= n.left && x <= n.right && y >= n.top && y <= n.bottom {
+            return Option.Some(n.node_id)
+        }
+    }
+    Option.None
+}

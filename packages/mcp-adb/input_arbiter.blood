@@ -1,0 +1,94 @@
+// InputArbiter finite-state machine (`SPEC-MCP-ADB.md` §3):
+//   AgentOwned <-> HumanPaused <-> HumanTakeover
+// Mirrors lease transitions to the BSIMFB01 Shm header and Agent Overlay state.
+namespace mcp_adb
+
+@derive(Eq, Show, Copy)
+pub enum InputLease {
+    AgentOwned,
+    HumanPaused,
+    HumanTakeover,
+}
+
+pub fn lease_name(l: InputLease) -> str {
+    match l {
+        .AgentOwned => "AgentOwned",
+        .HumanPaused => "HumanPaused",
+        .HumanTakeover => "HumanTakeover",
+    }
+}
+
+pub fn lease_badge(l: InputLease) -> str {
+    match l {
+        .AgentOwned => "AGENT OWNED",
+        .HumanPaused => "PAUSED",
+        .HumanTakeover => "HUMAN TAKEOVER",
+    }
+}
+
+pub fn lease_code(l: InputLease) -> u32 {
+    match l {
+        .AgentOwned => 0u32,
+        .HumanPaused => 1u32,
+        .HumanTakeover => 2u32,
+    }
+}
+
+pub struct InputArbiter {
+    pub lease: InputLease,
+    pub overlay: render_pipeline.OverlayState,
+    pub lease_events: Vec<str>,
+}
+
+pub fn new_input_arbiter() -> InputArbiter {
+    InputArbiter {
+        lease: InputLease.AgentOwned,
+        overlay: render_pipeline.default_overlay(),
+        lease_events: Vec.new(),
+    }
+}
+
+pub fn arbiter_can_agent_mutate(a: InputArbiter) -> bool {
+    a.lease == InputLease.AgentOwned
+}
+
+pub fn arbiter_set_lease(mut a: InputArbiter, next: InputLease) -> bool {
+    if a.lease == next {
+        return false
+    }
+    let prev_name = lease_name(a.lease)
+    let next_name = lease_name(next)
+    a.lease = next
+    a.overlay.lease_badge = lease_badge(next)
+    a.lease_events.push(
+        "{\"method\":\"notifications/bloodsim/lease_changed\",\"params\":{\"from\":\"${prev_name}\",\"to\":\"${next_name}\"}}",
+    )
+    true
+}
+
+pub fn arbiter_record_agent_action(
+    mut a: InputArbiter,
+    cmd: str,
+    x: i32,
+    y: i32,
+    l: i32,
+    t: i32,
+    r: i32,
+    b: i32,
+    latency_us: u64,
+) {
+    a.overlay.active = true
+    a.overlay.cursor_x = x
+    a.overlay.cursor_y = y
+    a.overlay.ripple_ttl_ms = 350u32
+    a.overlay.highlight_l = l
+    a.overlay.highlight_t = t
+    a.overlay.highlight_r = r
+    a.overlay.highlight_b = b
+    a.overlay.last_cmd = "${cmd} (${latency_us}us)"
+}
+
+pub fn paused_by_human_json(a: InputArbiter) -> str {
+    let lname = lease_name(a.lease)
+    "{\"status\":\"paused_by_human\",\"input_lease\":\"${lname}\",\"message\":\"A human observer currently controls this session. Retry or wait for lease_changed notification.\"}"
+}

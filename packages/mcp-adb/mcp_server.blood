@@ -1,0 +1,480 @@
+// Native 17-tool MCP JSON-RPC 2.0 Control Plane (`SPEC-MCP-ADB.md` §1) over `pkg/mcp`.
+// Mandatory `std.SecureMap` (SipHash) parsing for all untrusted tool arguments.
+// Zero `std.Unsafe`, zero `allow_ffi`.
+namespace mcp_adb
+
+pub struct CheckpointMeta {
+    pub id: u32,
+    pub label: str,
+    pub parent_id: Option<u32>,
+    pub uptime_ms: u64,
+}
+
+pub struct McpController {
+    pub session: aosp_bridge.SimSession,
+    pub arbiter: InputArbiter,
+    pub recorder: SimRecorder,
+    pub mcp_session: mcp.Session,
+    pub checkpoint_labels: Vec<CheckpointMeta>,
+    pub apk_path: str,
+    pub apk_sha256: str,
+    pub last_simrec_path: str,
+}
+
+fn make_tool(name: str, desc: str) -> mcp.Tool {
+    mcp.Tool.new(name.clone(), desc.clone(), mcp.Schema.empty_object())
+}
+
+pub fn build_bloodsim_catalog() -> mcp.Catalog fails { mcp.Error } {
+    let tools: Vec<mcp.Tool> = [
+        make_tool("session_launch", "Launch or inspect active APK simulator session"),
+        make_tool("session_status", "Return VM mode, render state, input lease, uptime, and counters"),
+        make_tool("compat_check", "Inspect APK ABIs, DEX versions, and compatibility summary"),
+        make_tool("ui_tree", "Fetch unified Android Views + Compose semantics tree JSON"),
+        make_tool("tap", "Inject tap at (x, y) or on node_id/test_tag"),
+        make_tool("swipe", "Inject swipe gesture across coordinates and virtual duration_ms"),
+        make_tool("type_text", "Type UTF-8 text into focused or targeted node_id"),
+        make_tool("press_key", "Send Android keycode (BACK, HOME, ENTER)"),
+        make_tool("advance_clock", "Advance deterministic VirtualClock by ms"),
+        make_tool("wait_idle", "Pump Choreographer and Looper frames until idle"),
+        make_tool("checkpoint_create", "Create <1 ms Mode A CoW snapshot across VM, bsqlite, SimFs, SimNet, and UI"),
+        make_tool("checkpoint_rewind", "Roll back session atomically to an existing checkpoint_id"),
+        make_tool("checkpoint_list", "List active Mode A checkpoint stack"),
+        make_tool("screenshot", "Capture one-shot PNG screenshot (base64) via OnDemandScreenshot"),
+        make_tool("network_mode", "Switch SimNet mode (offline, replay) or register mock latency"),
+        make_tool("config_set", "Live-update theme, locale, orientation, posture, or font_scale"),
+        make_tool("recording_export", "Export deterministic .simrec flight recorder bundle"),
+    ]
+    mcp.Catalog.new(mcp.Catalog.Spec { tools: tools })?
+}
+
+pub fn new_mcp_controller(
+    move session: aosp_bridge.SimSession,
+    apk_path: str,
+    apk_sha256: str,
+    seed: u64,
+) -> McpController needs { std.sys.Fs } fails { mcp.Error } {
+    let cfg = mcp.Session.Config.new("bloodsim", "0.2.0-phase2")
+    let ms = try {
+        let catalog = build_bloodsim_catalog()?
+        mcp.Session.new(move cfg, move catalog)?
+    } catch {
+        e => {
+            aosp_bridge.close_session(move session)
+            fail e
+        }
+    }
+    let rec = new_sim_recorder(apk_sha256, aosp_bridge.PINNED_MANIFEST_VERSION, seed, session.display_cfg)
+    McpController {
+        session: session,
+        arbiter: new_input_arbiter(),
+        recorder: rec,
+        mcp_session: ms,
+        checkpoint_labels: Vec.new(),
+        apk_path: apk_path.clone(),
+        apk_sha256: apk_sha256.clone(),
+        last_simrec_path: "",
+    }
+}
+
+pub fn close_mcp_controller(move ctrl: McpController) needs { std.sys.Fs } {
+    aosp_bridge.close_session(move ctrl.session)
+}
+
+// Parse untrusted JSON tool arguments into SipHash-protected `std.SecureMap<str, str>`.
+// Enforces a hard field cap (64) to block collision/expansion DoS.
+pub fn parse_args_secure_map(raw: str) -> std.SecureMap<str, str> needs { std.sys.Random } fails { std.sys.IoError } {
+    parse_args_map(raw)?
+}
+
+// Safe per-field extraction wrapper storing strings, ints, and bools into `SecureMap<str, str>`.
+fn parse_args_map(raw: str) -> std.SecureMap<str, str> needs { std.sys.Random } fails { std.sys.IoError } {
+    let m: std.SecureMap<str, str> = std.SecureMap.new()?
+    if raw.len() == 0u64 || raw == "{}" {
+        return m
+    }
+    try {
+        let cur = std.json.Cursor.new(std.bytes.of_str(raw))
+        let count: u64 = 0u64
+        let done = false
+        while !done && count < 64u64 {
+            match cur.next_field()? {
+                .Some(fld) => {
+                    let key = std.text.from_utf8_lossy(fld.key_raw)
+                    let val_txt = try {
+                        fld.value.as_str()?
+                    } catch {
+                        _ => try {
+                            std.text.from_utf8_lossy(fld.value.raw()?)
+                        } catch {
+                            _ => ""
+                        }
+                    }
+                    m.insert(key, val_txt)
+                    count += 1u64
+                },
+                .None => {
+                    done = true
+                },
+            }
+        }
+    } catch {
+        _ => {}
+    }
+    m
+}
+
+fn parse_i32_str(s: str, fallback: i32) -> i32 {
+    if s.len() == 0u64 { return fallback }
+    let neg = false
+    let i: u64 = 0u64
+    if s.byte(0u64) == 45u8 {
+        neg = true
+        i = 1u64
+    }
+    if i >= s.len() { return fallback }
+    let acc: i64 = 0i64
+    while i < s.len() {
+        let ch = s.byte(i)
+        if ch < 48u8 || ch > 57u8 { return fallback }
+        acc = acc * 10i64 + (ch - 48u8).to_i64()
+        i += 1u64
+    }
+    if neg { (-acc).to_i32() } else { acc.to_i32() }
+}
+
+fn parse_u32_cp_id(s: str) -> Option<u32> {
+    if s.len() == 0u64 { return Option.None }
+    let start: u64 = 0u64
+    if s.len() > 3u64 && s.byte(0u64) == 99u8 && s.byte(1u64) == 112u8 && s.byte(2u64) == 95u8 { // "cp_"
+        start = 3u64
+    }
+    let acc: u64 = 0u64
+    let i = start
+    let seen = false
+    while i < s.len() {
+        let ch = s.byte(i)
+        if ch >= 48u8 && ch <= 57u8 {
+            acc = acc * 10u64 + (ch - 48u8).to_u64()
+            seen = true
+        } else {
+            return Option.None
+        }
+        i += 1u64
+    }
+    if seen { Option.Some(acc.to_u32()) } else { Option.None }
+}
+
+fn is_mutating_blocked_in_takeover(tool_name: str) -> bool {
+    tool_name == "tap"
+        || tool_name == "swipe"
+        || tool_name == "type_text"
+        || tool_name == "press_key"
+        || tool_name == "advance_clock"
+        || tool_name == "wait_idle"
+        || tool_name == "checkpoint_rewind"
+}
+
+fn format_cp_id(cp_id: u32) -> str {
+    "cp_${cp_id}"
+}
+
+pub fn controller_exec_tool(
+    mut ctrl: McpController,
+    name: str,
+    arguments_raw: str,
+    actor: str,
+) -> (bool, i32, str) needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, vm_core.VmError, bsqlite.Error, zip.Error } {
+    let args = parse_args_map(arguments_raw)?
+
+    // Enforce InputArbiter FSM on mutating agent calls
+    if actor == "agent" && !arbiter_can_agent_mutate(ctrl.arbiter) && is_mutating_blocked_in_takeover(name) {
+        return (true, 0, paused_by_human_json(ctrl.arbiter))
+    }
+
+    let vm_mode = if ctrl.session.vm_mode_b { "ModeB_MultiThread" } else { "ModeA_Deterministic" }
+    let rstate = render_pipeline.render_state_name(ctrl.session.render.state)
+    let lname = lease_name(ctrl.arbiter.lease)
+
+    if name == "session_launch" {
+        return (true, 0, "{\"status\":\"ok\",\"package\":\"${ctrl.session.package_name}\",\"vm_mode\":\"${vm_mode}\",\"render_state\":\"${rstate}\",\"input_lease\":\"${lname}\"}")
+    }
+
+    if name == "session_status" {
+        let up_ms = ctrl.session.vm.scheduler.clock.uptime_ns / vm_core.NS_PER_MS
+        let dig = aosp_bridge.session_state_digest(ctrl.session)
+        return (true, 0, "{\"package\":\"${ctrl.session.package_name}\",\"vm_mode\":\"${vm_mode}\",\"render_state\":\"${rstate}\",\"input_lease\":\"${lname}\",\"uptime_ms\":${up_ms},\"ui_revision\":${ctrl.session.ui_revision},\"rasterize_count\":${ctrl.session.render.rasterize_count},\"rehydration_count\":${ctrl.session.render.rehydration_count},\"state_digest\":${dig}}")
+    }
+
+    if name == "compat_check" {
+        let dex_cnt = ctrl.session.vm.dex_files.len()
+        let cls_cnt = ctrl.session.vm.classes.len()
+        return (true, 0, "{\"apk_path\":\"${ctrl.apk_path}\",\"dex_files\":${dex_cnt},\"classes\":${cls_cnt},\"mode\":\"${vm_mode}\",\"compatible\":true}")
+    }
+
+    if name == "ui_tree" {
+        return (true, 0, aosp_bridge.session_ui_tree_json(ctrl.session))
+    }
+
+    if name == "tap" {
+        let t0 = std.perf.now_ns()
+        let nid_str = args.get_cloned_str("node_id") ?? (args.get_cloned_str("test_tag") ?? "")
+        let x = parse_i32_str(args.get_cloned_str("x") ?? "0", 0)
+        let y = parse_i32_str(args.get_cloned_str("y") ?? "0", 0)
+        let nid_opt: Option<u32> = if nid_str.len() > 0u64 {
+            aosp_bridge.session_find_node_by_id(ctrl.session, nid_str)
+        } else {
+            Option.None
+        }
+        let ov = Option.Some(render_pipeline.clone_overlay(ctrl.arbiter.overlay))
+        let (hit, tid, l, t, r, b) = aosp_bridge.session_dispatch_tap(mut ctrl.session, nid_opt, x, y, ov)?
+        let lat_us = (std.perf.now_ns() - t0) / 1000u64
+        if hit {
+            let cx = if x > 0 { x } else { (l + r) / 2 }
+            let cy = if y > 0 { y } else { (t + b) / 2 }
+            arbiter_record_agent_action(mut ctrl.arbiter, "tap", cx, cy, l, t, r, b, lat_us)
+        }
+        let dig = aosp_bridge.session_state_digest(ctrl.session)
+        recorder_push(mut ctrl.recorder, ctrl.session.vm.scheduler.clock.uptime_ns, actor, name, arguments_raw, ctrl.session.ui_revision, dig)
+        return (true, 0, "{\"status\":\"ok\",\"hit\":${if hit { "true" } else { "false" }},\"node_id\":\"n_${tid}\",\"activity\":\"${aosp_bridge.session_active_activity(ctrl.session)}\",\"ui_revision\":${ctrl.session.ui_revision},\"latency_us\":${lat_us}}")
+    }
+
+    if name == "swipe" {
+        let x0 = parse_i32_str(args.get_cloned_str("x0") ?? "0", 0)
+        let y0 = parse_i32_str(args.get_cloned_str("y0") ?? "0", 0)
+        let x1 = parse_i32_str(args.get_cloned_str("x1") ?? "0", 0)
+        let y1 = parse_i32_str(args.get_cloned_str("y1") ?? "0", 0)
+        let dur = parse_i32_str(args.get_cloned_str("duration_ms") ?? "100", 100).to_u64()
+        aosp_bridge.session_dispatch_swipe(mut ctrl.session, x0, y0, x1, y1, dur, Option.Some(render_pipeline.clone_overlay(ctrl.arbiter.overlay)))
+        let dig = aosp_bridge.session_state_digest(ctrl.session)
+        recorder_push(mut ctrl.recorder, ctrl.session.vm.scheduler.clock.uptime_ns, actor, name, arguments_raw, ctrl.session.ui_revision, dig)
+        return (true, 0, "{\"status\":\"ok\",\"ui_revision\":${ctrl.session.ui_revision},\"uptime_ms\":${ctrl.session.vm.scheduler.clock.uptime_ns / vm_core.NS_PER_MS}}")
+    }
+
+    if name == "type_text" {
+        let nid_str = args.get_cloned_str("node_id") ?? (args.get_cloned_str("test_tag") ?? "")
+        let text = args.get_cloned_str("text") ?? ""
+        let nid_opt: Option<u32> = if nid_str.len() > 0u64 {
+            aosp_bridge.session_find_node_by_id(ctrl.session, nid_str)
+        } else {
+            Option.None
+        }
+        let ok = aosp_bridge.session_dispatch_text(mut ctrl.session, nid_opt, text, Option.Some(render_pipeline.clone_overlay(ctrl.arbiter.overlay)))?
+        let dig = aosp_bridge.session_state_digest(ctrl.session)
+        recorder_push(mut ctrl.recorder, ctrl.session.vm.scheduler.clock.uptime_ns, actor, name, arguments_raw, ctrl.session.ui_revision, dig)
+        return (true, 0, "{\"status\":\"ok\",\"updated\":${if ok { "true" } else { "false" }},\"ui_revision\":${ctrl.session.ui_revision}}")
+    }
+
+    if name == "press_key" {
+        let key = args.get_cloned_str("key") ?? "BACK"
+        aosp_bridge.session_dispatch_key(mut ctrl.session, key, Option.Some(render_pipeline.clone_overlay(ctrl.arbiter.overlay)))?
+        let dig = aosp_bridge.session_state_digest(ctrl.session)
+        recorder_push(mut ctrl.recorder, ctrl.session.vm.scheduler.clock.uptime_ns, actor, name, arguments_raw, ctrl.session.ui_revision, dig)
+        return (true, 0, "{\"status\":\"ok\",\"key\":\"${key}\",\"activity\":\"${aosp_bridge.session_active_activity(ctrl.session)}\",\"ui_revision\":${ctrl.session.ui_revision}}")
+    }
+
+    if name == "advance_clock" {
+        let ms = parse_i32_str(args.get_cloned_str("ms") ?? "0", 0).to_u64()
+        let fired = vm_core.sched_advance_ms(mut ctrl.session.vm.scheduler, ms)
+        ctrl.session.db.set_clock_wall_ns(ctrl.session.vm.scheduler.clock.wall_ns.to_i64())
+        let dig = aosp_bridge.session_state_digest(ctrl.session)
+        recorder_push(mut ctrl.recorder, ctrl.session.vm.scheduler.clock.uptime_ns, actor, name, arguments_raw, ctrl.session.ui_revision, dig)
+        return (true, 0, "{\"status\":\"ok\",\"uptime_ms\":${ctrl.session.vm.scheduler.clock.uptime_ns / vm_core.NS_PER_MS},\"timers_fired\":${fired.len()}}")
+    }
+
+    if name == "wait_idle" {
+        let tmo = parse_i32_str(args.get_cloned_str("timeout_ms") ?? "500", 500).to_u64()
+        let drained = aosp_bridge.session_pump_idle(mut ctrl.session, tmo, Option.Some(render_pipeline.clone_overlay(ctrl.arbiter.overlay)))
+        return (true, 0, "{\"status\":\"ok\",\"frames_drained\":${drained},\"uptime_ms\":${ctrl.session.vm.scheduler.clock.uptime_ns / vm_core.NS_PER_MS},\"ui_revision\":${ctrl.session.ui_revision}}")
+    }
+
+    if name == "checkpoint_create" {
+        let t0 = std.perf.now_ns()
+        let label = args.get_cloned_str("label") ?? "checkpoint"
+        let parent_opt: Option<u32> = if ctrl.checkpoint_labels.len() > 0u64 {
+            Option.Some(ctrl.checkpoint_labels[ctrl.checkpoint_labels.len() - 1u64].id)
+        } else {
+            Option.None
+        }
+        let cp_id = aosp_bridge.session_checkpoint_create(mut ctrl.session, label)?
+        let cost_us = (std.perf.now_ns() - t0) / 1000u64
+        let up_ms = ctrl.session.vm.scheduler.clock.uptime_ns / vm_core.NS_PER_MS
+        ctrl.checkpoint_labels.push(CheckpointMeta { id: cp_id, label: label.clone(), parent_id: parent_opt, uptime_ms: up_ms })
+        let parent_str = match parent_opt { .Some(p) => "\"${format_cp_id(p)}\"", .None => "null" }
+        let dig = aosp_bridge.session_state_digest(ctrl.session)
+        recorder_push(mut ctrl.recorder, ctrl.session.vm.scheduler.clock.uptime_ns, actor, name, arguments_raw, ctrl.session.ui_revision, dig)
+        return (true, 0, "{\"checkpoint_id\":\"${format_cp_id(cp_id)}\",\"parent_id\":${parent_str},\"label\":\"${label}\",\"uptime_ms\":${up_ms},\"snapshot_cost_us\":${cost_us},\"vm_mode\":\"${vm_mode}\"}")
+    }
+
+    if name == "checkpoint_rewind" {
+        if ctrl.session.vm_mode_b {
+            return (false, -32010, "unsupported_in_mode_b: native .so called pthread_create; CoW VM-heap checkpoints are disabled for this session.")
+        }
+        let cid_str = args.get_cloned_str("checkpoint_id") ?? ""
+        let cp_id = match parse_u32_cp_id(cid_str) {
+            .Some(id) => id,
+            .None => return (false, -32602, "invalid checkpoint_id: ${cid_str}"),
+        }
+        aosp_bridge.session_checkpoint_rewind(mut ctrl.session, cp_id)?
+        while ctrl.checkpoint_labels.len() > cp_id.to_u64() + 1u64 {
+            try { let _ = ctrl.checkpoint_labels.pop()? } catch { std.NotFound => {} }
+        }
+        let dig = aosp_bridge.session_state_digest(ctrl.session)
+        recorder_push(mut ctrl.recorder, ctrl.session.vm.scheduler.clock.uptime_ns, actor, name, arguments_raw, ctrl.session.ui_revision, dig)
+        return (true, 0, "{\"status\":\"ok\",\"checkpoint_id\":\"${format_cp_id(cp_id)}\",\"uptime_ms\":${ctrl.session.vm.scheduler.clock.uptime_ns / vm_core.NS_PER_MS},\"ui_revision\":${ctrl.session.ui_revision},\"state_digest\":${dig}}")
+    }
+
+    if name == "checkpoint_list" {
+        let out = std.bytes.Bytes.new()
+        out.push_str("{\"checkpoints\":[")
+        let i: u64 = 0u64
+        while i < ctrl.checkpoint_labels.len() {
+            if i > 0u64 { out.push_str(",") }
+            let cm = ctrl.checkpoint_labels[i]
+            out.push_str("{\"checkpoint_id\":\"")
+            out.push_str(format_cp_id(cm.id))
+            out.push_str("\",\"label\":\"")
+            out.push_str(cm.label)
+            out.push_str("\",\"uptime_ms\":")
+            out.push_i64(cm.uptime_ms.to_i64())
+            out.push_str("}")
+            i += 1u64
+        }
+        out.push_str("]}")
+        return (true, 0, out.into_str_lossy())
+    }
+
+    if name == "screenshot" {
+        aosp_bridge.session_sync_display_list(mut ctrl.session, Option.None)
+        let png = render_pipeline.rp_capture_screenshot_png(mut ctrl.session.render, Option.None)
+        let b64 = render_pipeline.base64_encode(png)
+        let p_dig = render_pipeline.pixels_fnv1a_digest(ctrl.session.render.last_rgba)
+        let post_state = render_pipeline.render_state_name(ctrl.session.render.state)
+        return (true, 0, "{\"mime_type\":\"image/png\",\"width\":${ctrl.session.render.width},\"height\":${ctrl.session.render.height},\"bytes\":${png.len()},\"pixels_digest\":${p_dig},\"render_state\":\"${post_state}\",\"data_base64\":\"${b64}\"}")
+    }
+
+    if name == "network_mode" {
+        let mode = args.get_cloned_str("mode") ?? "replay"
+        ctrl.session.sim_net.mode = if mode == "offline" { aosp_bridge.NetMode.Offline } else { aosp_bridge.NetMode.Replay }
+        return (true, 0, "{\"status\":\"ok\",\"network_mode\":\"${mode}\"}")
+    }
+
+    if name == "config_set" {
+        let keys: [str; 5] = ["theme", "locale", "orientation", "posture", "font_scale"]
+        let i: u64 = 0u64
+        while i < 5u64 {
+            match args.get_cloned_str(keys[i]) {
+                .Some(val) => aosp_bridge.session_apply_config(mut ctrl.session, keys[i], val, Option.Some(render_pipeline.clone_overlay(ctrl.arbiter.overlay))),
+                .None => {},
+            }
+            i += 1u64
+        }
+        let dig = aosp_bridge.session_state_digest(ctrl.session)
+        recorder_push(mut ctrl.recorder, ctrl.session.vm.scheduler.clock.uptime_ns, actor, name, arguments_raw, ctrl.session.ui_revision, dig)
+        return (true, 0, aosp_bridge.session_ui_tree_json(ctrl.session))
+    }
+
+    if name == "recording_export" {
+        let path = args.get_cloned_str("path") ?? ""
+        aosp_bridge.session_sync_display_list(mut ctrl.session, Option.None)
+        let png = render_pipeline.rp_capture_screenshot_png(mut ctrl.session.render, Option.None)
+        let bundle = simrec_export_zip(ctrl.recorder, png)?
+        if path.len() > 0u64 {
+            std.sys.Fs.write_atomic(path, bundle)?
+            ctrl.last_simrec_path = path.clone()
+        }
+        return (true, 0, "{\"status\":\"ok\",\"path\":\"${path}\",\"events\":${ctrl.recorder.events.len()},\"bytes\":${bundle.len()}}")
+    }
+
+    (false, -32601, "unknown tool: ${name}")
+}
+
+pub fn controller_feed_line(
+    mut ctrl: McpController,
+    line: str,
+) -> Vec<str> needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, vm_core.VmError, bsqlite.Error, zip.Error } {
+    match ctrl.mcp_session.feed(std.bytes.of_str(line)) {
+        .Some(ev) => match ev {
+            .CallTool { call: tc } => {
+                let (is_ok, err_code, body) = controller_exec_tool(mut ctrl, tc.name, tc.arguments_raw, "agent")?
+                if is_ok {
+                    let _ = ctrl.mcp_session.reply_tool(tc.id, mcp.Tool.Result.text(body))
+                } else {
+                    let _ = ctrl.mcp_session.reply_error(tc.id, jsonrpc.RpcError.new(err_code, body))
+                }
+            },
+            _ => {},
+        },
+        .None => {},
+    }
+    let out: Vec<str> = Vec.new()
+    let msgs = ctrl.mcp_session.take_outbound()
+    let i: u64 = 0u64
+    while i < msgs.len() {
+        out.push(std.text.from_utf8_lossy(msgs[i].bytes.view_of()).clone())
+        i += 1u64
+    }
+    out
+}
+
+pub fn controller_replay_simrec(
+    mut ctrl: McpController,
+    simrec_bytes: [u8],
+) -> (u64, u64) needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, vm_core.VmError, bsqlite.Error, zip.Error } {
+    let (_hdr, events) = simrec_parse_zip(simrec_bytes)?
+    let replayed: u64 = 0u64
+    let i: u64 = 0u64
+    while i < events.len() {
+        let ev = events[i]
+        let (_ok, _ec, _body) = controller_exec_tool(mut ctrl, ev.tool, ev.args_json, ev.actor)?
+        replayed += 1u64
+        i += 1u64
+    }
+    (replayed, aosp_bridge.session_state_digest(ctrl.session))
+}
+
+pub fn run_stdio_mcp_loop(
+    mut ctrl: McpController,
+) needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError, mcp.Error, vm_core.VmError, bsqlite.Error, zip.Error } {
+    let framer = mcp.LineFramer.new(mcp.DEFAULT_MAX_MESSAGE_BYTES)?
+    let line_buf = std.bytes.Bytes.new()
+    let eof = false
+    while !eof {
+        let buf = std.bytes.Bytes.new()
+        let n = std.sys.Stdio.read_in(mut buf)?
+        if n == 0u64 {
+            eof = true
+        } else {
+            let off: u64 = 0u64
+            let chunk = buf.into_vec()
+            while off < chunk.len() {
+                let tail: Vec<u8> = Vec.with_capacity(chunk.len() - off)
+                let k = off
+                while k < chunk.len() {
+                    tail.push(chunk[k])
+                    k += 1u64
+                }
+                match framer.feed(tail, mut line_buf) {
+                    .Line { consumed: c } => {
+                        off += c
+                        let line = line_buf.into_str_lossy()
+                        line_buf = std.bytes.Bytes.new()
+                        let replies = controller_feed_line(mut ctrl, line)?
+                        let r: u64 = 0u64
+                        while r < replies.len() {
+                            std.sys.Stdio.write_out("${replies[r]}\n")?
+                            r += 1u64
+                        }
+                    },
+                    .TooLong { consumed: c } => {
+                        off += c
+                        ctrl.mcp_session.reject_oversized()
+                    },
+                    .NeedMore => {
+                        off = chunk.len()
+                    },
+                }
+            }
+        }
+    }
+}

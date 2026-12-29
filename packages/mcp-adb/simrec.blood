@@ -1,0 +1,133 @@
+// Deterministic `.simrec` Flight Recorder archive export & offline replay parser (`SPEC-MCP-ADB.md` §4).
+namespace mcp_adb
+
+pub struct SimRecEvent {
+    pub uptime_ns: u64,
+    pub actor: str,
+    pub tool: str,
+    pub args_json: str,
+    pub ui_revision: u64,
+    pub state_digest: u64,
+}
+
+pub struct SimRecorder {
+    pub apk_sha256: str,
+    pub manifest_version: str,
+    pub seed: u64,
+    pub initial_cfg: aosp_bridge.DisplayConfig,
+    pub events: Vec<SimRecEvent>,
+}
+
+pub fn new_sim_recorder(apk_sha256: str, manifest_version: str, seed: u64, cfg: aosp_bridge.DisplayConfig) -> SimRecorder {
+    SimRecorder {
+        apk_sha256: apk_sha256.clone(),
+        manifest_version: manifest_version.clone(),
+        seed: seed,
+        initial_cfg: aosp_bridge.clone_display_config(cfg),
+        events: Vec.new(),
+    }
+}
+
+pub fn recorder_push(mut rec: SimRecorder, uptime_ns: u64, actor: str, tool: str, args_json: str, ui_rev: u64, digest: u64) {
+    rec.events.push(SimRecEvent {
+        uptime_ns: uptime_ns,
+        actor: actor.clone(),
+        tool: tool.clone(),
+        args_json: args_json.clone(),
+        ui_revision: ui_rev,
+        state_digest: digest,
+    })
+}
+
+fn simrec_header_json(rec: SimRecorder) -> str {
+    "{\"format\":\"simrec-v1\",\"apk_sha256\":\"${rec.apk_sha256}\",\"manifest_version\":\"${rec.manifest_version}\",\"seed\":${rec.seed},\"event_count\":${rec.events.len()}}"
+}
+
+fn simrec_events_jsonl(rec: SimRecorder) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < rec.events.len() {
+        let e = rec.events[i]
+        out.push_str("{\"uptime_ns\":")
+        out.push_i64(e.uptime_ns.to_i64())
+        out.push_str(",\"actor\":\"")
+        out.push_str(e.actor)
+        out.push_str("\",\"tool\":\"")
+        out.push_str(e.tool)
+        out.push_str("\",\"args\":")
+        out.push_str(if e.args_json.len() > 0u64 { e.args_json } else { "{}" })
+        out.push_str(",\"ui_revision\":")
+        out.push_i64(e.ui_revision.to_i64())
+        out.push_str(",\"state_digest\":")
+        out.push_i64(e.state_digest.to_i64())
+        out.push_str("}\n")
+        i += 1u64
+    }
+    out.into_str_lossy()
+}
+
+pub fn simrec_export_zip(rec: SimRecorder, keyframe_png: [u8]) -> Vec<u8> fails { zip.Error } {
+    let arch = zip.Archive.new()
+    arch.put("header.json", std.bytes.of_str(simrec_header_json(rec)), zip.Method.Stored)?
+    arch.put("events.jsonl", std.bytes.of_str(simrec_events_jsonl(rec)), zip.Method.Deflated)?
+    if keyframe_png.len() > 0u64 {
+        arch.put("keyframe.png", keyframe_png, zip.Method.Stored)?
+    }
+    arch.to_bytes()
+}
+
+fn split_lines(raw: [u8]) -> Vec<Vec<u8>> {
+    let lines: Vec<Vec<u8>> = Vec.new()
+    let cur: Vec<u8> = Vec.new()
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let b = raw[i]
+        if b == 10u8 { // '\n'
+            if cur.len() > 0u64 {
+                lines.push(cur)
+                cur = Vec.new()
+            }
+        } else if b != 13u8 {
+            cur.push(b)
+        }
+        i += 1u64
+    }
+    if cur.len() > 0u64 {
+        lines.push(cur)
+    }
+    lines
+}
+
+pub fn simrec_parse_zip(raw: [u8]) -> (str, Vec<SimRecEvent>) fails { zip.Error } {
+    let opts = zip.Options {}
+    let arch = zip.Archive.from_bytes_with(raw, opts)?
+    let hdr_bytes = arch.bytes("header.json", opts)?
+    let header_str = std.text.from_utf8_lossy(hdr_bytes)
+    let events: Vec<SimRecEvent> = Vec.new()
+    let ev_bytes = arch.bytes("events.jsonl", opts)?
+    let lines = split_lines(ev_bytes)
+    let i: u64 = 0u64
+    while i < lines.len() {
+        try {
+            let cur = std.json.Cursor.new(lines[i])
+            let uptime_ns = cur.field("uptime_ns")?.as_u64()?
+            let actor = cur.field("actor")?.as_str()?
+            let tool = cur.field("tool")?.as_str()?
+            let args_raw = std.text.from_utf8_lossy(cur.field("args")?.raw()?)
+            let rev = cur.field("ui_revision")?.as_u64()?
+            let dig = cur.field("state_digest")?.as_i64()?.to_u64()
+            events.push(SimRecEvent {
+                uptime_ns: uptime_ns,
+                actor: actor,
+                tool: tool,
+                args_json: args_raw,
+                ui_revision: rev,
+                state_digest: dig,
+            })
+        } catch {
+            _ => {}
+        }
+        i += 1u64
+    }
+    (header_str, events)
+}

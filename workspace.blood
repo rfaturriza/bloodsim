@@ -1,8 +1,12 @@
 Workspace {
     toolchain: "0.0.26"
     members: [
+        "packages/ffi-external",
         "packages/vm-core",
+        "packages/render-pipeline",
         "packages/aosp-bridge",
+        "packages/mcp-adb",
+        "packages/gui-shell",
         "packages/cli",
     ]
 }

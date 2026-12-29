@@ -1,0 +1,98 @@
+// Tests for 17-tool MCP server, InputArbiter FSM, Mode B rewind error, PNG screenshot, and .simrec replay.
+namespace mcp_adb
+
+fn str_contains(hay: str, needle: str) -> bool {
+    if needle.len() == 0u64 { return true }
+    if needle.len() > hay.len() { return false }
+    let limit = hay.len() - needle.len()
+    let i: u64 = 0u64
+    while i <= limit {
+        let ok = true
+        let k: u64 = 0u64
+        while k < needle.len() && ok {
+            if hay.byte(i + k) != needle.byte(k) { ok = false }
+            k += 1u64
+        }
+        if ok { return true }
+        i += 1u64
+    }
+    false
+}
+
+test "MCP 2026-07-28 discovery, 17 tools, InputArbiter takeover, Mode B error, and simrec replay" {
+    provide { std.sys.Random.Live } {
+        provide { std.sys.MemFs() } {
+            let s = aosp_bridge.open_session("com.example.shop", 1700000000000000000u64)?
+            let _ = aosp_bridge.session_add_compose_node(mut s, "button", "Add Buds", "btn_add", 16, 80, 344, 120, true)
+            let _ = aosp_bridge.session_add_compose_node(mut s, "input", "Search", "search_input", 16, 136, 344, 176, true)
+            aosp_bridge.session_sync_display_list(mut s, Option.None)
+            let ctrl = new_mcp_controller(move s, "shop.apk", "deadbeef", 42u64)?
+            defer { close_mcp_controller(move ctrl) }
+
+            // 1. Stateless 2026-07-28 discovery
+            let d = controller_feed_line(mut ctrl, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"server/discover\",\"params\":{\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":{}}}}")?
+            assert d.len() == 1u64
+            assert str_contains(d[0], "bloodsim")
+
+            // 2. tools/list returns all 17 registered tools
+            let tl = controller_feed_line(mut ctrl, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":{}}}}")?
+            assert tl.len() == 1u64
+            assert str_contains(tl[0], "checkpoint_rewind")
+            assert str_contains(tl[0], "recording_export")
+            assert str_contains(tl[0], "session_launch")
+
+            // 3. Headless SemanticOnly stays at rasterize_count == 0
+            let (_ok0, _e0, st_json) = controller_exec_tool(mut ctrl, "session_status", "{}", "agent")?
+            assert str_contains(st_json, "\"render_state\":\"SemanticOnly\"")
+            assert str_contains(st_json, "\"rasterize_count\":0")
+
+            // 4. Checkpoint, tap, type_text, config_set, rewind
+            let (_okc, _ec, cp_json) = controller_exec_tool(mut ctrl, "checkpoint_create", "{\"label\":\"base\"}", "agent")?
+            assert str_contains(cp_json, "cp_0")
+            let base_digest = aosp_bridge.session_state_digest(ctrl.session)
+
+            let (_okt, _et, tap_json) = controller_exec_tool(mut ctrl, "tap", "{\"node_id\":\"btn_add\"}", "agent")?
+            assert str_contains(tap_json, "\"hit\":true")
+            let (_okty, _ety, _ty) = controller_exec_tool(mut ctrl, "type_text", "{\"node_id\":\"search_input\",\"text\":\"pixel\"}", "agent")?
+            let (_okcf, _ecf, cf_json) = controller_exec_tool(mut ctrl, "config_set", "{\"theme\":\"dark\",\"posture\":\"unfolded\"}", "agent")?
+            assert str_contains(cf_json, "\"theme\":\"dark\"")
+            assert str_contains(cf_json, "\"posture\":\"unfolded\"")
+
+            // 5. Screenshot encodes PNG & returns to SemanticOnly
+            let (_oks, _es, shot_json) = controller_exec_tool(mut ctrl, "screenshot", "{}", "agent")?
+            assert str_contains(shot_json, "\"mime_type\":\"image/png\"")
+            assert str_contains(shot_json, "\"render_state\":\"SemanticOnly\"")
+            assert str_contains(shot_json, "iVBORw0KGgo") // base64("\x89PNG\r\n\x1a\n")
+
+            // 6. Export .simrec before rewinding
+            let (_okre, _ere, re_json) = controller_exec_tool(mut ctrl, "recording_export", "{\"path\":\"test.simrec\"}", "agent")?
+            assert str_contains(re_json, "\"events\":4")
+            let simrec_bytes = std.sys.Fs.read_regular_bounded("test.simrec", 16u64 * 1024u64 * 1024u64)?.into_vec()
+            let recorded_digest = aosp_bridge.session_state_digest(ctrl.session)
+
+            // 7. Rewind restores base digest bit-identically
+            let (_okrw, _erw, _rw) = controller_exec_tool(mut ctrl, "checkpoint_rewind", "{\"checkpoint_id\":\"cp_0\"}", "agent")?
+            assert aosp_bridge.session_state_digest(ctrl.session) == base_digest
+
+            // 8. InputArbiter HumanTakeover blocks mutating agent calls, allows reads
+            assert arbiter_set_lease(mut ctrl.arbiter, InputLease.HumanTakeover)
+            let (_okb, _eb, blk_json) = controller_exec_tool(mut ctrl, "tap", "{\"node_id\":\"btn_add\"}", "agent")?
+            assert str_contains(blk_json, "paused_by_human")
+            let (_okrd, _erd, tree_json) = controller_exec_tool(mut ctrl, "ui_tree", "{}", "agent")?
+            assert str_contains(tree_json, "btn_add")
+            assert arbiter_set_lease(mut ctrl.arbiter, InputLease.AgentOwned)
+
+            // 9. Mode B returns -32010 on checkpoint_rewind
+            ctrl.session.vm_mode_b = true
+            let (ok_mb, code_mb, msg_mb) = controller_exec_tool(mut ctrl, "checkpoint_rewind", "{\"checkpoint_id\":\"cp_0\"}", "agent")?
+            assert !ok_mb && code_mb == -32010
+            assert str_contains(msg_mb, "unsupported_in_mode_b")
+            ctrl.session.vm_mode_b = false
+
+            // 10. Offline .simrec replay produces exact same digest!
+            let (n_rep, rep_digest) = controller_replay_simrec(mut ctrl, simrec_bytes)?
+            assert n_rep == 4u64
+            assert rep_digest == recorded_digest
+        }
+    }
+}

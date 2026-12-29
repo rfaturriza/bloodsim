@@ -1,0 +1,204 @@
+// Canonical DisplayList, CPU-backed BitmapStore, and Agent Overlay state.
+// Pure Blood, caps: [], zero std.Unsafe.
+namespace render_pipeline
+
+pub enum DrawCmd {
+    Clear(u32),
+    DrawRect { left: i32, top: i32, right: i32, bottom: i32, argb: u32, stroke_px: i32 },
+    DrawRoundRect { left: i32, top: i32, right: i32, bottom: i32, radius: i32, argb: u32 },
+    DrawCircle { cx: i32, cy: i32, radius: i32, argb: u32 },
+    DrawLine { x0: i32, y0: i32, x1: i32, y1: i32, argb: u32, stroke_px: i32 },
+    DrawText { x: i32, y: i32, text: str, argb: u32, scale: i32 },
+    DrawBitmap { bitmap_id: u32, x: i32, y: i32 },
+}
+
+pub struct DisplayList {
+    pub width: u32,
+    pub height: u32,
+    pub commands: Vec<DrawCmd>,
+    pub revision: u64,
+}
+
+pub struct CpuBitmap {
+    pub id: u32,
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+pub struct BitmapStore {
+    pub next_id: u32,
+    pub bitmaps: Vec<CpuBitmap>,
+    pub snapshots: Vec<Vec<CpuBitmap>>,
+}
+
+pub struct OverlayState {
+    pub active: bool,
+    pub cursor_x: i32,
+    pub cursor_y: i32,
+    pub ripple_ttl_ms: u32,
+    pub highlight_l: i32,
+    pub highlight_t: i32,
+    pub highlight_r: i32,
+    pub highlight_b: i32,
+    pub show_layout_bounds: bool,
+    pub lease_badge: str,
+    pub last_cmd: str,
+}
+
+pub fn empty_display_list(width: u32, height: u32) -> DisplayList {
+    DisplayList {
+        width: width,
+        height: height,
+        commands: Vec.new(),
+        revision: 0u64,
+    }
+}
+
+pub fn clone_draw_cmd(c: DrawCmd) -> DrawCmd {
+    match c {
+        .Clear(argb) => DrawCmd.Clear(argb),
+        .DrawRect { left: l, top: t, right: r, bottom: b, argb: a, stroke_px: s } =>
+            DrawCmd.DrawRect { left: l, top: t, right: r, bottom: b, argb: a, stroke_px: s },
+        .DrawRoundRect { left: l, top: t, right: r, bottom: b, radius: rad, argb: a } =>
+            DrawCmd.DrawRoundRect { left: l, top: t, right: r, bottom: b, radius: rad, argb: a },
+        .DrawCircle { cx: cx, cy: cy, radius: rad, argb: a } =>
+            DrawCmd.DrawCircle { cx: cx, cy: cy, radius: rad, argb: a },
+        .DrawLine { x0: x0, y0: y0, x1: x1, y1: y1, argb: a, stroke_px: s } =>
+            DrawCmd.DrawLine { x0: x0, y0: y0, x1: x1, y1: y1, argb: a, stroke_px: s },
+        .DrawText { x: x, y: y, text: txt, argb: a, scale: sc } =>
+            DrawCmd.DrawText { x: x, y: y, text: txt.clone(), argb: a, scale: sc },
+        .DrawBitmap { bitmap_id: id, x: x, y: y } =>
+            DrawCmd.DrawBitmap { bitmap_id: id, x: x, y: y },
+    }
+}
+
+pub fn clone_display_list(dl: DisplayList) -> DisplayList {
+    let cmds: Vec<DrawCmd> = Vec.with_capacity(dl.commands.len())
+    let i: u64 = 0u64
+    while i < dl.commands.len() {
+        cmds.push(clone_draw_cmd(dl.commands[i]))
+        i += 1u64
+    }
+    DisplayList {
+        width: dl.width,
+        height: dl.height,
+        commands: cmds,
+        revision: dl.revision,
+    }
+}
+
+pub fn default_overlay() -> OverlayState {
+    OverlayState {
+        active: false,
+        cursor_x: -1,
+        cursor_y: -1,
+        ripple_ttl_ms: 0u32,
+        highlight_l: 0,
+        highlight_t: 0,
+        highlight_r: 0,
+        highlight_b: 0,
+        show_layout_bounds: false,
+        lease_badge: "AGENT OWNED",
+        last_cmd: "",
+    }
+}
+
+pub fn clone_overlay(o: OverlayState) -> OverlayState {
+    OverlayState {
+        active: o.active,
+        cursor_x: o.cursor_x,
+        cursor_y: o.cursor_y,
+        ripple_ttl_ms: o.ripple_ttl_ms,
+        highlight_l: o.highlight_l,
+        highlight_t: o.highlight_t,
+        highlight_r: o.highlight_r,
+        highlight_b: o.highlight_b,
+        show_layout_bounds: o.show_layout_bounds,
+        lease_badge: o.lease_badge.clone(),
+        last_cmd: o.last_cmd.clone(),
+    }
+}
+
+pub fn new_bitmap_store() -> BitmapStore {
+    BitmapStore {
+        next_id: 1u32,
+        bitmaps: Vec.new(),
+        snapshots: Vec.new(),
+    }
+}
+
+pub fn bitmap_create(mut store: BitmapStore, width: u32, height: u32, fill_argb: u32) -> u32 {
+    let id = store.next_id
+    store.next_id += 1u32
+    let count = width.to_u64() * height.to_u64()
+    let rgba: Vec<u8> = Vec.with_capacity(count * 4u64)
+    let a = ((fill_argb >> 24u32) & 0xFFu32).to_u8()
+    let r = ((fill_argb >> 16u32) & 0xFFu32).to_u8()
+    let g = ((fill_argb >> 8u32) & 0xFFu32).to_u8()
+    let b = (fill_argb & 0xFFu32).to_u8()
+    let i: u64 = 0u64
+    while i < count {
+        rgba.push(r)
+        rgba.push(g)
+        rgba.push(b)
+        rgba.push(a)
+        i += 1u64
+    }
+    store.bitmaps.push(CpuBitmap { id: id, width: width, height: height, rgba: rgba })
+    id
+}
+
+pub fn bitmap_set_pixel(mut store: BitmapStore, id: u32, x: u32, y: u32, argb: u32) {
+    let i: u64 = 0u64
+    while i < store.bitmaps.len() {
+        if store.bitmaps[i].id == id {
+            let w = store.bitmaps[i].width
+            let h = store.bitmaps[i].height
+            if x < w && y < h {
+                let off = (y.to_u64() * w.to_u64() + x.to_u64()) * 4u64
+                store.bitmaps[i].rgba[off] = ((argb >> 16u32) & 0xFFu32).to_u8()
+                store.bitmaps[i].rgba[off + 1u64] = ((argb >> 8u32) & 0xFFu32).to_u8()
+                store.bitmaps[i].rgba[off + 2u64] = (argb & 0xFFu32).to_u8()
+                store.bitmaps[i].rgba[off + 3u64] = ((argb >> 24u32) & 0xFFu32).to_u8()
+            }
+            return
+        }
+        i += 1u64
+    }
+}
+
+fn clone_bitmaps(src: [CpuBitmap]) -> Vec<CpuBitmap> {
+    let out: Vec<CpuBitmap> = Vec.with_capacity(src.len())
+    let i: u64 = 0u64
+    while i < src.len() {
+        let px: Vec<u8> = Vec.with_capacity(src[i].rgba.len())
+        let k: u64 = 0u64
+        while k < src[i].rgba.len() {
+            px.push(src[i].rgba[k])
+            k += 1u64
+        }
+        out.push(CpuBitmap {
+            id: src[i].id,
+            width: src[i].width,
+            height: src[i].height,
+            rgba: px,
+        })
+        i += 1u64
+    }
+    out
+}
+
+pub fn bitmap_checkpoint(mut store: BitmapStore) {
+    let snap = clone_bitmaps(store.bitmaps)
+    store.snapshots.push(snap)
+}
+
+pub fn bitmap_rewind(mut store: BitmapStore, idx: u64) {
+    if idx < store.snapshots.len() {
+        store.bitmaps = clone_bitmaps(store.snapshots[idx])
+        while store.snapshots.len() > idx + 1u64 {
+            try { let _ = store.snapshots.pop()? } catch { std.NotFound => {} }
+        }
+    }
+}

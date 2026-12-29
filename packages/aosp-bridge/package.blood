@@ -3,6 +3,7 @@ Package {
     caps: [.Clock, .Fs, .Stdio]
     deps: [
         Dep { name: "vm_core", source: .Path { path: "../vm-core" } },
+        Dep { name: "render_pipeline", source: .Path { path: "../render-pipeline" } },
         Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] },
         Dep { name: "zip", source: .Blood },
     ]

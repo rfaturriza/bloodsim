@@ -1,0 +1,267 @@
+// Live Attach / Detach / Re-Attach Producer & Viewer over TCP loopback + BSIMFB01 Shm Ring.
+// Supports zero-restart live promotion (SemanticOnly <-> LiveAttached), InputArbiter takeover/handback,
+// live MCP dispatch, config toggles, and Mode A checkpoint rewind scrubbing.
+namespace gui_shell
+
+fn str_starts(s: str, prefix: str) -> bool {
+    if s.len() < prefix.len() { return false }
+    let i: u64 = 0u64
+    while i < prefix.len() {
+        if s.byte(i) != prefix.byte(i) { return false }
+        i += 1u64
+    }
+    true
+}
+
+fn substr_from(s: str, start: u64) -> str {
+    if start >= s.len() { return "" }
+    let out: Vec<u8> = Vec.with_capacity(s.len() - start)
+    let i = start
+    while i < s.len() {
+        out.push(s.byte(i))
+        i += 1u64
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+fn strip_crlf(s: str) -> str {
+    let end = s.len()
+    while end > 0u64 && (s.byte(end - 1u64) == 10u8 || s.byte(end - 1u64) == 13u8) {
+        end -= 1u64
+    }
+    let out: Vec<u8> = Vec.with_capacity(end)
+    let i: u64 = 0u64
+    while i < end {
+        out.push(s.byte(i))
+        i += 1u64
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+fn split_space_tokens(s: str) -> Vec<str> {
+    let toks: Vec<str> = Vec.new()
+    let cur: Vec<u8> = Vec.new()
+    let i: u64 = 0u64
+    while i < s.len() {
+        let ch = s.byte(i)
+        if ch == 32u8 || ch == 9u8 {
+            if cur.len() > 0u64 {
+                toks.push(std.text.from_utf8_lossy(cur))
+                cur = Vec.new()
+            }
+        } else {
+            cur.push(ch)
+        }
+        i += 1u64
+    }
+    if cur.len() > 0u64 {
+        toks.push(std.text.from_utf8_lossy(cur))
+    }
+    toks
+}
+
+fn parse_i32_basic(s: str) -> i32 {
+    let neg = false
+    let i: u64 = 0u64
+    if s.len() > 0u64 && s.byte(0u64) == 45u8 { neg = true; i = 1u64 }
+    let acc: i64 = 0i64
+    while i < s.len() {
+        let ch = s.byte(i)
+        if ch >= 48u8 && ch <= 57u8 {
+            acc = acc * 10i64 + (ch - 48u8).to_i64()
+        }
+        i += 1u64
+    }
+    if neg { (-acc).to_i32() } else { acc.to_i32() }
+}
+
+fn overlay_json(ctrl: mcp_adb.McpController) -> str {
+    let ov = ctrl.arbiter.overlay
+    "{\"active\":${if ov.active { "true" } else { "false" }},\"cursor_x\":${ov.cursor_x},\"cursor_y\":${ov.cursor_y},\"lease\":\"${ov.lease_badge}\",\"last_cmd\":\"${ov.last_cmd}\"}"
+}
+
+fn publish_if_live(mut ctrl: mcp_adb.McpController, shm_path: str, mut write_seq: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if ctrl.session.render.state == render_pipeline.RenderState.LiveAttached {
+        write_seq += 1u64
+        fs_shm_publish_frame(
+            shm_path,
+            ctrl.session.render.width,
+            ctrl.session.render.height,
+            write_seq,
+            render_pipeline.render_state_code(ctrl.session.render.state),
+            mcp_adb.lease_code(ctrl.arbiter.lease),
+            ctrl.session.vm.heap.snapshots.len(),
+            ctrl.session.vm.scheduler.clock.uptime_ns,
+            ctrl.session.render.last_rgba,
+            overlay_json(ctrl),
+        )?
+    }
+}
+
+fn update_header_state(ctrl: mcp_adb.McpController, shm_path: str, write_seq: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let hdr = FsShmHeader {
+        magic: MAGIC_BSIMFB01,
+        version: HEADER_VERSION,
+        width: ctrl.session.render.width,
+        height: ctrl.session.render.height,
+        stride: ctrl.session.render.width * 4u32,
+        write_seq: write_seq,
+        read_seq: 0u64,
+        render_state: render_pipeline.render_state_code(ctrl.session.render.state),
+        input_lease: mcp_adb.lease_code(ctrl.arbiter.lease),
+        checkpoint_epoch: ctrl.session.vm.heap.snapshots.len(),
+        uptime_ns: ctrl.session.vm.scheduler.clock.uptime_ns,
+        active_slot: if write_seq > 0u64 { ((write_seq - 1u64) % 3u64).to_u32() } else { 0u32 },
+        overlay_offset: OVERLAY_OFFSET.to_u32(),
+        overlay_len: 0u32,
+    }
+    fs_shm_write_header(shm_path, hdr)?
+}
+
+pub fn run_live_producer(
+    mut ctrl: mcp_adb.McpController,
+    port: u16,
+    shm_path: str,
+) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError, vm_core.VmError, bsqlite.Error, zip.Error } {
+    aosp_bridge.session_sync_display_list(mut ctrl.session, Option.None)
+    fs_shm_init(shm_path, ctrl.session.display_cfg.width_px, ctrl.session.display_cfg.height_px)?
+
+    let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: port }
+    let opts = std.sys.ListenOptions { reuse_addr: true, backlog: 8 }
+    let listener = std.sys.Net.listen(addr, opts)?
+    defer { std.sys.Net.close_quiet(move listener) }
+
+    std.sys.Stdio.write_out("READY ${port} ${shm_path}\n")?
+
+    let write_seq: u64 = 0u64
+    let running = true
+    while running {
+        let conn = std.sys.Net.accept(listener)?
+        defer { std.sys.Net.close_quiet(move conn) }
+        let buf = std.bytes.Bytes.new()
+        let n = std.sys.Net.recv_upto(conn, mut buf, 65536u64)?
+        if n > 0u64 {
+            let line = strip_crlf(buf.into_str_lossy())
+            let resp = ""
+            if line == "ATTACH" {
+                let t0 = std.perf.now_ns()
+                aosp_bridge.session_sync_display_list(mut ctrl.session, Option.None)
+                let _rgba = render_pipeline.rp_attach_viewer(mut ctrl.session.render, Option.None)
+                let attach_us = (std.perf.now_ns() - t0) / 1000u64
+                publish_if_live(mut ctrl, shm_path, mut write_seq)?
+                resp = "OK ATTACH seq=${write_seq} render_state=${render_pipeline.render_state_code(ctrl.session.render.state)} lease=${mcp_adb.lease_name(ctrl.arbiter.lease)} rasterize=${ctrl.session.render.rasterize_count} attach_us=${attach_us}\n"
+            } else if line == "DETACH" {
+                render_pipeline.rp_detach_viewer(mut ctrl.session.render)
+                update_header_state(ctrl, shm_path, write_seq)?
+                resp = "OK DETACH render_state=${render_pipeline.render_state_code(ctrl.session.render.state)}\n"
+            } else if line == "TAKEOVER" {
+                let _ = mcp_adb.arbiter_set_lease(mut ctrl.arbiter, mcp_adb.InputLease.HumanTakeover)
+                update_header_state(ctrl, shm_path, write_seq)?
+                resp = "OK LEASE HumanTakeover\n"
+            } else if line == "PAUSE" {
+                let _ = mcp_adb.arbiter_set_lease(mut ctrl.arbiter, mcp_adb.InputLease.HumanPaused)
+                update_header_state(ctrl, shm_path, write_seq)?
+                resp = "OK LEASE HumanPaused\n"
+            } else if line == "HANDBACK" || line == "RESUME" {
+                let _ = mcp_adb.arbiter_set_lease(mut ctrl.arbiter, mcp_adb.InputLease.AgentOwned)
+                ctrl.session.ui_revision += 1u64
+                update_header_state(ctrl, shm_path, write_seq)?
+                resp = "OK LEASE AgentOwned rev=${ctrl.session.ui_revision}\n"
+            } else if str_starts(line, "TAP ") {
+                let toks = split_space_tokens(line)
+                if toks.len() >= 2u64 {
+                    let arg_json = if toks.len() >= 3u64 {
+                        "{\"x\":${toks[1]},\"y\":${toks[2]}}"
+                    } else {
+                        "{\"node_id\":\"${toks[1]}\"}"
+                    }
+                    let (_ok, _ec, body) = mcp_adb.controller_exec_tool(mut ctrl, "tap", arg_json, "human")?
+                    publish_if_live(mut ctrl, shm_path, mut write_seq)?
+                    resp = "OK FRAME seq=${write_seq} rev=${ctrl.session.ui_revision} body=${body}\n"
+                } else {
+                    resp = "ERR TAP usage\n"
+                }
+            } else if str_starts(line, "KEY ") {
+                let key = substr_from(line, 4u64)
+                let (_ok, _ec, _b) = mcp_adb.controller_exec_tool(mut ctrl, "press_key", "{\"key\":\"${key}\"}", "human")?
+                publish_if_live(mut ctrl, shm_path, mut write_seq)?
+                resp = "OK FRAME seq=${write_seq} rev=${ctrl.session.ui_revision}\n"
+            } else if str_starts(line, "CONFIG ") {
+                let toks = split_space_tokens(line)
+                if toks.len() >= 3u64 {
+                    aosp_bridge.session_apply_config(mut ctrl.session, toks[1], toks[2], Option.None)
+                    publish_if_live(mut ctrl, shm_path, mut write_seq)?
+                    resp = "OK CONFIG rev=${ctrl.session.ui_revision} seq=${write_seq}\n"
+                } else {
+                    resp = "ERR CONFIG usage\n"
+                }
+            } else if str_starts(line, "CHECKPOINT ") {
+                let lbl = substr_from(line, 11u64)
+                let cp_id = aosp_bridge.session_checkpoint_create(mut ctrl.session, lbl)?
+                ctrl.checkpoint_labels.push(mcp_adb.CheckpointMeta {
+                    id: cp_id, label: lbl, parent_id: Option.None,
+                    uptime_ms: ctrl.session.vm.scheduler.clock.uptime_ns / vm_core.NS_PER_MS,
+                })
+                resp = "OK CP ${cp_id}\n"
+            } else if str_starts(line, "REWIND ") {
+                let cid = parse_i32_basic(substr_from(line, 7u64)).to_u32()
+                aosp_bridge.session_checkpoint_rewind(mut ctrl.session, cid)?
+                aosp_bridge.session_sync_display_list(mut ctrl.session, Option.None)
+                publish_if_live(mut ctrl, shm_path, mut write_seq)?
+                let dig = aosp_bridge.session_state_digest(ctrl.session)
+                resp = "OK REWIND ${cid} digest=${dig} seq=${write_seq}\n"
+            } else if str_starts(line, "MCP ") {
+                let raw_json = substr_from(line, 4u64)
+                let replies = mcp_adb.controller_feed_line(mut ctrl, raw_json)?
+                publish_if_live(mut ctrl, shm_path, mut write_seq)?
+                resp = if replies.len() > 0u64 { "${replies[0]}\n" } else { "{}\n" }
+            } else if line == "FRAME_DIGEST" {
+                let p_dig = render_pipeline.pixels_fnv1a_digest(ctrl.session.render.last_rgba)
+                let s_dig = aosp_bridge.session_state_digest(ctrl.session)
+                resp = "OK DIGEST ${p_dig} ${s_dig} rasterize=${ctrl.session.render.rasterize_count}\n"
+            } else if line == "QUIT" {
+                running = false
+                resp = "OK QUIT\n"
+            } else {
+                resp = "ERR UNKNOWN ${line}\n"
+            }
+            std.sys.Net.send(conn, std.bytes.of_str(resp))?
+        }
+    }
+    0u8
+}
+
+fn send_line(port: u16, msg: str) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: port }
+    let fd = std.sys.Net.connect(addr, .None)?
+    defer { std.sys.Net.close_quiet(move fd) }
+    std.sys.Net.send(fd, std.bytes.of_str("${msg}\n"))?
+    let buf = std.bytes.Bytes.new()
+    let _ = std.sys.Net.recv_upto(fd, mut buf, 65536u64)?
+    strip_crlf(buf.into_str_lossy())
+}
+
+pub fn run_live_viewer_script(
+    port: u16,
+    shm_path: str,
+    commands: [str],
+) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Stdio } fails { std.sys.IoError } {
+    let i: u64 = 0u64
+    while i < commands.len() {
+        let cmd = commands[i]
+        if cmd.len() > 0u64 {
+            let reply = send_line(port, cmd)?
+            std.sys.Stdio.write_out("VIEWER ${cmd} => ${reply}\n")?
+            if cmd == "ATTACH" {
+                let (hdr, rgba) = fs_shm_read_active_frame(shm_path)?
+                let non_empty = shell_verify_frame_nonzero(rgba)
+                let p_dig = render_pipeline.pixels_fnv1a_digest(rgba)
+                std.sys.Stdio.write_out(
+                    "SHM_VERIFIED magic=BSIMFB01 w=${hdr.width} h=${hdr.height} seq=${hdr.write_seq} slot=${hdr.active_slot} render_state=${hdr.render_state} nonzero=${if non_empty { "true" } else { "false" }} pixels_digest=${p_dig}\n",
+                )?
+            }
+        }
+        i += 1u64
+    }
+    0u8
+}

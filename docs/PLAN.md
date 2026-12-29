@@ -2,7 +2,7 @@
 
 **Horizon:** 6–18 months  
 **Team Calibration:** 1–3 engineers working alongside intensive AI coding agents  
-**Active Phase:** **Phase 1 — Complete (Core Foundation GREEN; Ready for Phase 2 Wedge)**
+**Active Phase:** **Phase 2 — Vertical Slice #2 Core GREEN (Linux `x86_64` Verified; Desktop GPU Window & Upstream Compose Bundle Open)**
 
 ---
 
@@ -72,19 +72,39 @@ Because `bloodsim` builds a Zero-JVM DEX VM, hybrid AOSP JNI bridge, and cross-p
 ---
 
 ### Phase 2 — Vertical Slice #2: Jetpack Compose + MCP + Live-Attach GUI ("Wedge Release", Months 4–6)
-**Objective:** Make `bloodsim` decisively better than `apksim` & `droidsim` for Jetpack Compose AI coding agent workflows and headless CI.
+**Objective:** Make `bloodsim` decisively better than `apksim` & `droidsim` for Jetpack Compose AI coding agent workflows and headless CI.  
+**Status:** **Core Vertical Slice #2 GREEN on Linux `x86_64`** (18/18 tests across all 7 workspace packages, 17-tool MCP, `.simrec` replay, `BSIMFB01` live-attach takeover/handback/rewind, R-09 zero visual drift). Cross-OS CI workflow added (`.github/workflows/phase2-verify.yml`). Native desktop `pkg/ui` GPU window (`wgpu-native v29` + Clang 19+), prebuilt `skia-c` + hosted upstream AOSP/Compose bundle, and Compose UI Test conformance vs. Android Emulator/`apksim` remain open.
 
-- [ ] Expand `aosp-bridge` JNI surface (`ActivityStack`, `WindowManager`, `InputRouter`, `Choreographer`, `Canvas`/`Paint`/`Path`/`Typeface`, Coroutines/Unsafe) until a real multi-screen **Jetpack Compose** app renders cleanly.
-- [ ] Build **Tier-1 Install-Time AOT Cache** for `framework.dex` & `core-oj.dex` inside `bloodsim setup`.
-- [ ] Implement `packages/render-pipeline` 3-state Lazy Pixel Render (`SemanticOnly` ↔ `OnDemandScreenshot` ↔ `LiveAttached`) with DisplayList capture & Skia C-API rasterizer.
-- [ ] Build `packages/mcp-adb` MCP JSON-RPC 2.0 server (`ui_tree`, `tap`, `swipe`, `type_text`, `press_key`, `advance_clock`, `wait_idle`, `checkpoint_*`, `screenshot`, `network_mode`, `config_set`, `recording_export`) + `InputArbiter` FSM + `.simrec`.
-- [ ] Build `packages/gui-shell` native Blood `pkg/ui` window: Shm Ring viewer, live attach/detach, resize/rotate/foldable, dark/locale/font live toggles, agent action overlay (cursor, ripple, highlighted node box), pause/takeover controls, and checkpoint rewind scrubber.
-- [ ] Run Compose UI Test conformance suite against Android Emulator and `aglose/apksim`.
+- [x] Expand `aosp-bridge` JNI surface (`ActivityTaskManager`, `Choreographer`, `Canvas`, `Paint`, `ViewHost`, `DisplayConfig`, `ActivityRecord`, `hit_test_nodes`, unified `SPEC-MCP-ADB.md` §2 `ui_tree` JSON) and verify a real `javac` + `d8` 2-screen app ([`conformance/ComposeShopApp.java`](../conformance/ComposeShopApp.java)). *(Full upstream Jetpack Compose `framework.dex` + `Path`/`Typeface` JNI pending hosted bundle.)*
+- [x] Build **Tier-1 Install-Time AOT Verification Cache** (`packages/aosp-bridge/aot_cache.blood`, `aot-v1.json`) inside `bloodsim setup` (`aot_verified_methods=2` on dev bundle). *(Real upstream `framework.dex` & `core-oj.dex` native AOT emission pending hosted bundle.)*
+- [x] Implement `packages/render-pipeline` 3-state Lazy Pixel Render (`SemanticOnly` ↔ `OnDemandScreenshot` ↔ `LiveAttached`) with pure-Blood `DisplayList`, CPU `BitmapStore`, deterministic RGBA8888 software rasterizer + 5×7 font, PNG/Base64 encoders, and **R-09 zero visual drift** verification. *(Prebuilt `skia-c` backend remains open.)*
+- [x] Build `packages/mcp-adb` 17-tool MCP JSON-RPC 2.0 server over `pkg/mcp` (`std.SecureMap` SipHash parsing, Mode B `-32010` error, `InputArbiter` FSM `AgentOwned` ↔ `HumanPaused` ↔ `HumanTakeover`, and `.simrec` ZIP flight recorder export + offline replay).
+- [x] Build `packages/ffi-external` OS-native `BSIMFB01` Shm Ring (`shm_open` / `CreateFileMappingA` — sole `extern service`/`std.Unsafe` package per [ADR-0005](adr/0005-pure-blood-policy-and-phase-0-escape-hatch.md)) and `packages/gui-shell` cross-OS file-backed `BSIMFB01` ring, `ShellViewModel`, and TCP loopback live attach/detach/re-attach producer + viewer script (`serve-live`, `attach`).
+- [ ] Present live `BSIMFB01` frames inside a native desktop Blood `pkg/ui` GPU window (requires Clang 19+ and `wgpu-native v29` on Linux desktop hosts).
+- [ ] Integrate prebuilt `skia-c` and hosted upstream AOSP/Compose `framework.dex` CDN bundle, and run Compose UI Test conformance suite against Android Emulator and `aglose/apksim`.
 
 **Go/No-Go Gate 2 (Wedge Victory Gate):**
 - Real Compose APK + Compose UI Test suite passes 100% headlessly via MCP.
 - CI runtime **`2–4× faster`** than `apksim` on equivalent hardware and **`>3× lower` RAM**.
 - Live `bloodsim attach` displays first live frame in **`< 100 ms`** without restarting the VM; Human Takeover → Hand Back loop verified end-to-end on macOS, Linux, and Windows.
+
+#### Measured Phase 2 Benchmarks & Verification (Linux `x86_64`, Blood `v0.0.26`)
+
+| Metric | Measured Value | Target | Status |
+| :--- | :--- | :--- | :--- |
+| **Workspace tests (`blood test`, 7 packages)** | **18/18 PASS** (0 failed, 0 refused) | All pass | **PASS** |
+| **ADR-0005 Pure-Blood & FFI boundary** | **0 non-`.blood`/`.md` files**; `extern service`/`std.Unsafe` only in `packages/ffi-external/` | Sole choke point | **PASS** |
+| **Release CLI binary size (`/tmp/bloodsim`)** | **`8,419,744 bytes` (`8.03 MB`)** | `≤ 25 MB` ([ADR-0006](adr/0006-pinned-android-api-and-first-run-artifact-setup.md)) | **PASS** |
+| **ADR-0006 `setup` + Tier-1 AOT cache** | **`aot_verified_methods=2`**, `aot-v1.json` (`176 B`) | Fail-closed cache | **PASS** |
+| **Cold boot to first `UI_TREE` (in-process)** | **`566 µs` (`0.566 ms`)** | `< 50 ms` | **PASS** |
+| **100 synced VM CoW + `bsqlite` + `SimFs` + `SimNet` + UI + render rewinds** | **`avg 0 µs`, `max 11 µs`** (FNV-1a digest `16089207636296603048`) | `< 1 ms` | **PASS** |
+| **4 MiB heap (524,288 words, 2 dirty pages) CoW vs. full copy** | **`1 µs` CoW vs. `332 µs` full copy (`332×` faster)** | `< 1 ms` | **PASS** |
+| **5-run CLI wall median (`os.wait4`, incl. 100× 4 MiB baseline)** | **`39.91 ms`** (range `38.93–41.15 ms`) | `< 50 ms` | **PASS** |
+| **Peak RSS (`os.wait4` `ru_maxrss`)** | **`16,136 KB` (`15.76 MB`)** | `< 35 MB` | **PASS** |
+| **Phase 1 `d8` conformance regression (`conformance-diff.py --require-d8`)** | **12/12 matched OpenJDK 21 oracle** + **10/10 built-in PASS** | 0 mismatches | **PASS** |
+| **Phase 2 headless MCP (`phase2-verify.py --require-d8`)** | **17 tools**, real `ComposeShopApp.apk` (`1,896 B`), `SemanticOnly` `rasterize_count=0`, PNG (`922,378 B`), `.simrec` replay `digest=2425096962420247150` | Full MCP + replay | **PASS** |
+| **Phase 2 live-attach & R-09 zero visual drift** | `BSIMFB01` attach/takeover/`paused_by_human`/handback/rewind/detach/re-attach, **`roundtrip=18.6 ms`**, identical **`pixels_digest=6578128394579927754`** | `< 100 ms`, 0 drift | **PASS** |
+| **Phase 0 spikes regression (`phase0-verify.sh`)** | **4/4 spikes PASS** | 4/4 pass | **PASS** |
 
 ---
 

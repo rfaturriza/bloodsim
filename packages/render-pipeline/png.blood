@@ -1,0 +1,166 @@
+// Pure-Blood 8-bit RGBA PNG encoder (stored DEFLATE zlib stream) and RFC 4648 Base64 encoder.
+// Zero std.Unsafe, caps: [].
+namespace render_pipeline
+
+@overflow(wrap)
+pub fn crc32_ieee(data: [u8]) -> u32 {
+    let crc: u32 = 0xFFFFFFFFu32
+    let i: u64 = 0u64
+    while i < data.len() {
+        crc = crc ^ data[i].to_u32()
+        let b: u32 = 0u32
+        while b < 8u32 {
+            if (crc & 1u32) != 0u32 {
+                crc = (crc >> 1u32) ^ 0xEDB88320u32
+            } else {
+                crc = crc >> 1u32
+            }
+            b += 1u32
+        }
+        i += 1u64
+    }
+    crc ^ 0xFFFFFFFFu32
+}
+
+@overflow(wrap)
+pub fn adler32(data: [u8]) -> u32 {
+    let s1: u32 = 1u32
+    let s2: u32 = 0u32
+    let i: u64 = 0u64
+    while i < data.len() {
+        s1 = (s1 + data[i].to_u32()) % 65521u32
+        s2 = (s2 + s1) % 65521u32
+        i += 1u64
+    }
+    (s2 << 16u32) | s1
+}
+
+fn push_u32_be(mut out: Vec<u8>, v: u32) {
+    out.push(((v >> 24u32) & 0xFFu32).to_u8())
+    out.push(((v >> 16u32) & 0xFFu32).to_u8())
+    out.push(((v >> 8u32) & 0xFFu32).to_u8())
+    out.push((v & 0xFFu32).to_u8())
+}
+
+fn push_u16_le(mut out: Vec<u8>, v: u16) {
+    out.push((v & 0xFFu16).to_u8())
+    out.push(((v >> 8u16) & 0xFFu16).to_u8())
+}
+
+fn push_png_chunk(mut out: Vec<u8>, c0: u8, c1: u8, c2: u8, c3: u8, payload: [u8]) {
+    push_u32_be(mut out, payload.len().to_u32())
+    let body: Vec<u8> = Vec.with_capacity(4u64 + payload.len())
+    body.push(c0)
+    body.push(c1)
+    body.push(c2)
+    body.push(c3)
+    let i: u64 = 0u64
+    while i < payload.len() {
+        body.push(payload[i])
+        i += 1u64
+    }
+    let crc = crc32_ieee(body)
+    i = 0u64
+    while i < body.len() {
+        out.push(body[i])
+        i += 1u64
+    }
+    push_u32_be(mut out, crc)
+}
+
+pub fn png_encode_rgba(width: u32, height: u32, rgba: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(rgba.len() + height.to_u64() + 128u64)
+    // PNG signature
+    out.push(0x89u8)
+    out.push(0x50u8) // P
+    out.push(0x4Eu8) // N
+    out.push(0x47u8) // G
+    out.push(0x0Du8)
+    out.push(0x0Au8)
+    out.push(0x1Au8)
+    out.push(0x0Au8)
+
+    // IHDR: 13 bytes
+    let ihdr: Vec<u8> = Vec.with_capacity(13u64)
+    push_u32_be(mut ihdr, width)
+    push_u32_be(mut ihdr, height)
+    ihdr.push(8u8) // bit depth = 8
+    ihdr.push(6u8) // color type = 6 (RGBA)
+    ihdr.push(0u8) // compression = deflate
+    ihdr.push(0u8) // filter = 0
+    ihdr.push(0u8) // interlace = 0
+    push_png_chunk(mut out, 0x49u8, 0x48u8, 0x44u8, 0x52u8, ihdr)
+
+    // Build unfiltered scanlines: [filter=0, row bytes...]
+    let row_bytes = width.to_u64() * 4u64
+    let raw_len = height.to_u64() * (1u64 + row_bytes)
+    let raw: Vec<u8> = Vec.with_capacity(raw_len)
+    let y: u64 = 0u64
+    while y < height.to_u64() {
+        raw.push(0u8)
+        let row_start = y * row_bytes
+        let x: u64 = 0u64
+        while x < row_bytes {
+            let idx = row_start + x
+            raw.push(if idx < rgba.len() { rgba[idx] } else { 0u8 })
+            x += 1u64
+        }
+        y += 1u64
+    }
+
+    // Wrap raw scanlines in valid zlib stream with stored DEFLATE blocks (<= 65535 bytes each)
+    let zbuf: Vec<u8> = Vec.with_capacity(raw.len() + 64u64)
+    zbuf.push(0x78u8) // CMF
+    zbuf.push(0x01u8) // FLG (check bits valid: (0x7801 % 31) == 0)
+    let pos: u64 = 0u64
+    let max_blk: u64 = 65535u64
+    if raw.len() == 0u64 {
+        zbuf.push(0x01u8)
+        push_u16_le(mut zbuf, 0u16)
+        push_u16_le(mut zbuf, 0xFFFFu16)
+    } else {
+        while pos < raw.len() {
+            let rem = raw.len() - pos
+            let chunk = if rem > max_blk { max_blk } else { rem }
+            let is_final: u8 = if pos + chunk >= raw.len() { 0x01u8 } else { 0x00u8 }
+            zbuf.push(is_final)
+            let len16 = chunk.to_u16()
+            let nlen16 = len16 ^ 0xFFFFu16
+            push_u16_le(mut zbuf, len16)
+            push_u16_le(mut zbuf, nlen16)
+            let k: u64 = 0u64
+            while k < chunk {
+                zbuf.push(raw[pos + k])
+                k += 1u64
+            }
+            pos += chunk
+        }
+    }
+    push_u32_be(mut zbuf, adler32(raw))
+    push_png_chunk(mut out, 0x49u8, 0x44u8, 0x41u8, 0x54u8, zbuf)
+
+    // IEND
+    push_png_chunk(mut out, 0x49u8, 0x45u8, 0x4Eu8, 0x44u8, [])
+    out
+}
+
+pub fn base64_encode(data: [u8]) -> str {
+    let alpha = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    let out_len = ((data.len() + 2u64) / 3u64) * 4u64
+    let out: Vec<u8> = Vec.with_capacity(out_len)
+    let i: u64 = 0u64
+    while i < data.len() {
+        let b0 = data[i].to_u32()
+        let has1 = i + 1u64 < data.len()
+        let has2 = i + 2u64 < data.len()
+        let b1 = if has1 { data[i + 1u64].to_u32() } else { 0u32 }
+        let b2 = if has2 { data[i + 2u64].to_u32() } else { 0u32 }
+        let triple = (b0 << 16u32) | (b1 << 8u32) | b2
+        out.push(alpha.byte(((triple >> 18u32) & 0x3Fu32).to_u64()))
+        out.push(alpha.byte(((triple >> 12u32) & 0x3Fu32).to_u64()))
+        out.push(if has1 { alpha.byte(((triple >> 6u32) & 0x3Fu32).to_u64()) } else { 61u8 }) // '='
+        out.push(if has2 { alpha.byte((triple & 0x3Fu32).to_u64()) } else { 61u8 })
+        i += 3u64
+    }
+    std.text.from_utf8_lossy(out)
+}

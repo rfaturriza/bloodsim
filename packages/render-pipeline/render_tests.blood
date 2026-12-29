@@ -1,0 +1,52 @@
+// Tests for 3-state Lazy Pixel Render, PNG/Base64 encoding, and R-09 zero visual drift.
+namespace render_pipeline
+
+test "SemanticOnly skips rasterization and OnDemandScreenshot returns valid PNG" {
+    let rp = new_render_pipeline(64u32, 64u32)
+    assert rp.state == RenderState.SemanticOnly
+    rp_push_cmd(mut rp, DrawCmd.Clear(0xFFFAFAFAu32))
+    rp_push_cmd(mut rp, DrawCmd.DrawRoundRect { left: 8, top: 8, right: 56, bottom: 28, radius: 4, argb: 0xFF1A73E8u32 })
+    rp_push_cmd(mut rp, DrawCmd.DrawText { x: 12, y: 14, text: "PAY", argb: 0xFFFFFFFFu32, scale: 1 })
+    rp_commit_frame(mut rp, Option.None)
+
+    // Zero rasterizer calls while headless SemanticOnly
+    assert rp.commits == 1u64
+    assert rp.rasterize_count == 0u64
+
+    let png = rp_capture_screenshot_png(mut rp, Option.None)
+    assert rp.rasterize_count == 1u64
+    assert rp.state == RenderState.SemanticOnly
+    // PNG magic signature
+    assert png.len() > 64u64
+    assert png[0] == 0x89u8 && png[1] == 0x50u8 && png[2] == 0x4Eu8 && png[3] == 0x47u8
+    let b64 = base64_encode(png)
+    assert b64.len() > png.len()
+}
+
+test "R-09 zero visual drift between SemanticOnly->attach and direct LiveAttached" {
+    // Path A: Boot headless SemanticOnly, commit, then attach viewer
+    let a = new_render_pipeline(48u32, 48u32)
+    let bm_a = bitmap_create(mut a.bitmaps, 4u32, 4u32, 0xFF00AA55u32)
+    rp_push_cmd(mut a, DrawCmd.Clear(0xFF101820u32))
+    rp_push_cmd(mut a, DrawCmd.DrawRect { left: 4, top: 4, right: 44, bottom: 20, argb: 0xFFCC3344u32, stroke_px: 0 })
+    rp_push_cmd(mut a, DrawCmd.DrawBitmap { bitmap_id: bm_a, x: 10, y: 24 })
+    rp_push_cmd(mut a, DrawCmd.DrawCircle { cx: 30, cy: 34, radius: 6, argb: 0xFFFFD600u32 })
+    rp_commit_frame(mut a, Option.None)
+    assert a.rasterize_count == 0u64
+    let frame_a = rp_attach_viewer(mut a, Option.None)
+    assert a.rehydration_count == 1u64
+
+    // Path B: Direct LiveAttached from frame 0
+    let b = new_render_pipeline(48u32, 48u32)
+    let _ = rp_attach_viewer(mut b, Option.None)
+    let bm_b = bitmap_create(mut b.bitmaps, 4u32, 4u32, 0xFF00AA55u32)
+    rp_push_cmd(mut b, DrawCmd.Clear(0xFF101820u32))
+    rp_push_cmd(mut b, DrawCmd.DrawRect { left: 4, top: 4, right: 44, bottom: 20, argb: 0xFFCC3344u32, stroke_px: 0 })
+    rp_push_cmd(mut b, DrawCmd.DrawBitmap { bitmap_id: bm_b, x: 10, y: 24 })
+    rp_push_cmd(mut b, DrawCmd.DrawCircle { cx: 30, cy: 34, radius: 6, argb: 0xFFFFD600u32 })
+    rp_commit_frame(mut b, Option.None)
+
+    assert pixels_fnv1a_digest(frame_a) == pixels_fnv1a_digest(b.last_rgba)
+    rp_detach_viewer(mut a)
+    assert a.state == RenderState.SemanticOnly
+}

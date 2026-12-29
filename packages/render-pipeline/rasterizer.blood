@@ -1,0 +1,354 @@
+// Deterministic Pure-Blood RGBA8888 software rasterizer with built-in 5x7 ASCII font
+// and optional AI Agent Overlay compositor. Zero std.Unsafe, caps: [].
+namespace render_pipeline
+
+fn put_px_blend(mut rgba: Vec<u8>, w: i32, h: i32, x: i32, y: i32, argb: u32) {
+    if x < 0 || y < 0 || x >= w || y >= h {
+        return
+    }
+    let a = (argb >> 24u32) & 0xFFu32
+    if a == 0u32 {
+        return
+    }
+    let sr = (argb >> 16u32) & 0xFFu32
+    let sg = (argb >> 8u32) & 0xFFu32
+    let sb = argb & 0xFFu32
+    let off = (y.to_u64() * w.to_u64() + x.to_u64()) * 4u64
+    if a == 255u32 {
+        rgba[off] = sr.to_u8()
+        rgba[off + 1u64] = sg.to_u8()
+        rgba[off + 2u64] = sb.to_u8()
+        rgba[off + 3u64] = 255u8
+    } else {
+        let inv = 255u32 - a
+        let dr = rgba[off].to_u32()
+        let dg = rgba[off + 1u64].to_u32()
+        let db = rgba[off + 2u64].to_u32()
+        rgba[off] = ((sr * a + dr * inv) / 255u32).to_u8()
+        rgba[off + 1u64] = ((sg * a + dg * inv) / 255u32).to_u8()
+        rgba[off + 2u64] = ((sb * a + db * inv) / 255u32).to_u8()
+        rgba[off + 3u64] = 255u8
+    }
+}
+
+fn fill_rect(mut rgba: Vec<u8>, w: i32, h: i32, left: i32, top: i32, right: i32, bottom: i32, argb: u32) {
+    let x0 = if left < 0 { 0 } else { left }
+    let y0 = if top < 0 { 0 } else { top }
+    let x1 = if right > w { w } else { right }
+    let y1 = if bottom > h { h } else { bottom }
+    let y = y0
+    while y < y1 {
+        let x = x0
+        while x < x1 {
+            put_px_blend(mut rgba, w, h, x, y, argb)
+            x += 1
+        }
+        y += 1
+    }
+}
+
+fn stroke_rect(mut rgba: Vec<u8>, w: i32, h: i32, left: i32, top: i32, right: i32, bottom: i32, argb: u32, thickness: i32) {
+    let t = if thickness < 1 { 1 } else { thickness }
+    fill_rect(mut rgba, w, h, left, top, right, top + t, argb)
+    fill_rect(mut rgba, w, h, left, bottom - t, right, bottom, argb)
+    fill_rect(mut rgba, w, h, left, top, left + t, bottom, argb)
+    fill_rect(mut rgba, w, h, right - t, top, right, bottom, argb)
+}
+
+fn fill_round_rect(mut rgba: Vec<u8>, w: i32, h: i32, left: i32, top: i32, right: i32, bottom: i32, radius: i32, argb: u32) {
+    let rad = if radius < 0 { 0 } else { radius }
+    let rw = right - left
+    let rh = bottom - top
+    if rw <= 0 || rh <= 0 {
+        return
+    }
+    if rad > rw / 2 { rad = rw / 2 }
+    if rad > rh / 2 { rad = rh / 2 }
+    let r2 = rad * rad
+    let y = top
+    while y < bottom {
+        let x = left
+        while x < right {
+            let inside = true
+            let cx = if x < left + rad { left + rad } else if x >= right - rad { right - rad - 1 } else { x }
+            let cy = if y < top + rad { top + rad } else if y >= bottom - rad { bottom - rad - 1 } else { y }
+            if cx != x && cy != y {
+                let dx = x - cx
+                let dy = y - cy
+                if dx * dx + dy * dy > r2 {
+                    inside = false
+                }
+            }
+            if inside {
+                put_px_blend(mut rgba, w, h, x, y, argb)
+            }
+            x += 1
+        }
+        y += 1
+    }
+}
+
+fn fill_circle(mut rgba: Vec<u8>, w: i32, h: i32, cx: i32, cy: i32, radius: i32, argb: u32) {
+    if radius <= 0 {
+        return
+    }
+    let r2 = radius * radius
+    let y = cy - radius
+    while y <= cy + radius {
+        let x = cx - radius
+        while x <= cx + radius {
+            let dx = x - cx
+            let dy = y - cy
+            if dx * dx + dy * dy <= r2 {
+                put_px_blend(mut rgba, w, h, x, y, argb)
+            }
+            x += 1
+        }
+        y += 1
+    }
+}
+
+fn stroke_circle(mut rgba: Vec<u8>, w: i32, h: i32, cx: i32, cy: i32, radius: i32, argb: u32) {
+    if radius <= 1 {
+        return
+    }
+    let r_out = radius * radius
+    let r_in = (radius - 2) * (radius - 2)
+    let y = cy - radius
+    while y <= cy + radius {
+        let x = cx - radius
+        while x <= cx + radius {
+            let d2 = (x - cx) * (x - cx) + (y - cy) * (y - cy)
+            if d2 <= r_out && d2 >= r_in {
+                put_px_blend(mut rgba, w, h, x, y, argb)
+            }
+            x += 1
+        }
+        y += 1
+    }
+}
+
+fn draw_line(mut rgba: Vec<u8>, w: i32, h: i32, x0: i32, y0: i32, x1: i32, y1: i32, argb: u32, stroke_px: i32) {
+    let dx = if x1 >= x0 { x1 - x0 } else { x0 - x1 }
+    let dy = if y1 >= y0 { y1 - y0 } else { y0 - y1 }
+    let sx = if x0 < x1 { 1 } else { -1 }
+    let sy = if y0 < y1 { 1 } else { -1 }
+    let err = dx - dy
+    let cx = x0
+    let cy = y0
+    let rad = if stroke_px > 1 { stroke_px / 2 } else { 0 }
+    let steps: i32 = 0
+    while steps < 4096 {
+        if rad > 0 {
+            fill_rect(mut rgba, w, h, cx - rad, cy - rad, cx + rad + 1, cy + rad + 1, argb)
+        } else {
+            put_px_blend(mut rgba, w, h, cx, cy, argb)
+        }
+        if cx == x1 && cy == y1 {
+            return
+        }
+        let e2 = err * 2
+        if e2 > -dy {
+            err -= dy
+            cx += sx
+        }
+        if e2 < dx {
+            err += dx
+            cy += sy
+        }
+        steps += 1
+    }
+}
+
+// Compact 5x7 glyph rows (5 bits per row, uppercase folded) for crisp deterministic labels
+fn glyph_row(ch: u8, row: i32) -> u8 {
+    let c = if ch >= 97u8 && ch <= 122u8 { ch - 32u8 } else { ch }
+    if c == 32u8 { return 0u8 }
+    if c == 65u8 { // A
+        return if row == 0 { 14u8 } else if row == 3 { 31u8 } else { 17u8 }
+    } else if c == 66u8 { // B
+        return if row == 0 || row == 3 || row == 6 { 30u8 } else { 17u8 }
+    } else if c == 67u8 { // C
+        return if row == 0 || row == 6 { 14u8 } else { 16u8 }
+    } else if c == 68u8 { // D
+        return if row == 0 || row == 6 { 30u8 } else { 17u8 }
+    } else if c == 69u8 { // E
+        return if row == 0 || row == 3 || row == 6 { 31u8 } else { 16u8 }
+    } else if c == 70u8 { // F
+        return if row == 0 || row == 3 { 31u8 } else { 16u8 }
+    } else if c == 71u8 { // G
+        return if row == 0 || row == 6 { 14u8 } else if row == 3 { 23u8 } else if row > 3 { 17u8 } else { 16u8 }
+    } else if c == 72u8 { // H
+        return if row == 3 { 31u8 } else { 17u8 }
+    } else if c == 73u8 { // I
+        return if row == 0 || row == 6 { 14u8 } else { 4u8 }
+    } else if c == 75u8 { // K
+        return if row == 3 { 28u8 } else if row == 2 || row == 4 { 18u8 } else { 17u8 }
+    } else if c == 76u8 { // L
+        return if row == 6 { 31u8 } else { 16u8 }
+    } else if c == 77u8 { // M
+        return if row == 1 { 27u8 } else if row == 2 { 21u8 } else { 17u8 }
+    } else if c == 78u8 { // N
+        return if row == 1 { 25u8 } else if row == 2 { 21u8 } else if row == 3 { 19u8 } else { 17u8 }
+    } else if c == 79u8 || c == 48u8 { // O / 0
+        return if row == 0 || row == 6 { 14u8 } else { 17u8 }
+    } else if c == 80u8 { // P
+        return if row == 0 || row == 3 { 30u8 } else if row < 3 { 17u8 } else { 16u8 }
+    } else if c == 82u8 { // R
+        return if row == 0 || row == 3 { 30u8 } else if row < 3 { 17u8 } else if row == 4 { 20u8 } else if row == 5 { 18u8 } else { 17u8 }
+    } else if c == 83u8 { // S
+        return if row == 0 || row == 3 || row == 6 { 14u8 } else if row < 3 { 16u8 } else { 1u8 }
+    } else if c == 84u8 { // T
+        return if row == 0 { 31u8 } else { 4u8 }
+    } else if c == 85u8 { // U
+        return if row == 6 { 14u8 } else { 17u8 }
+    } else if c == 86u8 { // V
+        return if row < 5 { 17u8 } else if row == 5 { 10u8 } else { 4u8 }
+    } else if c == 87u8 { // W
+        return if row == 4 || row == 5 { 21u8 } else if row == 6 { 10u8 } else { 17u8 }
+    } else if c == 88u8 { // X
+        return if row == 3 { 4u8 } else if row == 2 || row == 4 { 10u8 } else { 17u8 }
+    } else if c == 89u8 { // Y
+        return if row < 3 { 17u8 } else if row == 3 { 10u8 } else { 4u8 }
+    } else if c == 49u8 { // 1
+        return if row == 6 { 14u8 } else if row == 1 { 12u8 } else { 4u8 }
+    } else if c >= 50u8 && c <= 57u8 { // 2..9 crisp block digits
+        return if row == 0 || row == 3 || row == 6 { 14u8 } else { 17u8 }
+    } else if c == 46u8 { // '.'
+        return if row == 6 { 4u8 } else { 0u8 }
+    } else if c == 58u8 { // ':'
+        return if row == 2 || row == 5 { 4u8 } else { 0u8 }
+    } else if c == 45u8 || c == 95u8 { // '-' / '_'
+        return if row == 3 && c == 45u8 { 31u8 } else if row == 6 && c == 95u8 { 31u8 } else { 0u8 }
+    } else if c == 36u8 || c == 33u8 || c == 47u8 { // '$' '!' '/'
+        return if row == 5 && c == 33u8 { 0u8 } else { 4u8 }
+    }
+    if row == 1 || row == 5 { 14u8 } else if row > 1 && row < 5 { 17u8 } else { 0u8 }
+}
+
+fn draw_text(mut rgba: Vec<u8>, w: i32, h: i32, x: i32, y: i32, text: str, argb: u32, scale: i32) {
+    let sc = if scale < 1 { 1 } else { scale }
+    let cx = x
+    let i: u64 = 0u64
+    while i < text.len() {
+        let ch = text.byte(i)
+        let r: i32 = 0
+        while r < 7 {
+            let bits = glyph_row(ch, r)
+            let col: i32 = 0
+            while col < 5 {
+                let shift = (4 - col).to_u8()
+                if ((bits >> shift) & 1u8) != 0u8 {
+                    fill_rect(mut rgba, w, h, cx + col * sc, y + r * sc, cx + (col + 1) * sc, y + (r + 1) * sc, argb)
+                }
+                col += 1
+            }
+            r += 1
+        }
+        cx += 6 * sc
+        i += 1u64
+    }
+}
+
+fn blit_bitmap(mut rgba: Vec<u8>, w: i32, h: i32, bitmaps: BitmapStore, id: u32, ox: i32, oy: i32) {
+    let i: u64 = 0u64
+    while i < bitmaps.bitmaps.len() {
+        if bitmaps.bitmaps[i].id == id {
+            let bm = bitmaps.bitmaps[i]
+            let bw = bm.width.to_i32()
+            let bh = bm.height.to_i32()
+            let y = 0
+            while y < bh {
+                let x = 0
+                while x < bw {
+                    let off = (y.to_u64() * bw.to_u64() + x.to_u64()) * 4u64
+                    let r = bm.rgba[off].to_u32()
+                    let g = bm.rgba[off + 1u64].to_u32()
+                    let b = bm.rgba[off + 2u64].to_u32()
+                    let a = bm.rgba[off + 3u64].to_u32()
+                    let argb = (a << 24u32) | (r << 16u32) | (g << 8u32) | b
+                    put_px_blend(mut rgba, w, h, ox + x, oy + y, argb)
+                    x += 1
+                }
+                y += 1
+            }
+            return
+        }
+        i += 1u64
+    }
+}
+
+pub fn rasterize_display_list(dl: DisplayList, bitmaps: BitmapStore, overlay: Option<OverlayState>) -> Vec<u8> {
+    let w = dl.width.to_i32()
+    let h = dl.height.to_i32()
+    let total = dl.width.to_u64() * dl.height.to_u64() * 4u64
+    let rgba: Vec<u8> = Vec.with_capacity(total)
+    let z: u64 = 0u64
+    while z < total {
+        rgba.push(255u8)
+        z += 1u64
+    }
+
+    let i: u64 = 0u64
+    while i < dl.commands.len() {
+        match dl.commands[i] {
+            .Clear(argb) => {
+                fill_rect(mut rgba, w, h, 0, 0, w, h, argb)
+            },
+            .DrawRect { left: l, top: t, right: r, bottom: b, argb: a, stroke_px: s } => {
+                if s > 0 {
+                    stroke_rect(mut rgba, w, h, l, t, r, b, a, s)
+                } else {
+                    fill_rect(mut rgba, w, h, l, t, r, b, a)
+                }
+            },
+            .DrawRoundRect { left: l, top: t, right: r, bottom: b, radius: rad, argb: a } => {
+                fill_round_rect(mut rgba, w, h, l, t, r, b, rad, a)
+            },
+            .DrawCircle { cx: cx, cy: cy, radius: rad, argb: a } => {
+                fill_circle(mut rgba, w, h, cx, cy, rad, a)
+            },
+            .DrawLine { x0: x0, y0: y0, x1: x1, y1: y1, argb: a, stroke_px: s } => {
+                draw_line(mut rgba, w, h, x0, y0, x1, y1, a, s)
+            },
+            .DrawText { x: x, y: y, text: txt, argb: a, scale: sc } => {
+                draw_text(mut rgba, w, h, x, y, txt, a, sc)
+            },
+            .DrawBitmap { bitmap_id: id, x: x, y: y } => {
+                blit_bitmap(mut rgba, w, h, bitmaps, id, x, y)
+            },
+        }
+        i += 1u64
+    }
+
+    match overlay {
+        .Some(ov) => {
+            if ov.active {
+                if ov.highlight_r > ov.highlight_l && ov.highlight_b > ov.highlight_t {
+                    stroke_rect(mut rgba, w, h, ov.highlight_l, ov.highlight_t, ov.highlight_r, ov.highlight_b, 0xFF00C853u32, 2)
+                }
+                if ov.cursor_x >= 0 && ov.cursor_y >= 0 {
+                    if ov.ripple_ttl_ms > 0u32 {
+                        stroke_circle(mut rgba, w, h, ov.cursor_x, ov.cursor_y, 12, 0xCCFF6D00u32)
+                    }
+                    fill_circle(mut rgba, w, h, ov.cursor_x, ov.cursor_y, 4, 0xFFFF1744u32)
+                }
+            }
+        },
+        .None => {},
+    }
+
+    rgba
+}
+
+@overflow(wrap)
+pub fn pixels_fnv1a_digest(rgba: [u8]) -> u64 {
+    let h: u64 = 14695981039346656037u64
+    let prime: u64 = 1099511628211u64
+    let i: u64 = 0u64
+    while i < rgba.len() {
+        h = (h ^ rgba[i].to_u64()) * prime
+        i += 1u64
+    }
+    h
+}

@@ -1,0 +1,191 @@
+// Cross-OS pure-Blood BSIMFB01 file-backed Shared-Memory Triple-Buffer Ring (`gui-shell`).
+// Uses safe `std.sys.Fs` `write_at`/`read_at` (zero std.Unsafe, identical layout to ARCHITECTURE.md §4).
+namespace gui_shell
+
+pub const MAGIC_BSIMFB01: u64 = 0x313042464D495342u64
+pub const HEADER_VERSION: u32 = 1u32
+pub const HEADER_SIZE: u64 = 4096u64
+pub const MAX_SLOT_BYTES: u64 = 640u64 * 640u64 * 4u64
+pub const OVERLAY_OFFSET: u64 = HEADER_SIZE + 3u64 * MAX_SLOT_BYTES
+pub const OVERLAY_MAX_BYTES: u64 = 262144u64 // 256 KiB
+
+@derive(Eq, Show, Copy)
+pub struct FsShmHeader {
+    pub magic: u64,
+    pub version: u32,
+    pub width: u32,
+    pub height: u32,
+    pub stride: u32,
+    pub write_seq: u64,
+    pub read_seq: u64,
+    pub render_state: u32,
+    pub input_lease: u32,
+    pub checkpoint_epoch: u64,
+    pub uptime_ns: u64,
+    pub active_slot: u32,
+    pub overlay_offset: u32,
+    pub overlay_len: u32,
+}
+
+fn push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xFFu32).to_u8())
+    out.push(((v >> 8u32) & 0xFFu32).to_u8())
+    out.push(((v >> 16u32) & 0xFFu32).to_u8())
+    out.push(((v >> 24u32) & 0xFFu32).to_u8())
+}
+
+fn push_u64_le(mut out: Vec<u8>, v: u64) {
+    push_u32_le(mut out, (v & 0xFFFFFFFFu64).to_u32())
+    push_u32_le(mut out, ((v >> 32u64) & 0xFFFFFFFFu64).to_u32())
+}
+
+fn rd_u32_le(b: [u8], off: u64) -> u32 {
+    b[off].to_u32()
+        | (b[off + 1u64].to_u32() << 8u32)
+        | (b[off + 2u64].to_u32() << 16u32)
+        | (b[off + 3u64].to_u32() << 24u32)
+}
+
+fn rd_u64_le(b: [u8], off: u64) -> u64 {
+    rd_u32_le(b, off).to_u64() | (rd_u32_le(b, off + 4u64).to_u64() << 32u64)
+}
+
+fn encode_header(h: FsShmHeader) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(80u64)
+    push_u64_le(mut out, h.magic)
+    push_u32_le(mut out, h.version)
+    push_u32_le(mut out, h.width)
+    push_u32_le(mut out, h.height)
+    push_u32_le(mut out, h.stride)
+    push_u64_le(mut out, h.write_seq)
+    push_u64_le(mut out, h.read_seq)
+    push_u32_le(mut out, h.render_state)
+    push_u32_le(mut out, h.input_lease)
+    push_u64_le(mut out, h.checkpoint_epoch)
+    push_u64_le(mut out, h.uptime_ns)
+    push_u32_le(mut out, h.active_slot)
+    push_u32_le(mut out, h.overlay_offset)
+    push_u32_le(mut out, h.overlay_len)
+    out
+}
+
+pub fn fs_shm_init(path: str, width: u32, height: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadWriteCreateTrunc)?
+    defer { std.sys.Fs.close_quiet(move fd) }
+    let hdr = FsShmHeader {
+        magic: MAGIC_BSIMFB01,
+        version: HEADER_VERSION,
+        width: width,
+        height: height,
+        stride: width * 4u32,
+        write_seq: 0u64,
+        read_seq: 0u64,
+        render_state: 0u32,
+        input_lease: 0u32,
+        checkpoint_epoch: 0u64,
+        uptime_ns: 0u64,
+        active_slot: 0u32,
+        overlay_offset: OVERLAY_OFFSET.to_u32(),
+        overlay_len: 0u32,
+    }
+    let _ = std.sys.Fs.write_at(fd, 0u64, encode_header(hdr))?
+}
+
+pub fn fs_shm_write_header(path: str, hdr: FsShmHeader) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadWrite)?
+    defer { std.sys.Fs.close_quiet(move fd) }
+    let _ = std.sys.Fs.write_at(fd, 0u64, encode_header(hdr))?
+}
+
+pub fn fs_shm_read_header(path: str) -> FsShmHeader needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer { std.sys.Fs.close_quiet(move fd) }
+    let buf = std.bytes.Bytes.new()
+    let n = std.sys.Fs.read_at(fd, 0u64, 76u64, mut buf)?
+    let b = buf.into_vec()
+    if n < 76u64 || rd_u64_le(b, 0u64) != MAGIC_BSIMFB01 {
+        fail std.sys.io(.Invalid, path)
+    }
+    FsShmHeader {
+        magic: rd_u64_le(b, 0u64),
+        version: rd_u32_le(b, 8u64),
+        width: rd_u32_le(b, 12u64),
+        height: rd_u32_le(b, 16u64),
+        stride: rd_u32_le(b, 20u64),
+        write_seq: rd_u64_le(b, 24u64),
+        read_seq: rd_u64_le(b, 32u64),
+        render_state: rd_u32_le(b, 40u64),
+        input_lease: rd_u32_le(b, 44u64),
+        checkpoint_epoch: rd_u64_le(b, 48u64),
+        uptime_ns: rd_u64_le(b, 56u64),
+        active_slot: rd_u32_le(b, 64u64),
+        overlay_offset: rd_u32_le(b, 68u64),
+        overlay_len: rd_u32_le(b, 72u64),
+    }
+}
+
+pub fn fs_shm_publish_frame(
+    path: str,
+    width: u32,
+    height: u32,
+    write_seq: u64,
+    render_state: u32,
+    input_lease: u32,
+    cp_epoch: u64,
+    uptime_ns: u64,
+    rgba: [u8],
+    overlay_json: str,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let slot = ((write_seq - 1u64) % 3u64).to_u32()
+    let fd = std.sys.Fs.open(path, .ReadWrite)?
+    defer { std.sys.Fs.close_quiet(move fd) }
+    let slot_off = HEADER_SIZE + slot.to_u64() * MAX_SLOT_BYTES
+    if rgba.len() > 0u64 && rgba.len() <= MAX_SLOT_BYTES {
+        let _ = std.sys.Fs.write_at(fd, slot_off, rgba)?
+    }
+    let ov_bytes = std.bytes.of_str(overlay_json)
+    let ov_len = if ov_bytes.len() > OVERLAY_MAX_BYTES { OVERLAY_MAX_BYTES } else { ov_bytes.len() }
+    if ov_len > 0u64 {
+        let _ = std.sys.Fs.write_at(fd, OVERLAY_OFFSET, ov_bytes)?
+    }
+    let hdr = FsShmHeader {
+        magic: MAGIC_BSIMFB01,
+        version: HEADER_VERSION,
+        width: width,
+        height: height,
+        stride: width * 4u32,
+        write_seq: write_seq,
+        read_seq: 0u64,
+        render_state: render_state,
+        input_lease: input_lease,
+        checkpoint_epoch: cp_epoch,
+        uptime_ns: uptime_ns,
+        active_slot: slot,
+        overlay_offset: OVERLAY_OFFSET.to_u32(),
+        overlay_len: ov_len.to_u32(),
+    }
+    let _ = std.sys.Fs.write_at(fd, 0u64, encode_header(hdr))?
+}
+
+pub fn fs_shm_read_active_frame(path: str) -> (FsShmHeader, Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let hdr = fs_shm_read_header(path)?
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer { std.sys.Fs.close_quiet(move fd) }
+    let frame_len = hdr.width.to_u64() * hdr.height.to_u64() * 4u64
+    let slot_off = HEADER_SIZE + hdr.active_slot.to_u64() * MAX_SLOT_BYTES
+    let buf = std.bytes.Bytes.new()
+    let _ = std.sys.Fs.read_at(fd, slot_off, frame_len, mut buf)?
+    (hdr, buf.into_vec())
+}
+
+pub fn fs_shm_read_overlay(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let hdr = fs_shm_read_header(path)?
+    if hdr.overlay_len == 0u32 {
+        return ""
+    }
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer { std.sys.Fs.close_quiet(move fd) }
+    let buf = std.bytes.Bytes.new()
+    let _ = std.sys.Fs.read_at(fd, hdr.overlay_offset.to_u64(), hdr.overlay_len.to_u64(), mut buf)?
+    buf.into_str_lossy()
+}

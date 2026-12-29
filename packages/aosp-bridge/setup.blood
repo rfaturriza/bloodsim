@@ -428,6 +428,19 @@ pub fn install_offline_bundle(
         e => fail SetupError.Io(e.kind.message())
     }
 
+    // Build Tier-1 AOT verification cache when base AOSP DEX shards are present
+    let has_core = false
+    let has_fw = false
+    i = 0u64
+    while i < staged_names.len() {
+        if staged_names[i] == "core-oj.dex" { has_core = true }
+        if staged_names[i] == "framework.dex" { has_fw = true }
+        i += 1u64
+    }
+    if has_core && has_fw {
+        let _ = aot_build_cache_for_dir(cache_dir)?
+    }
+
     manifest
 }
 

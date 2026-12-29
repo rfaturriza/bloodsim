@@ -1,0 +1,21 @@
+Package {
+    name: "ffi_external"
+    caps: []
+    ffi: Ffi {
+        symbols: [
+            "shm_open",
+            "shm_unlink",
+            "ftruncate",
+            "mmap",
+            "munmap",
+            "close",
+            "CreateFileMappingA",
+            "OpenFileMappingA",
+            "MapViewOfFile",
+            "UnmapViewOfFile",
+            "CloseHandle",
+        ]
+        linux: Link { libs: ["rt"] }
+        windows: Link { libs: ["kernel32"] }
+    }
+}

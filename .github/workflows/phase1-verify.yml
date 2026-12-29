@@ -34,7 +34,7 @@ jobs:
           echo "$OUT"
           echo "$OUT" | grep -q "PASS bench-snapshot:"
           echo "$OUT" | grep -q "PASS bench-cow-vs-copy:"
-          echo "$OUT" | grep -q "digest=9312176181535518649"
+          echo "$OUT" | grep -q "digest=16089207636296603048"
           python3 scripts/conformance-diff.py --bloodsim /tmp/bloodsim
 
   macos-arm64:
@@ -60,7 +60,7 @@ jobs:
           echo "$OUT"
           echo "$OUT" | grep -q "PASS bench-snapshot:"
           echo "$OUT" | grep -q "PASS bench-cow-vs-copy:"
-          echo "$OUT" | grep -q "digest=9312176181535518649"
+          echo "$OUT" | grep -q "digest=16089207636296603048"
           CONF=$(/tmp/bloodsim conformance --json)
           echo "$CONF"
           echo "$CONF" | grep -q '"failed":0'
@@ -132,7 +132,7 @@ jobs:
           $out = (& $bin bench-snapshot | Out-String)
           Write-Host $out
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          if ($out -notmatch "PASS bench-snapshot:" -or $out -notmatch "PASS bench-cow-vs-copy:" -or $out -notmatch "digest=9312176181535518649") {
+          if ($out -notmatch "PASS bench-snapshot:" -or $out -notmatch "PASS bench-cow-vs-copy:" -or $out -notmatch "digest=16089207636296603048") {
             throw "bench-snapshot determinism check failed"
           }
           $conf = (& $bin conformance --json | Out-String)

@@ -1,0 +1,114 @@
+// Tier-1 Install-Time AOT Verification & Pre-Decode Cache (`SPEC-VM.md` §5).
+// Executed during `bloodsim setup --offline` so cold boot reuses verified metadata.
+namespace aosp_bridge
+
+pub struct AotCacheHeader {
+    pub version: str,
+    pub manifest_version: str,
+    pub dex_sha256: str,
+    pub verified_methods: u64,
+    pub total_insns: u64,
+}
+
+fn verify_dex_stats(dex_bytes: [u8]) -> (u64, u64) {
+    try {
+        let dex = vm_core.parse_dex(dex_bytes)?
+        let verified: u64 = 0u64
+        let insns: u64 = 0u64
+        let c: u64 = 0u64
+        while c < dex.classes.len() {
+            let cls = dex.classes[c]
+            let m: u64 = 0u64
+            while m < cls.direct_methods.len() {
+                match cls.direct_methods[m].code {
+                    .Some(code) => {
+                        let _ = vm_core.verify_code(code)?
+                        verified += 1u64
+                        insns += code.insns.len()
+                    },
+                    .None => {},
+                }
+                m += 1u64
+            }
+            m = 0u64
+            while m < cls.virtual_methods.len() {
+                match cls.virtual_methods[m].code {
+                    .Some(code) => {
+                        let _ = vm_core.verify_code(code)?
+                        verified += 1u64
+                        insns += code.insns.len()
+                    },
+                    .None => {},
+                }
+                m += 1u64
+            }
+            c += 1u64
+        }
+        (verified, insns)
+    } catch {
+        _ => (0u64, 0u64)
+    }
+}
+
+pub fn aot_build_cache_for_dir(cache_dir: str) -> AotCacheHeader needs { std.sys.Fs } fails { SetupError } {
+    let core_raw = try {
+        std.sys.Fs.read_regular_bounded("${cache_dir}/core-oj.dex", 64u64 * 1024u64 * 1024u64)?
+    } catch {
+        e => fail SetupError.Io(e.kind.message())
+    }
+    let fw_raw = try {
+        std.sys.Fs.read_regular_bounded("${cache_dir}/framework.dex", 64u64 * 1024u64 * 1024u64)?
+    } catch {
+        e => fail SetupError.Io(e.kind.message())
+    }
+    let core_bytes = core_raw.into_vec()
+    let fw_bytes = fw_raw.into_vec()
+    let (v1, i1) = verify_dex_stats(core_bytes)
+    let (v2, i2) = verify_dex_stats(fw_bytes)
+    let combined: Vec<u8> = Vec.with_capacity(core_bytes.len() + fw_bytes.len())
+    let k: u64 = 0u64
+    while k < core_bytes.len() {
+        combined.push(core_bytes[k])
+        k += 1u64
+    }
+    k = 0u64
+    while k < fw_bytes.len() {
+        combined.push(fw_bytes[k])
+        k += 1u64
+    }
+    let hdr = AotCacheHeader {
+        version: "tier1-v1",
+        manifest_version: PINNED_MANIFEST_VERSION,
+        dex_sha256: sha256_hex(combined),
+        verified_methods: v1 + v2,
+        total_insns: i1 + i2,
+    }
+    let json = "{\"version\":\"${hdr.version}\",\"manifest_version\":\"${hdr.manifest_version}\",\"dex_sha256\":\"${hdr.dex_sha256}\",\"verified_methods\":${hdr.verified_methods},\"total_insns\":${hdr.total_insns}}"
+    try {
+        std.sys.Fs.write_atomic("${cache_dir}/aot-v1.json", std.bytes.of_str(json))?
+    } catch {
+        e => fail SetupError.Io(e.kind.message())
+    }
+    hdr
+}
+
+pub fn aot_load_verified_cache(cache_dir: str) -> Option<AotCacheHeader> needs { std.sys.Fs } {
+    try {
+        let raw = std.sys.Fs.read_regular_bounded("${cache_dir}/aot-v1.json", 1024u64 * 1024u64)?
+        let cur = std.json.Cursor.new(raw.into_vec())
+        let version = cur.field("version")?.as_str()?
+        let mver = cur.field("manifest_version")?.as_str()?
+        let sha = cur.field("dex_sha256")?.as_str()?
+        let vm_cnt = cur.field("verified_methods")?.as_u64()?
+        let ti_cnt = cur.field("total_insns")?.as_u64()?
+        Option.Some(AotCacheHeader {
+            version: version,
+            manifest_version: mver,
+            dex_sha256: sha,
+            verified_methods: vm_cnt,
+            total_insns: ti_cnt,
+        })
+    } catch {
+        _ => Option.None
+    }
+}

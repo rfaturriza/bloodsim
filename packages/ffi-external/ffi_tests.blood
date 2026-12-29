@@ -1,0 +1,54 @@
+// Cross-OS BSIMFB01 shared-memory ring tests (Linux shm_open, macOS shm_open, Windows CreateFileMappingA).
+namespace ffi_external
+
+test "OS-native BSIMFB01 Shm ring create/open/write/read roundtrip" {
+    provide { std.Unsafe } {
+        provide { PosixShm } {
+            provide { WinShm } {
+                let name = if std.os.target() is .Windows {
+                    c"Local\\bloodsim_p2_ffi_test"
+                } else {
+                    c"/bloodsim_p2_ffi_test"
+                }
+                let creator = os_shm_create(name, 8u32, 8u32)?
+                let hdr = ShmHeader {
+                    magic: MAGIC_BSIMFB01,
+                    version: HEADER_VERSION,
+                    width: 8u32,
+                    height: 8u32,
+                    stride: 32u32,
+                    write_seq: 1u64,
+                    read_seq: 0u64,
+                    render_state: RENDER_LIVE_ATTACHED,
+                    input_lease: LEASE_AGENT_OWNED,
+                    checkpoint_epoch: 3u64,
+                    uptime_ns: 16000000u64,
+                    active_slot: 1u32,
+                    overlay_offset: 0u32,
+                    overlay_len: 0u32,
+                }
+                os_shm_write_header(creator, hdr)
+                let pixels: Vec<u8> = Vec.with_capacity(256u64)
+                let i: u64 = 0u64
+                while i < 256u64 {
+                    pixels.push((i & 0xFFu64).to_u8())
+                    i += 1u64
+                }
+                os_shm_write_slot_rgba(creator, 1u32, pixels)?
+
+                let reader = os_shm_open(name, 8u32, 8u32)?
+                let rh = os_shm_read_header(reader)?
+                assert rh.magic == MAGIC_BSIMFB01
+                assert rh.width == 8u32 && rh.height == 8u32
+                assert rh.write_seq == 1u64 && rh.active_slot == 1u32
+                assert rh.checkpoint_epoch == 3u64
+                let rpx = os_shm_read_slot_rgba(reader, 1u32)?
+                assert rpx.len() == 256u64
+                assert rpx[0] == 0u8 && rpx[42] == 42u8 && rpx[255] == 255u8
+
+                os_shm_close(reader, name)
+                os_shm_close(creator, name)
+            }
+        }
+    }
+}

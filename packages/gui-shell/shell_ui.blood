@@ -1,0 +1,39 @@
+// Shell view-model and frame sanity helpers for packages/gui-shell.
+// Mirrors the controls specified in docs/SPEC-AOSP-GRAPHICS.md §4.
+namespace gui_shell
+
+pub struct ShellViewModel {
+    pub port: u16,
+    pub shm_path: str,
+    pub connected: bool,
+    pub lease_label: str,
+    pub render_state_label: str,
+    pub last_seq: u64,
+    pub layout_bounds_on: bool,
+    pub checkpoints: Vec<str>,
+    pub width: u32,
+    pub height: u32,
+}
+
+pub fn shell_status_json(vm: ShellViewModel) -> str {
+    "{\"connected\":${if vm.connected { "true" } else { "false" }},\"port\":${vm.port},\"lease\":\"${vm.lease_label}\",\"render_state\":\"${vm.render_state_label}\",\"last_seq\":${vm.last_seq},\"width\":${vm.width},\"height\":${vm.height},\"checkpoints\":${vm.checkpoints.len()}}"
+}
+
+pub fn shell_verify_frame_nonzero(rgba: [u8]) -> bool {
+    if rgba.len() < 16u64 {
+        return false
+    }
+    let first_r = rgba[0]
+    let first_g = rgba[1]
+    let first_b = rgba[2]
+    let diff = false
+    let i: u64 = 0u64
+    while i + 3u64 < rgba.len() {
+        if rgba[i] != first_r || rgba[i + 1u64] != first_g || rgba[i + 2u64] != first_b {
+            diff = true
+            return true
+        }
+        i += 4u64
+    }
+    diff
+}
