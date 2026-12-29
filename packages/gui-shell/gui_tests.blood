@@ -1,4 +1,5 @@
-// Unit tests for BSIMFB01 file-backed Shm triple-buffer ring and frame verification.
+// Unit tests for BSIMFB01 file-backed Shm triple-buffer ring, frame verification,
+// and headless Blood `pkg/ui` Desktop GUI Shell layout/input/takeover/scrubber routing.
 namespace gui_shell
 
 test "BSIMFB01 Shm ring triple-buffer rotation and overlay roundtrip" {
@@ -28,5 +29,71 @@ test "BSIMFB01 Shm ring triple-buffer rotation and overlay roundtrip" {
         fs_shm_publish_frame(path, 16u32, 16u32, 2u64, 2u32, 0u32, 4u64, 120u64, px, "{}")?
         let h2 = fs_shm_read_header(path)?
         assert h2.active_slot == 1u32
+    }
+}
+
+fn click_key(
+    mut w: ui.Scene<ShellMsg>,
+    mut s: DesktopShellState,
+    key_id: ui.Id,
+) {
+    let r = w.rect_of(key_id) ?? ui.Rect.zero()
+    assert r.w > 0.0 && r.h > 0.0
+    let cx = r.x + r.w * 0.5
+    let cy = r.y + r.h * 0.5
+    w.input_with(mut s, .Move { x: cx, y: cy }, desktop_draw, desktop_on_offline)
+    w.input_with(mut s, .Down { x: cx, y: cy }, desktop_draw, desktop_on_offline)
+    w.input_with(mut s, .Up { x: cx, y: cy }, desktop_draw, desktop_on_offline)
+}
+
+test "pkg/ui Desktop GUI Shell layout, button routing, InputArbiter takeover, and checkpoint scrubber" {
+    let text = ui.OutlineText {}
+    let sh = ui.Window.headless(.Dark)
+    let state = new_desktop_shell_state(19881u16, "live.shm")
+    let w = ui.Scene.open<ShellMsg>(256u64, 920.0, 740.0)
+    w.prefer(.Instant)
+    let _ = w.step_with(state, mut sh, text, desktop_draw)
+
+    let k_root = ui.key("root")
+    let k_take = k_root.child("topbar").child("btn_takeover")
+    let k_fb = k_root.child("body").child("viewport_col").child("android_fb")
+    let k_insp = k_root.child("body").child("inspector")
+    let k_theme = k_insp.child("cfg_row_1").child("btn_theme")
+    let k_posture = k_insp.child("cfg_row_1").child("btn_posture")
+    let k_cp_add = k_insp.child("btn_cp_add")
+
+    assert (w.rect_of(k_take) ?? ui.Rect.zero()).w > 0.0
+    assert (w.rect_of(k_fb) ?? ui.Rect.zero()).w > 0.0
+    assert (w.rect_of(k_theme) ?? ui.Rect.zero()).w > 0.0
+    assert (w.rect_of(k_posture) ?? ui.Rect.zero()).w > 0.0
+    assert (w.rect_of(k_cp_add) ?? ui.Rect.zero()).w > 0.0
+
+    click_key(mut w, mut state, k_take)
+    click_key(mut w, mut state, k_theme)
+    click_key(mut w, mut state, k_posture)
+    click_key(mut w, mut state, k_cp_add)
+
+    assert state.takeover && state.vm.lease_label == "HUMAN TAKEOVER"
+    assert state.dark_mode
+    assert state.unfolded
+    assert state.vm.checkpoints.len() == 1u64
+    assert state.dispatched_cmds.len() == 4u64
+    assert state.dispatched_cmds[0u64] == "TAKEOVER"
+    assert state.dispatched_cmds[1u64] == "CONFIG theme dark"
+    assert state.dispatched_cmds[2u64] == "CONFIG posture unfolded"
+    assert state.dispatched_cmds[3u64] == "CHECKPOINT ui_0"
+
+    // Verify ui.app.Runner headless lifecycle cleanly under ui.WindowHost
+    provide { ui.WindowHost } {
+        let r = ui.app.Runner.open_headless<ui.app.Main, ShellMsg>(.Scale1x)
+        defer r.close()
+        r.request_quit()
+        let cont = r.next(
+            mut state,
+            { _st, mut s_h => { s_h.window(ui.app.Main {}, "BloodSim", 920.0, 740.0) } },
+            { _win, st, mut v => { desktop_draw(st, mut v) } },
+            { mut st, move msg, mut cmds => { desktop_on_mut(mut st, move msg, mut cmds) } },
+        )
+        assert !cont
     }
 }

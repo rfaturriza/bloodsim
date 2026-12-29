@@ -317,6 +317,19 @@ pub fn rasterize_display_list(dl: DisplayList, bitmaps: BitmapStore, overlay: Op
             .DrawBitmap { bitmap_id: id, x: x, y: y } => {
                 blit_bitmap(mut rgba, w, h, bitmaps, id, x, y)
             },
+            .DrawPath { xs: xs, ys: ys, closed: cl, argb: a, stroke_px: s } => {
+                let n = if xs.len() < ys.len() { xs.len() } else { ys.len() }
+                if n >= 2u64 {
+                    let p: u64 = 0u64
+                    while p + 1u64 < n {
+                        draw_line(mut rgba, w, h, xs[p], ys[p], xs[p + 1u64], ys[p + 1u64], a, s)
+                        p += 1u64
+                    }
+                    if cl && n >= 3u64 {
+                        draw_line(mut rgba, w, h, xs[n - 1u64], ys[n - 1u64], xs[0u64], ys[0u64], a, s)
+                    }
+                }
+            },
         }
         i += 1u64
     }

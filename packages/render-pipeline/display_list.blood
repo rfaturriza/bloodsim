@@ -10,6 +10,7 @@ pub enum DrawCmd {
     DrawLine { x0: i32, y0: i32, x1: i32, y1: i32, argb: u32, stroke_px: i32 },
     DrawText { x: i32, y: i32, text: str, argb: u32, scale: i32 },
     DrawBitmap { bitmap_id: u32, x: i32, y: i32 },
+    DrawPath { xs: Vec<i32>, ys: Vec<i32>, closed: bool, argb: u32, stroke_px: i32 },
 }
 
 pub struct DisplayList {
@@ -55,6 +56,16 @@ pub fn empty_display_list(width: u32, height: u32) -> DisplayList {
     }
 }
 
+pub fn clone_i32_vec(src: [i32]) -> Vec<i32> {
+    let out: Vec<i32> = Vec.with_capacity(src.len())
+    let i: u64 = 0u64
+    while i < src.len() {
+        out.push(src[i])
+        i += 1u64
+    }
+    out
+}
+
 pub fn clone_draw_cmd(c: DrawCmd) -> DrawCmd {
     match c {
         .Clear(argb) => DrawCmd.Clear(argb),
@@ -70,6 +81,8 @@ pub fn clone_draw_cmd(c: DrawCmd) -> DrawCmd {
             DrawCmd.DrawText { x: x, y: y, text: txt.clone(), argb: a, scale: sc },
         .DrawBitmap { bitmap_id: id, x: x, y: y } =>
             DrawCmd.DrawBitmap { bitmap_id: id, x: x, y: y },
+        .DrawPath { xs: xs, ys: ys, closed: cl, argb: a, stroke_px: s } =>
+            DrawCmd.DrawPath { xs: clone_i32_vec(xs), ys: clone_i32_vec(ys), closed: cl, argb: a, stroke_px: s },
     }
 }
 

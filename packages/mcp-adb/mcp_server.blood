@@ -203,7 +203,8 @@ pub fn controller_exec_tool(
     if name == "session_status" {
         let up_ms = ctrl.session.vm.scheduler.clock.uptime_ns / vm_core.NS_PER_MS
         let dig = aosp_bridge.session_state_digest(ctrl.session)
-        return (true, 0, "{\"package\":\"${ctrl.session.package_name}\",\"vm_mode\":\"${vm_mode}\",\"render_state\":\"${rstate}\",\"input_lease\":\"${lname}\",\"uptime_ms\":${up_ms},\"ui_revision\":${ctrl.session.ui_revision},\"rasterize_count\":${ctrl.session.render.rasterize_count},\"rehydration_count\":${ctrl.session.render.rehydration_count},\"state_digest\":${dig}}")
+        let aot_hit_str = if ctrl.session.aot_cache_hit { "true" } else { "false" }
+        return (true, 0, "{\"package\":\"${ctrl.session.package_name}\",\"vm_mode\":\"${vm_mode}\",\"render_state\":\"${rstate}\",\"input_lease\":\"${lname}\",\"uptime_ms\":${up_ms},\"ui_revision\":${ctrl.session.ui_revision},\"rasterize_count\":${ctrl.session.render.rasterize_count},\"rehydration_count\":${ctrl.session.render.rehydration_count},\"aot_cache_hit\":${aot_hit_str},\"aot_verified_methods\":${ctrl.session.aot_verified_methods},\"windows\":${ctrl.session.windows.len()},\"choreographer_frames\":${ctrl.session.choreographer_frames},\"state_digest\":${dig}}")
     }
 
     if name == "compat_check" {

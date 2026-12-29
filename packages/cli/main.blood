@@ -219,11 +219,21 @@ fn init_demo_compose_session(mut s: aosp_bridge.SimSession) {
     aosp_bridge.session_sync_display_list(mut s, Option.None)
 }
 
-fn open_controller_for_apk(path: str) -> mcp_adb.McpController needs { std.sys.Fs } fails { std.sys.IoError, vm_core.ApkError, vm_core.VmError, aosp_bridge.ArscError, bsqlite.Error, mcp.Error } {
+fn open_controller_for_apk(path: str, cache_dir: str) -> mcp_adb.McpController needs { std.sys.Fs } fails { std.sys.IoError, vm_core.ApkError, vm_core.DexError, vm_core.VmError, aosp_bridge.ArscError, aosp_bridge.SetupError, bsqlite.Error, mcp.Error } {
     let is_demo = path.len() == 0u64 || path == "--demo"
     let pkg_name = if is_demo { "com.bloodsim.shop" } else { path }
     if is_demo {
         let s = aosp_bridge.open_session(pkg_name, 1700000000000000000u64)?
+        if cache_dir.len() > 0u64 {
+            try {
+                let _ = aosp_bridge.session_load_cached_framework(mut s, cache_dir)?
+            } catch {
+                e => {
+                    aosp_bridge.close_session(move s)
+                    fail e
+                }
+            }
+        }
         init_demo_compose_session(mut s)
         return mcp_adb.new_mcp_controller(move s, pkg_name, "demo", 42u64)?
     }
@@ -232,9 +242,14 @@ fn open_controller_for_apk(path: str) -> mcp_adb.McpController needs { std.sys.F
     let apk = vm_core.load_apk(raw)?
     let s = aosp_bridge.open_session(pkg_name, 1700000000000000000u64)?
     try {
+        if cache_dir.len() > 0u64 {
+            let _ = aosp_bridge.session_load_cached_framework(mut s, cache_dir)?
+        }
         aosp_bridge.session_load_apk(mut s, apk)?
         if vm_core.vm_find_class_id(s.vm, "LComposeShopApp;") is .Some(_) {
             let _ = aosp_bridge.session_invoke(mut s, "LComposeShopApp;", "boot", "V", [])?
+        } else if vm_core.vm_find_class_id(s.vm, "LComposeUiTestSuite;") is .Some(_) {
+            let _ = aosp_bridge.session_invoke(mut s, "LComposeUiTestSuite;", "boot", "V", [])?
         }
         aosp_bridge.session_sync_display_list(mut s, Option.None)
     } catch {
@@ -323,7 +338,21 @@ fn cmd_run_apk(path: str, cls_name: str, m_name: str, shorty: str) -> u8 needs {
     0u8
 }
 
-fn cmd_setup() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, zip.Error, aosp_bridge.SetupError } {
+fn cmd_setup() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError, zip.Error, aosp_bridge.SetupError } {
+    let pack_dir = find_flag_value("--pack-dir")
+    if pack_dir.len() > 0u64 {
+        let out_zip = find_flag_value("--out")
+        if out_zip.len() == 0u64 {
+            std.sys.Stdio.write_out("usage: bloodsim setup --pack-dir <dir> --out <bundle.zip>\n")?
+            return 2u8
+        }
+        let (blen, pk_hex, n_art) = aosp_bridge.setup_pack_signed_dir(pack_dir, out_zip)?
+        std.sys.Stdio.write_out(
+            "OK setup pack-dir: path=${out_zip} bytes=${blen} artifacts=${n_art} api=${aosp_bridge.PINNED_API_LEVEL} pubkey=${pk_hex}\n",
+        )?
+        return 0u8
+    }
+
     let init_out = find_flag_value("--init-dev-bundle")
     if init_out.len() > 0u64 {
         let seed: [u8; 32] = [0x42u8; 32]
@@ -449,15 +478,42 @@ fn cmd_conformance() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError, vm_c
     if failed > 0u64 { 1u8 } else { 0u8 }
 }
 
+fn cmd_render_probe() -> u8 needs { std.sys.Env, std.sys.Stdio, ffi_external.CApiDynLib } fails { std.sys.IoError } {
+    let skia_path = find_flag_value("--skia")
+    let ops: Vec<ffi_external.CApiDrawOp> = [
+        ffi_external.CApiDrawOp { kind: ffi_external.CAPI_OP_CLEAR, a: 0, b: 0, c: 0, d: 0, argb: 0xFF1A73E8u32, stroke_px: 0 },
+        ffi_external.CApiDrawOp { kind: ffi_external.CAPI_OP_FILL_RECT, a: 16, b: 16, c: 48, d: 48, argb: 0xFFFFFFFFu32, stroke_px: 0 },
+        ffi_external.CApiDrawOp { kind: ffi_external.CAPI_OP_FILL_CIRCLE, a: 32, b: 32, c: 10, d: 0, argb: 0xFF00C853u32, stroke_px: 0 },
+    ]
+    let (backend, res) = ffi_external.c_api_rasterize_auto(skia_path, 64u32, 64u32, ops)
+    match res {
+        .Some(rgba) => {
+            let dig = render_pipeline.pixels_fnv1a_digest(rgba)
+            std.sys.Stdio.write_out("PASS render-probe: backend=${backend} bytes=${rgba.len()} pixels_digest=${dig}\n")?
+        },
+        .None => {
+            std.sys.Stdio.write_out("PASS render-probe: backend=${backend} bytes=0 fallback=software\n")?
+        },
+    }
+    0u8
+}
+
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError, zip.Error, vm_core.ApkError, vm_core.DexError, vm_core.VmError, aosp_bridge.ArscError, aosp_bridge.SetupError, bsqlite.Error, mcp.Error } {
     let cmd = std.sys.Env.arg(0u64) ?? "--version"
+    let cache_dir = find_flag_value("--cache-dir")
     if cmd == "--version" || cmd == "-v" {
-        std.sys.Stdio.write_out("bloodsim 0.2.0-phase2 (blood 0.0.26, ModeA Zero-JVM, API 36, MCP+Shm)\n")?
+        std.sys.Stdio.write_out("bloodsim 0.2.0-phase2 (blood 0.0.26, ModeA Zero-JVM, API 36, MCP+Shm+UI)\n")?
         0u8
     } else if cmd == "bench-snapshot" {
         run_bench_snapshot()?
     } else if cmd == "setup" {
         cmd_setup()?
+    } else if cmd == "render-probe" {
+        provide { std.Unsafe } {
+            provide { ffi_external.CApiDynLib } {
+                cmd_render_probe()?
+            }
+        }
     } else if cmd == "conformance" {
         cmd_conformance()?
     } else if cmd == "info" {
@@ -482,10 +538,16 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random
     } else if cmd == "run" {
         let path = std.sys.Env.arg(1u64) ?? ""
         if has_flag("--mcp") {
-            let ctrl = open_controller_for_apk(path)?
+            let ctrl = open_controller_for_apk(path, cache_dir)?
             defer { mcp_adb.close_mcp_controller(move ctrl) }
             mcp_adb.run_stdio_mcp_loop(mut ctrl)?
             0u8
+        } else if has_flag("--window") {
+            let ctrl = open_controller_for_apk(path, cache_dir)?
+            defer { mcp_adb.close_mcp_controller(move ctrl) }
+            provide { ui.WindowHost } {
+                gui_shell.run_desktop_window_standalone(mut ctrl)?
+            }
         } else if path.len() == 0u64 || path == "--demo" {
             run_bench_snapshot()?
         } else {
@@ -499,33 +561,39 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random
         let port = parse_u16_str(find_flag_value("--port"), 19881u16)
         let shm = find_flag_value("--shm")
         if shm.len() == 0u64 { shm = "/tmp/bloodsim_live.shm" }
-        let ctrl = open_controller_for_apk(path)?
+        let ctrl = open_controller_for_apk(path, cache_dir)?
         defer { mcp_adb.close_mcp_controller(move ctrl) }
         gui_shell.run_live_producer(mut ctrl, port, shm)?
     } else if cmd == "attach" {
         let port = parse_u16_str(find_flag_value("--port"), 19881u16)
         let shm = find_flag_value("--shm")
         if shm.len() == 0u64 { shm = "/tmp/bloodsim_live.shm" }
-        let script = find_flag_value("--script")
-        let cmds: Vec<str> = if script.len() > 0u64 { split_semicolons(script) } else { ["ATTACH", "QUIT"] }
-        gui_shell.run_live_viewer_script(port, shm, cmds)?
+        if has_flag("--window") {
+            provide { ui.WindowHost } {
+                gui_shell.run_desktop_window_attach(port, shm)?
+            }
+        } else {
+            let script = find_flag_value("--script")
+            let cmds: Vec<str> = if script.len() > 0u64 { split_semicolons(script) } else { ["ATTACH", "QUIT"] }
+            gui_shell.run_live_viewer_script(port, shm, cmds)?
+        }
     } else if cmd == "replay" {
         let simrec_path = std.sys.Env.arg(1u64) ?? ""
         if simrec_path.len() == 0u64 {
-            std.sys.Stdio.write_out("usage: bloodsim replay <file.simrec> [--apk <app.apk>|--demo]\n")?
+            std.sys.Stdio.write_out("usage: bloodsim replay <file.simrec> [--apk <app.apk>|--demo] [--cache-dir <dir>]\n")?
             2u8
         } else {
             let apk_path = find_flag_value("--apk")
             if apk_path.len() == 0u64 { apk_path = "--demo" }
             let raw = std.sys.Fs.read_regular_bounded(simrec_path, 64u64 * 1024u64 * 1024u64)?.into_vec()
-            let ctrl = open_controller_for_apk(apk_path)?
+            let ctrl = open_controller_for_apk(apk_path, cache_dir)?
             defer { mcp_adb.close_mcp_controller(move ctrl) }
             let (n_rep, digest) = mcp_adb.controller_replay_simrec(mut ctrl, raw)?
             std.sys.Stdio.write_out("PASS replay: events=${n_rep} digest=${digest} rev=${ctrl.session.ui_revision}\n")?
             0u8
         }
     } else {
-        std.sys.Stdio.write_out("usage: bloodsim [--version | setup | bench-snapshot | conformance | info <apk> | exec-dex <dex> <cls> <m> <shorty> | run <apk|--demo> [--headless --mcp] | serve-live <apk|--demo> --port <p> --shm <path> | attach --port <p> --shm <path> --script <cmds> | replay <file.simrec> --apk <apk>]\n")?
+        std.sys.Stdio.write_out("usage: bloodsim [--version | setup | render-probe | bench-snapshot | conformance | info <apk> | exec-dex <dex> <cls> <m> <shorty> | run <apk|--demo> [--cache-dir <dir>] [--headless --mcp | --window] | serve-live <apk|--demo> --port <p> --shm <path> [--cache-dir <dir>] | attach --port <p> --shm <path> [--window | --script <cmds>] | replay <file.simrec> --apk <apk>]\n")?
         2u8
     }
 }

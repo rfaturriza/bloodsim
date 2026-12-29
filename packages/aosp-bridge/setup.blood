@@ -471,3 +471,87 @@ pub fn verify_installed_cache(cache_dir: str) -> SetupManifest needs { std.sys.F
     }
     manifest
 }
+
+pub fn setup_pack_signed_dir(
+    input_dir: str,
+    out_zip: str,
+) -> (u64, str, u64) needs { std.sys.Fs, std.sys.Random } fails { SetupError } {
+    let core_raw = try {
+        std.sys.Fs.read_regular_bounded("${input_dir}/core-oj.dex", 64u64 * 1024u64 * 1024u64)?
+    } catch {
+        e => fail SetupError.Io(e.kind.message())
+    }
+    let fw_raw = try {
+        std.sys.Fs.read_regular_bounded("${input_dir}/framework.dex", 64u64 * 1024u64 * 1024u64)?
+    } catch {
+        e => fail SetupError.Io(e.kind.message())
+    }
+    let arsc_raw = try {
+        std.sys.Fs.read_regular_bounded("${input_dir}/resources.arsc", 32u64 * 1024u64 * 1024u64)?
+    } catch {
+        e => fail SetupError.Io(e.kind.message())
+    }
+    let core_oj = core_raw.into_vec()
+    let framework = fw_raw.into_vec()
+    let arsc = arsc_raw.into_vec()
+
+    let seed_vec = try {
+        std.sys.Random.bytes(32u64)?
+    } catch {
+        e => fail SetupError.Io(e.message())
+    }
+    let seed: [u8; 32] = [0u8; 32]
+    let si: u64 = 0u64
+    while si < 32u64 && si < seed_vec.len() {
+        seed[si] = seed_vec[si]
+        si += 1u64
+    }
+
+    let artifacts: Vec<ArtifactEntry> = [
+        ArtifactEntry { name: "core-oj.dex", sha256: sha256_hex(core_oj), size_bytes: core_oj.len(), license: "Apache-2.0" },
+        ArtifactEntry { name: "framework.dex", sha256: sha256_hex(framework), size_bytes: framework.len(), license: "Apache-2.0" },
+        ArtifactEntry { name: "resources.arsc", sha256: sha256_hex(arsc), size_bytes: arsc.len(), license: "Apache-2.0" },
+    ]
+    let manifest = SetupManifest {
+        version: "api36-phase2-v1",
+        api_level: PINNED_API_LEVEL,
+        artifacts: artifacts,
+    }
+    let m_bytes = std.bytes.of_str(encode_manifest_json(manifest))
+    let sig = std.crypto.ed25519_sign_bytes(seed, m_bytes)
+    let sig_vec: Vec<u8> = Vec.with_capacity(64u64)
+    let i: u64 = 0u64
+    while i < 64u64 {
+        sig_vec.push(sig[i])
+        i += 1u64
+    }
+    let sig_hex = bytes_to_hex(sig_vec)
+    let pubkey = std.crypto.ed25519_public(seed)
+    let pk_vec: Vec<u8> = Vec.with_capacity(32u64)
+    i = 0u64
+    while i < 32u64 {
+        pk_vec.push(pubkey[i])
+        i += 1u64
+    }
+    let pk_hex = bytes_to_hex(pk_vec)
+
+    let bundle = try {
+        let arch = zip.Archive.new()
+        arch.put("manifest.json", m_bytes, zip.Method.Stored)?
+        arch.put("manifest.sig", std.bytes.of_str(sig_hex), zip.Method.Stored)?
+        arch.put("core-oj.dex", core_oj, zip.Method.Deflated)?
+        arch.put("framework.dex", framework, zip.Method.Deflated)?
+        arch.put("resources.arsc", arsc, zip.Method.Stored)?
+        arch.to_bytes()
+    } catch {
+        e => fail SetupError.Zip(e)
+    }
+    let blen = bundle.len()
+    try {
+        std.sys.Fs.write_atomic(out_zip, bundle)?
+    } catch {
+        e => fail SetupError.Io(e.kind.message())
+    }
+    (blen, pk_hex, 3u64)
+}
+

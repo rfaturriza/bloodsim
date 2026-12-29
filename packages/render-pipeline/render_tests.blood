@@ -50,3 +50,23 @@ test "R-09 zero visual drift between SemanticOnly->attach and direct LiveAttache
     rp_detach_viewer(mut a)
     assert a.state == RenderState.SemanticOnly
 }
+
+test "DrawPath renders vector segments and closing edge deterministically" {
+    let rp = new_render_pipeline(32u32, 32u32)
+    rp_push_cmd(mut rp, DrawCmd.Clear(0xFF000000u32))
+    let xs: Vec<i32> = [4, 24, 24]
+    let ys: Vec<i32> = [4, 4, 24]
+    rp_push_cmd(mut rp, DrawCmd.DrawPath { xs: xs, ys: ys, closed: true, argb: 0xFF00FF00u32, stroke_px: 2 })
+    rp_commit_frame(mut rp, Option.None)
+    let rgba = rp_attach_viewer(mut rp, Option.None)
+    assert rgba.len() == 32u64 * 32u64 * 4u64
+    // Corner (0,0) stays black
+    assert rgba[0] == 0u8 && rgba[1] == 0u8 && rgba[2] == 0u8
+    // Midpoint on top edge (14,4) is green
+    let off_top = (4u64 * 32u64 + 14u64) * 4u64
+    assert rgba[off_top + 1u64] == 255u8
+    // Midpoint on closing diagonal (14,14) is green
+    let off_diag = (14u64 * 32u64 + 14u64) * 4u64
+    assert rgba[off_diag + 1u64] == 255u8
+}
+

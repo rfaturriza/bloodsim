@@ -39,6 +39,13 @@ pub struct SessionSnapshotMeta {
     pub pending_frame_callbacks: u32,
     pub last_event_cb_class: str,
     pub activities: Vec<ActivityRecord>,
+    pub windows: Vec<WindowRecord>,
+    pub next_window_id: u32,
+    pub paths: Vec<PathRecord>,
+    pub next_path_id: u32,
+    pub custom_cmds: Vec<render_pipeline.DrawCmd>,
+    pub infinite_anim_active: bool,
+    pub choreographer_frames: u64,
     pub display_cfg: DisplayConfig,
     pub sb_buffers: Vec<(u32, str)>,
     pub exc_messages: Vec<(u32, str)>,
@@ -53,6 +60,13 @@ pub struct SimSession {
     pub render: render_pipeline.RenderPipeline,
     pub display_cfg: DisplayConfig,
     pub activities: Vec<ActivityRecord>,
+    pub windows: Vec<WindowRecord>,
+    pub next_window_id: u32,
+    pub paths: Vec<PathRecord>,
+    pub next_path_id: u32,
+    pub custom_cmds: Vec<render_pipeline.DrawCmd>,
+    pub infinite_anim_active: bool,
+    pub choreographer_frames: u64,
     pub logs: Vec<LogEntry>,
     pub views: Vec<ViewNode>,
     pub next_node_id: u32,
@@ -60,6 +74,8 @@ pub struct SimSession {
     pub ui_revision: u64,
     pub vm_mode_b: bool,
     pub aot_cache_hits: u64,
+    pub aot_cache_hit: bool,
+    pub aot_verified_methods: u64,
     pub pending_frame_callbacks: u32,
     pub last_event_cb_class: str,
     pub sb_buffers: Vec<(u32, str)>,
@@ -107,6 +123,16 @@ pub fn open_session(package_name: str, initial_wall_ns: u64) -> SimSession needs
         state: "RESUMED",
         window_id: 1u32,
     }]
+    let wins: Vec<WindowRecord> = [WindowRecord {
+        window_id: 1u32,
+        win_type: "activity",
+        title: "",
+        modal: false,
+        left: 0,
+        top: 0,
+        right: cfg.width_px.to_i32(),
+        bottom: cfg.height_px.to_i32(),
+    }]
     SimSession {
         vm: vm_core.new_vm(initial_wall_ns),
         db: db,
@@ -116,6 +142,13 @@ pub fn open_session(package_name: str, initial_wall_ns: u64) -> SimSession needs
         render: render_pipeline.new_render_pipeline(cfg.width_px, cfg.height_px),
         display_cfg: cfg,
         activities: acts,
+        windows: wins,
+        next_window_id: 2u32,
+        paths: Vec.new(),
+        next_path_id: 1u32,
+        custom_cmds: Vec.new(),
+        infinite_anim_active: false,
+        choreographer_frames: 0u64,
         logs: Vec.new(),
         views: Vec.new(),
         next_node_id: 1u32,
@@ -123,6 +156,8 @@ pub fn open_session(package_name: str, initial_wall_ns: u64) -> SimSession needs
         ui_revision: 1u64,
         vm_mode_b: false,
         aot_cache_hits: 0u64,
+        aot_cache_hit: false,
+        aot_verified_methods: 0u64,
         pending_frame_callbacks: 0u32,
         last_event_cb_class: "",
         sb_buffers: Vec.new(),
@@ -143,6 +178,43 @@ pub fn session_load_apk(mut s: SimSession, apk: vm_core.ApkArchive) fails { Arsc
     }
 }
 
+pub fn session_load_cached_framework(
+    mut s: SimSession,
+    cache_dir: str,
+) -> (bool, u64) needs { std.sys.Fs } fails { SetupError, vm_core.DexError } {
+    let core_raw = try {
+        std.sys.Fs.read_regular_bounded("${cache_dir}/core-oj.dex", 64u64 * 1024u64 * 1024u64)?
+    } catch {
+        e => fail SetupError.Io(e.kind.message())
+    }
+    let fw_raw = try {
+        std.sys.Fs.read_regular_bounded("${cache_dir}/framework.dex", 64u64 * 1024u64 * 1024u64)?
+    } catch {
+        e => fail SetupError.Io(e.kind.message())
+    }
+    let core_bytes = core_raw.into_vec()
+    let fw_bytes = fw_raw.into_vec()
+    let core_dex = vm_core.parse_dex(core_bytes)?
+    let fw_dex = vm_core.parse_dex(fw_bytes)?
+    vm_core.vm_load_dex_with_tier(mut s.vm, core_dex, 0u8)
+    vm_core.vm_load_dex_with_tier(mut s.vm, fw_dex, 0u8)
+
+    let combined = concat_dex_bytes(core_bytes, fw_bytes)
+    let actual_sha = sha256_hex(combined)
+    match aot_load_verified_cache(cache_dir) {
+        .Some(hdr) => {
+            if hdr.dex_sha256 == actual_sha {
+                s.aot_cache_hit = true
+                s.aot_cache_hits += 1u64
+                s.aot_verified_methods = hdr.verified_methods
+                return (true, hdr.verified_methods)
+            }
+        },
+        .None => {},
+    }
+    (false, 0u64)
+}
+
 pub fn session_active_activity(s: SimSession) -> str {
     if s.activities.len() == 0u64 {
         return ".MainActivity"
@@ -152,13 +224,14 @@ pub fn session_active_activity(s: SimSession) -> str {
 
 pub fn session_sync_display_list(mut s: SimSession, overlay: Option<render_pipeline.OverlayState>) {
     let act = session_active_activity(s)
-    let dl = build_display_list_from_views(s.display_cfg, s.views, act, s.ui_revision)
+    let dl = build_display_list_from_views(s.display_cfg, s.views, s.windows, s.custom_cmds, act, s.ui_revision)
     render_pipeline.rp_replace_pending_dl(mut s.render, dl)
     render_pipeline.rp_commit_frame(mut s.render, overlay)
 }
 
-pub fn session_add_compose_node(
+pub fn session_add_compose_node_in_window(
     mut s: SimSession,
+    window_id: u32,
     role: str,
     text: str,
     test_tag: str,
@@ -172,7 +245,7 @@ pub fn session_add_compose_node(
     s.next_node_id += 1u32
     s.views.push(ViewNode {
         node_id: id,
-        window_id: 1u32,
+        window_id: window_id,
         source: "compose",
         role: role.clone(),
         text: text.clone(),
@@ -189,6 +262,21 @@ pub fn session_add_compose_node(
     })
     s.ui_revision += 1u64
     id
+}
+
+pub fn session_add_compose_node(
+    mut s: SimSession,
+    role: str,
+    text: str,
+    test_tag: str,
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+    clickable: bool,
+) -> u32 {
+    let wid = top_window_id(s.windows)
+    session_add_compose_node_in_window(mut s, wid, role, text, test_tag, left, top, right, bottom, clickable)
 }
 
 pub fn session_add_view(mut s: SimSession, role: str, text: str, test_tag: str, clickable: bool) -> u32 {
@@ -259,6 +347,13 @@ pub fn session_checkpoint_create(mut s: SimSession, label: str) -> u32 needs { s
         pending_frame_callbacks: s.pending_frame_callbacks,
         last_event_cb_class: s.last_event_cb_class.clone(),
         activities: clone_activities(s.activities),
+        windows: clone_windows(s.windows),
+        next_window_id: s.next_window_id,
+        paths: clone_paths(s.paths),
+        next_path_id: s.next_path_id,
+        custom_cmds: clone_draw_cmds(s.custom_cmds),
+        infinite_anim_active: s.infinite_anim_active,
+        choreographer_frames: s.choreographer_frames,
         display_cfg: clone_display_config(s.display_cfg),
         sb_buffers: clone_kv_strs(s.sb_buffers),
         exc_messages: clone_kv_strs(s.exc_messages),
@@ -287,6 +382,13 @@ pub fn session_checkpoint_rewind(mut s: SimSession, cp_id: u32) needs { std.sys.
             s.pending_frame_callbacks = s.cp_meta[i].pending_frame_callbacks
             s.last_event_cb_class = s.cp_meta[i].last_event_cb_class.clone()
             s.activities = clone_activities(s.cp_meta[i].activities)
+            s.windows = clone_windows(s.cp_meta[i].windows)
+            s.next_window_id = s.cp_meta[i].next_window_id
+            s.paths = clone_paths(s.cp_meta[i].paths)
+            s.next_path_id = s.cp_meta[i].next_path_id
+            s.custom_cmds = clone_draw_cmds(s.cp_meta[i].custom_cmds)
+            s.infinite_anim_active = s.cp_meta[i].infinite_anim_active
+            s.choreographer_frames = s.cp_meta[i].choreographer_frames
             s.display_cfg = clone_display_config(s.cp_meta[i].display_cfg)
             s.sb_buffers = clone_kv_strs(s.cp_meta[i].sb_buffers)
             s.exc_messages = clone_kv_strs(s.cp_meta[i].exc_messages)
@@ -773,54 +875,289 @@ fn handle_native_call(
             s.pending_frame_callbacks += 1u32
             return vm_core.Val.Int(0)
         }
+        if method_name == "setInfiniteAnimation" && args.len() >= 1u64 {
+            s.infinite_anim_active = vm_core.val_as_int(args[0]) != 0
+            return vm_core.Val.Int(0)
+        }
+        if method_name == "getFrameCount" {
+            return vm_core.Val.Long(s.choreographer_frames.to_i64())
+        }
         if method_name == "getFrameTimeNanos" {
             return vm_core.Val.Long(s.vm.scheduler.clock.uptime_ns.to_i64())
+        }
+    }
+
+    // ---------- android.view.WindowManager ----------
+    if class_name == "Landroid/view/WindowManager;" {
+        if method_name == "addWindow" && args.len() >= 7u64 {
+            let wid = s.next_window_id
+            s.next_window_id += 1u32
+            let wtype = vm_core.get_string(s.vm.heap, vm_core.val_as_ref(args[0]))
+            let title = vm_core.get_string(s.vm.heap, vm_core.val_as_ref(args[1]))
+            let modal = vm_core.val_as_int(args[2]) != 0
+            s.windows.push(WindowRecord {
+                window_id: wid,
+                win_type: wtype,
+                title: title,
+                modal: modal,
+                left: vm_core.val_as_int(args[3]),
+                top: vm_core.val_as_int(args[4]),
+                right: vm_core.val_as_int(args[5]),
+                bottom: vm_core.val_as_int(args[6]),
+            })
+            s.ui_revision += 1u64
+            return vm_core.Val.Int(wid.to_i32())
+        }
+        if method_name == "removeWindow" && args.len() >= 1u64 {
+            let wid = vm_core.val_as_int(args[0]).to_u32()
+            if wid > 1u32 {
+                let kept_wins: Vec<WindowRecord> = Vec.new()
+                let wi: u64 = 0u64
+                while wi < s.windows.len() {
+                    if s.windows[wi].window_id != wid {
+                        kept_wins.push(WindowRecord {
+                            window_id: s.windows[wi].window_id,
+                            win_type: s.windows[wi].win_type.clone(),
+                            title: s.windows[wi].title.clone(),
+                            modal: s.windows[wi].modal,
+                            left: s.windows[wi].left,
+                            top: s.windows[wi].top,
+                            right: s.windows[wi].right,
+                            bottom: s.windows[wi].bottom,
+                        })
+                    }
+                    wi += 1u64
+                }
+                s.windows = kept_wins
+                let kept_views: Vec<ViewNode> = Vec.new()
+                let vi: u64 = 0u64
+                while vi < s.views.len() {
+                    if s.views[vi].window_id != wid {
+                        kept_views.push(clone_view_node(s.views[vi]))
+                    }
+                    vi += 1u64
+                }
+                s.views = kept_views
+                s.ui_revision += 1u64
+            }
+            return vm_core.Val.Int(0)
+        }
+        if method_name == "getWindowCount" {
+            return vm_core.Val.Int(s.windows.len().to_i32())
+        }
+        if method_name == "getTopWindowId" {
+            return vm_core.Val.Int(top_window_id(s.windows).to_i32())
+        }
+    }
+
+    // ---------- android.net.wifi.WifiManager / ConnectivityManager / SensorManager ----------
+    if class_name == "Landroid/net/wifi/WifiManager;" {
+        if method_name == "getMaxSignalLevel" { return vm_core.Val.Int(4) }
+        if method_name == "getRssi" { return vm_core.Val.Int(-55) }
+        if method_name == "isWifiEnabled" {
+            return vm_core.Val.Int(if s.sim_net.mode == NetMode.Offline { 0 } else { 1 })
+        }
+    }
+    if class_name == "Landroid/net/ConnectivityManager;" {
+        if method_name == "isNetworkAvailable" {
+            return vm_core.Val.Int(if s.sim_net.mode == NetMode.Offline { 0 } else { 1 })
+        }
+        if method_name == "getActiveNetworkType" {
+            return vm_core.Val.Int(if s.sim_net.mode == NetMode.Offline { -1 } else { 1 })
+        }
+    }
+    if class_name == "Landroid/hardware/SensorManager;" && method_name == "getDefaultSensorType" {
+        let t = if args.len() > 0u64 { vm_core.val_as_int(args[0]) } else { 1 }
+        return vm_core.Val.Int(t)
+    }
+
+    // ---------- android.graphics.Path ----------
+    if class_name == "Landroid/graphics/Path;" {
+        if method_name == "nativeInit" {
+            let pid = s.next_path_id
+            s.next_path_id += 1u32
+            s.paths.push(PathRecord { id: pid, xs: Vec.new(), ys: Vec.new(), closed: false })
+            return vm_core.Val.Int(pid.to_i32())
+        }
+        if (method_name == "nativeMoveTo" || method_name == "nativeLineTo") && args.len() >= 3u64 {
+            let pid = vm_core.val_as_int(args[0]).to_u32()
+            let px = std.f32.from_bits(vm_core.val_as_int(args[1]).to_u32()).to_i32()
+            let py = std.f32.from_bits(vm_core.val_as_int(args[2]).to_u32()).to_i32()
+            let i: u64 = 0u64
+            while i < s.paths.len() {
+                if s.paths[i].id == pid {
+                    s.paths[i].xs.push(px)
+                    s.paths[i].ys.push(py)
+                }
+                i += 1u64
+            }
+            return vm_core.Val.Int(0)
+        }
+        if method_name == "nativeAddRect" && args.len() >= 5u64 {
+            let pid = vm_core.val_as_int(args[0]).to_u32()
+            let l = std.f32.from_bits(vm_core.val_as_int(args[1]).to_u32()).to_i32()
+            let t = std.f32.from_bits(vm_core.val_as_int(args[2]).to_u32()).to_i32()
+            let r = std.f32.from_bits(vm_core.val_as_int(args[3]).to_u32()).to_i32()
+            let b = std.f32.from_bits(vm_core.val_as_int(args[4]).to_u32()).to_i32()
+            let i: u64 = 0u64
+            while i < s.paths.len() {
+                if s.paths[i].id == pid {
+                    s.paths[i].xs.push(l); s.paths[i].ys.push(t)
+                    s.paths[i].xs.push(r); s.paths[i].ys.push(t)
+                    s.paths[i].xs.push(r); s.paths[i].ys.push(b)
+                    s.paths[i].xs.push(l); s.paths[i].ys.push(b)
+                    s.paths[i].closed = true
+                }
+                i += 1u64
+            }
+            return vm_core.Val.Int(0)
+        }
+        if method_name == "nativeAddCircle" && args.len() >= 4u64 {
+            let pid = vm_core.val_as_int(args[0]).to_u32()
+            let cx = std.f32.from_bits(vm_core.val_as_int(args[1]).to_u32()).to_i32()
+            let cy = std.f32.from_bits(vm_core.val_as_int(args[2]).to_u32()).to_i32()
+            let rad = std.f32.from_bits(vm_core.val_as_int(args[3]).to_u32()).to_i32()
+            let i: u64 = 0u64
+            while i < s.paths.len() {
+                if s.paths[i].id == pid {
+                    s.paths[i].xs.push(cx); s.paths[i].ys.push(cy - rad)
+                    s.paths[i].xs.push(cx + rad); s.paths[i].ys.push(cy)
+                    s.paths[i].xs.push(cx); s.paths[i].ys.push(cy + rad)
+                    s.paths[i].xs.push(cx - rad); s.paths[i].ys.push(cy)
+                    s.paths[i].closed = true
+                }
+                i += 1u64
+            }
+            return vm_core.Val.Int(0)
+        }
+        if method_name == "nativeClose" && args.len() >= 1u64 {
+            let pid = vm_core.val_as_int(args[0]).to_u32()
+            let i: u64 = 0u64
+            while i < s.paths.len() {
+                if s.paths[i].id == pid { s.paths[i].closed = true }
+                i += 1u64
+            }
+            return vm_core.Val.Int(0)
+        }
+        if method_name == "nativeReset" && args.len() >= 1u64 {
+            let pid = vm_core.val_as_int(args[0]).to_u32()
+            let i: u64 = 0u64
+            while i < s.paths.len() {
+                if s.paths[i].id == pid {
+                    s.paths[i].xs.clear()
+                    s.paths[i].ys.clear()
+                    s.paths[i].closed = false
+                }
+                i += 1u64
+            }
+            return vm_core.Val.Int(0)
+        }
+        if method_name == "nativePointCount" && args.len() >= 1u64 {
+            let pid = vm_core.val_as_int(args[0]).to_u32()
+            let i: u64 = 0u64
+            while i < s.paths.len() {
+                if s.paths[i].id == pid { return vm_core.Val.Int(s.paths[i].xs.len().to_i32()) }
+                i += 1u64
+            }
+            return vm_core.Val.Int(0)
+        }
+    }
+
+    // ---------- android.graphics.Typeface ----------
+    if class_name == "Landroid/graphics/Typeface;" {
+        if method_name == "nativeCreate" {
+            let style = if args.len() >= 2u64 { vm_core.val_as_int(args[1]) } else { 0 }
+            return vm_core.Val.Int(100 + style)
+        }
+        if method_name == "nativeMeasureText" && args.len() >= 3u64 {
+            let txt = vm_core.get_string(s.vm.heap, vm_core.val_as_ref(args[1]))
+            let sz = std.f32.from_bits(vm_core.val_as_int(args[2]).to_u32())
+            let w_px = txt.len().to_f32() * sz * 0.6
+            return vm_core.Val.Float(std.f32.to_bits(w_px))
         }
     }
 
     // ---------- android.graphics.Canvas & Paint ----------
     if class_name == "Landroid/graphics/Canvas;" {
         if method_name == "drawColor" && args.len() >= 1u64 {
-            render_pipeline.rp_push_cmd(mut s.render, render_pipeline.DrawCmd.Clear(vm_core.val_as_int(args[0]).to_u32()))
+            let cmd = render_pipeline.DrawCmd.Clear(vm_core.val_as_int(args[0]).to_u32())
+            s.custom_cmds.push(render_pipeline.clone_draw_cmd(cmd))
+            render_pipeline.rp_push_cmd(mut s.render, cmd)
             return vm_core.Val.Int(0)
         }
         if method_name == "drawRect" && args.len() >= 5u64 {
-            render_pipeline.rp_push_cmd(mut s.render, render_pipeline.DrawCmd.DrawRect {
+            let cmd = render_pipeline.DrawCmd.DrawRect {
                 left: vm_core.val_as_int(args[0]), top: vm_core.val_as_int(args[1]),
                 right: vm_core.val_as_int(args[2]), bottom: vm_core.val_as_int(args[3]),
                 argb: vm_core.val_as_int(args[4]).to_u32(), stroke_px: 0,
-            })
+            }
+            s.custom_cmds.push(render_pipeline.clone_draw_cmd(cmd))
+            render_pipeline.rp_push_cmd(mut s.render, cmd)
             return vm_core.Val.Int(0)
         }
         if method_name == "drawRoundRect" && args.len() >= 6u64 {
-            render_pipeline.rp_push_cmd(mut s.render, render_pipeline.DrawCmd.DrawRoundRect {
+            let cmd = render_pipeline.DrawCmd.DrawRoundRect {
                 left: vm_core.val_as_int(args[0]), top: vm_core.val_as_int(args[1]),
                 right: vm_core.val_as_int(args[2]), bottom: vm_core.val_as_int(args[3]),
                 radius: vm_core.val_as_int(args[4]), argb: vm_core.val_as_int(args[5]).to_u32(),
-            })
+            }
+            s.custom_cmds.push(render_pipeline.clone_draw_cmd(cmd))
+            render_pipeline.rp_push_cmd(mut s.render, cmd)
             return vm_core.Val.Int(0)
         }
         if method_name == "drawCircle" && args.len() >= 4u64 {
-            render_pipeline.rp_push_cmd(mut s.render, render_pipeline.DrawCmd.DrawCircle {
+            let cmd = render_pipeline.DrawCmd.DrawCircle {
                 cx: vm_core.val_as_int(args[0]), cy: vm_core.val_as_int(args[1]),
                 radius: vm_core.val_as_int(args[2]), argb: vm_core.val_as_int(args[3]).to_u32(),
-            })
+            }
+            s.custom_cmds.push(render_pipeline.clone_draw_cmd(cmd))
+            render_pipeline.rp_push_cmd(mut s.render, cmd)
             return vm_core.Val.Int(0)
         }
         if method_name == "drawLine" && args.len() >= 5u64 {
-            render_pipeline.rp_push_cmd(mut s.render, render_pipeline.DrawCmd.DrawLine {
+            let cmd = render_pipeline.DrawCmd.DrawLine {
                 x0: vm_core.val_as_int(args[0]), y0: vm_core.val_as_int(args[1]),
                 x1: vm_core.val_as_int(args[2]), y1: vm_core.val_as_int(args[3]),
                 argb: vm_core.val_as_int(args[4]).to_u32(), stroke_px: 2,
-            })
+            }
+            s.custom_cmds.push(render_pipeline.clone_draw_cmd(cmd))
+            render_pipeline.rp_push_cmd(mut s.render, cmd)
+            return vm_core.Val.Int(0)
+        }
+        if method_name == "drawPath" && args.len() >= 2u64 {
+            let pid = vm_core.val_as_int(args[0]).to_u32()
+            let argb = vm_core.val_as_int(args[1]).to_u32()
+            let i: u64 = 0u64
+            while i < s.paths.len() {
+                if s.paths[i].id == pid {
+                    let cmd = render_pipeline.DrawCmd.DrawPath {
+                        xs: render_pipeline.clone_i32_vec(s.paths[i].xs),
+                        ys: render_pipeline.clone_i32_vec(s.paths[i].ys),
+                        closed: s.paths[i].closed,
+                        argb: argb,
+                        stroke_px: 2,
+                    }
+                    s.custom_cmds.push(render_pipeline.clone_draw_cmd(cmd))
+                    render_pipeline.rp_push_cmd(mut s.render, cmd)
+                }
+                i += 1u64
+            }
+            s.ui_revision += 1u64
+            return vm_core.Val.Int(0)
+        }
+        if method_name == "clearCustom" {
+            s.custom_cmds.clear()
+            s.ui_revision += 1u64
             return vm_core.Val.Int(0)
         }
         if method_name == "drawText" && args.len() >= 4u64 {
-            render_pipeline.rp_push_cmd(mut s.render, render_pipeline.DrawCmd.DrawText {
+            let cmd = render_pipeline.DrawCmd.DrawText {
                 x: vm_core.val_as_int(args[0]), y: vm_core.val_as_int(args[1]),
                 text: vm_core.get_string(s.vm.heap, vm_core.val_as_ref(args[2])),
                 argb: vm_core.val_as_int(args[3]).to_u32(), scale: 1,
-            })
+            }
+            s.custom_cmds.push(render_pipeline.clone_draw_cmd(cmd))
+            render_pipeline.rp_push_cmd(mut s.render, cmd)
             return vm_core.Val.Int(0)
         }
         if method_name == "commitFrame" {
@@ -1016,9 +1353,25 @@ pub fn session_dispatch_tap(
     y: i32,
     overlay: Option<render_pipeline.OverlayState>,
 ) -> (bool, u32, i32, i32, i32, i32) needs { std.sys.Fs } fails { vm_core.VmError, bsqlite.Error } {
+    let modal_id = top_modal_window_id(s.windows)
     let target_id = match node_id_opt {
-        .Some(id) => id,
-        .None => match hit_test_nodes(s.views, x, y) {
+        .Some(id) => {
+            if modal_id > 0u32 {
+                let allowed = false
+                let vi: u64 = 0u64
+                while vi < s.views.len() {
+                    if s.views[vi].node_id == id && s.views[vi].window_id == modal_id {
+                        allowed = true
+                    }
+                    vi += 1u64
+                }
+                if !allowed {
+                    return (false, 0u32, 0, 0, 0, 0)
+                }
+            }
+            id
+        },
+        .None => match hit_test_nodes(s.views, s.windows, x, y) {
             .Some(hit) => hit,
             .None => return (false, 0u32, 0, 0, 0, 0),
         },
@@ -1118,8 +1471,19 @@ pub fn session_pump_idle(mut s: SimSession, timeout_ms: u64, overlay: Option<ren
     if s.pending_frame_callbacks > 0u32 {
         drained = s.pending_frame_callbacks
         s.pending_frame_callbacks = 0u32
+        s.choreographer_frames += drained.to_u64()
         let step_ms = if timeout_ms > 0u64 && timeout_ms < 16u64 { timeout_ms } else { 16u64 }
         let _ = vm_core.sched_advance_ms(mut s.vm.scheduler, step_ms)
+    }
+    if s.infinite_anim_active {
+        let cap: u32 = 8u32
+        let f: u32 = 0u32
+        while f < cap {
+            let _ = vm_core.sched_advance_ms(mut s.vm.scheduler, 16u64)
+            s.choreographer_frames += 1u64
+            drained += 1u32
+            f += 1u32
+        }
     }
     session_sync_display_list(mut s, overlay)
     drained
@@ -1164,14 +1528,22 @@ pub fn session_apply_config(
     session_sync_display_list(mut s, overlay)
 }
 
-fn push_nodes_json(mut out: std.bytes.Bytes, views: [ViewNode]) {
+fn push_nodes_json_for_window(mut out: std.bytes.Bytes, views: [ViewNode], window_id: u32, filter_window: bool) {
+    let emitted: u64 = 0u64
     let i: u64 = 0u64
     while i < views.len() {
-        if i > 0u64 { out.push_str(",") }
         let n = views[i]
+        if filter_window && n.window_id != window_id {
+            i += 1u64
+            continue
+        }
+        if emitted > 0u64 { out.push_str(",") }
+        emitted += 1u64
         out.push_str("{\"node_id\":\"n_")
         out.push_i64(n.node_id.to_i64())
-        out.push_str("\",\"source\":\"")
+        out.push_str("\",\"window_id\":")
+        out.push_i64(n.window_id.to_i64())
+        out.push_str(",\"source\":\"")
         out.push_str(n.source)
         out.push_str("\",\"role\":\"")
         out.push_str(n.role)
@@ -1199,6 +1571,7 @@ fn push_nodes_json(mut out: std.bytes.Bytes, views: [ViewNode]) {
 
 pub fn session_ui_tree_json(s: SimSession) -> str {
     let act = session_active_activity(s)
+    let top_wid = top_window_id(s.windows)
     let out = std.bytes.Bytes.new()
     out.push_str("{\"revision\":")
     out.push_i64(s.ui_revision.to_i64())
@@ -1222,14 +1595,32 @@ pub fn session_ui_tree_json(s: SimSession) -> str {
     out.push_i64(s.display_cfg.font_scale_x100.to_i64())
     out.push_str(",\"posture\":\"")
     out.push_str(s.display_cfg.posture)
-    out.push_str("\"},\"windows\":[{\"window_id\":1,\"type\":\"activity\",\"package\":\"")
-    out.push_str(s.package_name)
-    out.push_str("\",\"activity\":\"")
-    out.push_str(act)
-    out.push_str("\",\"focused\":true,\"nodes\":[")
-    push_nodes_json(mut out, s.views)
-    out.push_str("]}],\"nodes\":[")
-    push_nodes_json(mut out, s.views)
+    out.push_str("\"},\"windows\":[")
+    let wi: u64 = 0u64
+    while wi < s.windows.len() {
+        if wi > 0u64 { out.push_str(",") }
+        let w = s.windows[wi]
+        out.push_str("{\"window_id\":")
+        out.push_i64(w.window_id.to_i64())
+        out.push_str(",\"type\":\"")
+        out.push_str(w.win_type)
+        out.push_str("\",\"title\":\"")
+        out.push_str(w.title)
+        out.push_str("\",\"modal\":")
+        out.push_str(if w.modal { "true" } else { "false" })
+        out.push_str(",\"package\":\"")
+        out.push_str(s.package_name)
+        out.push_str("\",\"activity\":\"")
+        out.push_str(act)
+        out.push_str("\",\"focused\":")
+        out.push_str(if w.window_id == top_wid { "true" } else { "false" })
+        out.push_str(",\"nodes\":[")
+        push_nodes_json_for_window(mut out, s.views, w.window_id, true)
+        out.push_str("]}")
+        wi += 1u64
+    }
+    out.push_str("],\"nodes\":[")
+    push_nodes_json_for_window(mut out, s.views, 0u32, false)
     out.push_str("]}")
     out.into_str_lossy()
 }
@@ -1245,5 +1636,11 @@ pub fn session_state_digest(s: SimSession) -> u64 {
     h = (h ^ simfs_digest(s.sim_fs)) * prime
     h = (h ^ simnet_digest(s.sim_net)) * prime
     h = (h ^ s.activities.len()) * prime
+    if s.windows.len() > 1u64 {
+        h = (h ^ s.windows.len()) * prime
+    }
+    if s.custom_cmds.len() > 0u64 {
+        h = (h ^ s.custom_cmds.len()) * prime
+    }
     h
 }

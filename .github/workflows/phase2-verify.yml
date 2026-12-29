@@ -20,18 +20,25 @@ jobs:
       - name: Enforce ADR-0005 Pure-Blood & FFI boundary
         run: |
           test -z "$(find packages -type f ! -name '*.md' ! -name '*.blood')"
-          if grep -rnE 'allow_ffi|std\.Unsafe|extern service' packages/ | grep -v 'README.md' | grep -v '//' | grep -v 'packages/ffi-external/'; then
-            echo "ERROR: FFI or std.Unsafe escaped packages/ffi-external/"
+          if grep -rnE 'extern service|std\.ffi\.Ptr|std\.ffi\.MutPtr' packages/ | grep -v 'README.md' | grep -v '//' | grep -v 'packages/ffi-external/'; then
+            echo "ERROR: extern service or raw pointer usage escaped packages/ffi-external/"
             exit 1
           fi
-      - name: Verify Phase 2 workspace, tests, build, MCP, simrec, live-attach, and R-09
+          if grep -rnE 'symbols: \[[^]]' packages/ | grep -v 'packages/ffi-external/'; then
+            echo "ERROR: non-empty ffi symbols declared outside packages/ffi-external/"
+            exit 1
+          fi
+      - name: Verify Phase 2 workspace, 21 tests, build, render-probe, MCP, API 36 Compose conformance, and benchmarks
         run: |
           export PATH="$HOME/.local/blood:$PATH"
           blood check
           blood test
           blood build bloodsim_cli.main -o /tmp/bloodsim
           /tmp/bloodsim --version
+          /tmp/bloodsim render-probe
           python3 scripts/phase2-verify.py --bloodsim /tmp/bloodsim
+          python3 scripts/compose-conformance.py --bloodsim /tmp/bloodsim
+          python3 scripts/bench.py --bloodsim /tmp/bloodsim
 
   macos-arm64:
     runs-on: macos-15
@@ -42,18 +49,25 @@ jobs:
       - name: Enforce ADR-0005 Pure-Blood & FFI boundary
         run: |
           test -z "$(find packages -type f ! -name '*.md' ! -name '*.blood')"
-          if grep -rnE 'allow_ffi|std\.Unsafe|extern service' packages/ | grep -v 'README.md' | grep -v '//' | grep -v 'packages/ffi-external/'; then
-            echo "ERROR: FFI or std.Unsafe escaped packages/ffi-external/"
+          if grep -rnE 'extern service|std\.ffi\.Ptr|std\.ffi\.MutPtr' packages/ | grep -v 'README.md' | grep -v '//' | grep -v 'packages/ffi-external/'; then
+            echo "ERROR: extern service or raw pointer usage escaped packages/ffi-external/"
             exit 1
           fi
-      - name: Verify Phase 2 workspace, tests, build, MCP, simrec, live-attach, and R-09
+          if grep -rnE 'symbols: \[[^]]' packages/ | grep -v 'packages/ffi-external/'; then
+            echo "ERROR: non-empty ffi symbols declared outside packages/ffi-external/"
+            exit 1
+          fi
+      - name: Verify Phase 2 workspace, 21 tests, build, render-probe, MCP, API 36 Compose conformance, and benchmarks
         run: |
           export PATH="$HOME/.local/blood:$PATH"
           blood check
           blood test
           blood build bloodsim_cli.main -o /tmp/bloodsim
           /tmp/bloodsim --version
+          /tmp/bloodsim render-probe
           python3 scripts/phase2-verify.py --bloodsim /tmp/bloodsim
+          python3 scripts/compose-conformance.py --bloodsim /tmp/bloodsim
+          python3 scripts/bench.py --bloodsim /tmp/bloodsim
 
   windows-x86_64:
     runs-on: windows-2025
@@ -103,13 +117,13 @@ jobs:
           }
           $escapes = Get-ChildItem -Path packages -Recurse -Filter '*.blood' |
             Where-Object { $_.FullName -notmatch 'packages[\\/]ffi-external[\\/]' } |
-            Select-String -Pattern 'allow_ffi|std\.Unsafe|extern service' |
+            Select-String -Pattern 'extern service|std\.ffi\.Ptr|std\.ffi\.MutPtr|symbols: \[[^]]' |
             Where-Object { $_.Line.TrimStart() -notmatch '^//' }
           if ($escapes) {
             $escapes | ForEach-Object { Write-Error "FFI/Unsafe escape: $($_.Path):$($_.LineNumber): $($_.Line)" }
             exit 1
           }
-      - name: Verify Phase 2 workspace, tests, build, MCP, simrec, live-attach, and R-09
+      - name: Verify Phase 2 workspace, 21 tests, build, render-probe, MCP, API 36 Compose conformance, and benchmarks
         run: |
           $env:PATH = "$env:USERPROFILE\.local\blood;$env:PATH"
           blood check
@@ -121,5 +135,11 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & $bin --version
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $bin render-probe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python scripts/phase2-verify.py --bloodsim $bin
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/compose-conformance.py --bloodsim $bin
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/bench.py --bloodsim $bin
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

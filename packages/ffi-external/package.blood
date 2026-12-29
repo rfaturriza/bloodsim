@@ -3,17 +3,27 @@ Package {
     caps: []
     ffi: Ffi {
         symbols: [
+            "@indirect",
             "shm_open",
             "shm_unlink",
             "ftruncate",
             "mmap",
             "munmap",
             "close",
+            "dlopen",
+            "dlsym",
+            "dlclose",
+            "memcpy",
+            "pthread_jit_write_protect_np",
+            "sys_icache_invalidate",
             "CreateFileMappingA",
             "OpenFileMappingA",
             "MapViewOfFile",
             "UnmapViewOfFile",
             "CloseHandle",
+            "LoadLibraryA",
+            "GetProcAddress",
+            "FreeLibrary",
         ]
         linux: Link { libs: ["rt"] }
         windows: Link { libs: ["kernel32"] }

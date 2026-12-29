@@ -6,17 +6,19 @@ pub struct AotCacheHeader {
     pub version: str,
     pub manifest_version: str,
     pub dex_sha256: str,
+    pub verified_classes: u64,
     pub verified_methods: u64,
     pub total_insns: u64,
 }
 
-fn verify_dex_stats(dex_bytes: [u8]) -> (u64, u64) {
+fn verify_dex_stats(dex_bytes: [u8]) -> (u64, u64, u64) {
     try {
         let dex = vm_core.parse_dex(dex_bytes)?
+        let classes = dex.classes.len()
         let verified: u64 = 0u64
         let insns: u64 = 0u64
         let c: u64 = 0u64
-        while c < dex.classes.len() {
+        while c < classes {
             let cls = dex.classes[c]
             let m: u64 = 0u64
             while m < cls.direct_methods.len() {
@@ -44,10 +46,25 @@ fn verify_dex_stats(dex_bytes: [u8]) -> (u64, u64) {
             }
             c += 1u64
         }
-        (verified, insns)
+        (classes, verified, insns)
     } catch {
-        _ => (0u64, 0u64)
+        _ => (0u64, 0u64, 0u64)
     }
+}
+
+pub fn concat_dex_bytes(a: [u8], b: [u8]) -> Vec<u8> {
+    let combined: Vec<u8> = Vec.with_capacity(a.len() + b.len())
+    let k: u64 = 0u64
+    while k < a.len() {
+        combined.push(a[k])
+        k += 1u64
+    }
+    k = 0u64
+    while k < b.len() {
+        combined.push(b[k])
+        k += 1u64
+    }
+    combined
 }
 
 pub fn aot_build_cache_for_dir(cache_dir: str) -> AotCacheHeader needs { std.sys.Fs } fails { SetupError } {
@@ -63,27 +80,18 @@ pub fn aot_build_cache_for_dir(cache_dir: str) -> AotCacheHeader needs { std.sys
     }
     let core_bytes = core_raw.into_vec()
     let fw_bytes = fw_raw.into_vec()
-    let (v1, i1) = verify_dex_stats(core_bytes)
-    let (v2, i2) = verify_dex_stats(fw_bytes)
-    let combined: Vec<u8> = Vec.with_capacity(core_bytes.len() + fw_bytes.len())
-    let k: u64 = 0u64
-    while k < core_bytes.len() {
-        combined.push(core_bytes[k])
-        k += 1u64
-    }
-    k = 0u64
-    while k < fw_bytes.len() {
-        combined.push(fw_bytes[k])
-        k += 1u64
-    }
+    let (c1, v1, i1) = verify_dex_stats(core_bytes)
+    let (c2, v2, i2) = verify_dex_stats(fw_bytes)
+    let combined = concat_dex_bytes(core_bytes, fw_bytes)
     let hdr = AotCacheHeader {
         version: "tier1-v1",
         manifest_version: PINNED_MANIFEST_VERSION,
         dex_sha256: sha256_hex(combined),
+        verified_classes: c1 + c2,
         verified_methods: v1 + v2,
         total_insns: i1 + i2,
     }
-    let json = "{\"version\":\"${hdr.version}\",\"manifest_version\":\"${hdr.manifest_version}\",\"dex_sha256\":\"${hdr.dex_sha256}\",\"verified_methods\":${hdr.verified_methods},\"total_insns\":${hdr.total_insns}}"
+    let json = "{\"version\":\"${hdr.version}\",\"manifest_version\":\"${hdr.manifest_version}\",\"dex_sha256\":\"${hdr.dex_sha256}\",\"verified_classes\":${hdr.verified_classes},\"verified_methods\":${hdr.verified_methods},\"total_insns\":${hdr.total_insns}}"
     try {
         std.sys.Fs.write_atomic("${cache_dir}/aot-v1.json", std.bytes.of_str(json))?
     } catch {
@@ -99,12 +107,14 @@ pub fn aot_load_verified_cache(cache_dir: str) -> Option<AotCacheHeader> needs {
         let version = cur.field("version")?.as_str()?
         let mver = cur.field("manifest_version")?.as_str()?
         let sha = cur.field("dex_sha256")?.as_str()?
+        let vc_cnt = cur.u64_or("verified_classes", 0u64)?
         let vm_cnt = cur.field("verified_methods")?.as_u64()?
         let ti_cnt = cur.field("total_insns")?.as_u64()?
         Option.Some(AotCacheHeader {
             version: version,
             manifest_version: mver,
             dex_sha256: sha,
+            verified_classes: vc_cnt,
             verified_methods: vm_cnt,
             total_insns: ti_cnt,
         })

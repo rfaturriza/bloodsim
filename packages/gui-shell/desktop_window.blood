@@ -1,0 +1,423 @@
+// Native Desktop Blood `pkg/ui` GUI Shell for `bloodsim` (`SPEC-AOSP-GRAPHICS.md` §4).
+// Zero Electron, zero JVM, zero local C/asm source files.
+// Presents live `BSIMFB01` Shm frames with InputArbiter takeover/pause/handback,
+// rotate/foldable/theme/locale/font toggles, layout bounds switch, and Mode A checkpoint scrubber.
+namespace gui_shell
+
+@derive(Copy, Eq)
+pub enum ShellMsg {
+    PollFrame,
+    TogglePause,
+    ToggleTakeover,
+    ToggleTheme,
+    ToggleOrientation,
+    TogglePosture,
+    CycleLocale,
+    CycleFontScale,
+    ToggleLayoutBounds,
+    ViewportTap { x: i32, y: i32 },
+    PressBack,
+    CreateCheckpoint,
+    RewindCheckpoint { id: u32 },
+    ExportSimrec,
+    DetachAndQuit,
+}
+
+pub struct DesktopShellState {
+    pub vm: ShellViewModel,
+    pub frame_image: ui.ImageId,
+    pub dark_mode: bool,
+    pub landscape: bool,
+    pub unfolded: bool,
+    pub locale_idx: u32,
+    pub font_scale_idx: u32,
+    pub paused: bool,
+    pub takeover: bool,
+    pub should_quit: bool,
+    pub last_overlay_json: str,
+    pub status_toast: str,
+    pub dispatched_cmds: Vec<str>,
+    pub pending_cmds: Vec<str>,
+}
+
+pub fn new_desktop_shell_state(port: u16, shm_path: str) -> DesktopShellState {
+    DesktopShellState {
+        vm: ShellViewModel {
+            port: port,
+            shm_path: shm_path.clone(),
+            connected: false,
+            lease_label: "AGENT OWNED",
+            render_state_label: "SemanticOnly",
+            last_seq: 0u64,
+            layout_bounds_on: false,
+            checkpoints: Vec.new(),
+            width: 360u32,
+            height: 640u32,
+        },
+        frame_image: ui.ImageId.none(),
+        dark_mode: false,
+        landscape: false,
+        unfolded: false,
+        locale_idx: 0u32,
+        font_scale_idx: 0u32,
+        paused: false,
+        takeover: false,
+        should_quit: false,
+        last_overlay_json: "{}",
+        status_toast: "Ready",
+        dispatched_cmds: Vec.new(),
+        pending_cmds: Vec.new(),
+    }
+}
+
+fn locale_for_idx(idx: u32) -> str {
+    let m = idx % 3u32
+    if m == 0u32 { "en-US" } else if m == 1u32 { "id-ID" } else { "ar-EG" }
+}
+
+fn font_scale_for_idx(idx: u32) -> str {
+    let m = idx % 3u32
+    if m == 0u32 { "1.0" } else if m == 1u32 { "1.25" } else { "1.5" }
+}
+
+fn record_cmd(mut s: DesktopShellState, cmd: str) {
+    s.dispatched_cmds.push(cmd.clone())
+    s.pending_cmds.push(cmd.clone())
+    s.status_toast = cmd.clone()
+}
+
+pub fn desktop_on_mut(mut s: DesktopShellState, move msg: ShellMsg, mut cmds: ui.Cmds<ShellMsg>) {
+    match move msg {
+        .PollFrame => {},
+        .TogglePause => {
+            s.paused = !s.paused
+            if s.paused {
+                s.takeover = false
+                s.vm.lease_label = "PAUSED"
+                record_cmd(mut s, "PAUSE")
+            } else {
+                s.vm.lease_label = "AGENT OWNED"
+                record_cmd(mut s, "RESUME")
+            }
+        },
+        .ToggleTakeover => {
+            s.takeover = !s.takeover
+            if s.takeover {
+                s.paused = false
+                s.vm.lease_label = "HUMAN TAKEOVER"
+                record_cmd(mut s, "TAKEOVER")
+            } else {
+                s.vm.lease_label = "AGENT OWNED"
+                record_cmd(mut s, "HANDBACK")
+            }
+        },
+        .ToggleTheme => {
+            s.dark_mode = !s.dark_mode
+            let t = if s.dark_mode { "dark" } else { "light" }
+            record_cmd(mut s, "CONFIG theme ${t}")
+        },
+        .ToggleOrientation => {
+            s.landscape = !s.landscape
+            let ori = if s.landscape { "landscape" } else { "portrait" }
+            record_cmd(mut s, "CONFIG orientation ${ori}")
+        },
+        .TogglePosture => {
+            s.unfolded = !s.unfolded
+            let p = if s.unfolded { "unfolded" } else { "flat" }
+            record_cmd(mut s, "CONFIG posture ${p}")
+        },
+        .CycleLocale => {
+            s.locale_idx += 1u32
+            record_cmd(mut s, "CONFIG locale ${locale_for_idx(s.locale_idx)}")
+        },
+        .CycleFontScale => {
+            s.font_scale_idx += 1u32
+            record_cmd(mut s, "CONFIG font_scale ${font_scale_for_idx(s.font_scale_idx)}")
+        },
+        .ToggleLayoutBounds => {
+            s.vm.layout_bounds_on = !s.vm.layout_bounds_on
+            let st = if s.vm.layout_bounds_on { "on" } else { "off" }
+            s.status_toast = "Layout bounds ${st}"
+        },
+        .ViewportTap { x: x, y: y } => {
+            record_cmd(mut s, "TAP ${x} ${y}")
+        },
+        .PressBack => {
+            record_cmd(mut s, "KEY BACK")
+        },
+        .CreateCheckpoint => {
+            let cid = s.vm.checkpoints.len()
+            let lbl = "ui_${cid}"
+            s.vm.checkpoints.push(lbl.clone())
+            record_cmd(mut s, "CHECKPOINT ${lbl}")
+        },
+        .RewindCheckpoint { id: cid } => {
+            record_cmd(mut s, "REWIND ${cid}")
+        },
+        .ExportSimrec => {
+            record_cmd(mut s, "EXPORT_SIMREC")
+        },
+        .DetachAndQuit => {
+            s.should_quit = true
+            record_cmd(mut s, "DETACH")
+            cmds.quit()
+        },
+    }
+}
+
+pub fn desktop_on_offline(mut s: DesktopShellState, move msg: ShellMsg, move cmds: ui.Cmds<ShellMsg>) -> ui.Cmds<ShellMsg> {
+    desktop_on_mut(mut s, move msg, mut cmds)
+    cmds
+}
+
+pub fn desktop_draw(s: DesktopShellState, mut v: ui.View<ShellMsg>) {
+    let theme = ui.tokens.Theme.Dark
+    let tone = if s.takeover {
+        ui.kit.BadgeTone.Danger
+    } else if s.paused {
+        ui.kit.BadgeTone.Warn
+    } else {
+        ui.kit.BadgeTone.Accent
+    }
+    v.col("root", ui.Box { gap: 10.0, pad: ui.Insets.all(12.0), w: .Fill, h: .Fill }) { mut v =>
+        // Top Control Bar: Mode indicator badge + Pause/Takeover/Back/Detach
+        v.row("topbar", ui.Box { gap: 8.0, align: .Center, w: .Fill }) { mut v =>
+            v.label("BloodSim Desktop")
+            ui.kit.badge(mut v, "lease_badge", s.vm.lease_label, tone, theme)
+            let pause_lbl = if s.paused { "Resume" } else { "Pause" }
+            let take_lbl = if s.takeover { "Hand Back" } else { "Take Over" }
+            ui.kit.button(mut v, "btn_pause", pause_lbl, ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, theme, ShellMsg.TogglePause)
+            ui.kit.button(mut v, "btn_takeover", take_lbl, ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, theme, ShellMsg.ToggleTakeover)
+            ui.kit.button(mut v, "btn_back", "Back", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, theme, ShellMsg.PressBack)
+            ui.kit.button(mut v, "btn_detach", "Detach", ui.kit.ButtonStyle { kind: .Danger, size: .Sm }, theme, ShellMsg.DetachAndQuit)
+        }
+
+        // Main Split: Left Android Framebuffer Viewport, Right Device & Scrubber Inspector
+        v.row("body", ui.Box { gap: 14.0, w: .Fill, h: .Fill }) { mut v =>
+            v.col("viewport_col", ui.Box { gap: 6.0, w: .Fixed { pt: 368.0 }, h: .Hug }) { mut v =>
+                if !s.frame_image.is_none() {
+                    v.image("android_fb", ui.Size.new(360.0, 640.0), s.frame_image)
+                    v.on_click(ShellMsg.ViewportTap { x: 180, y: 186 })
+                } else {
+                    let fb_lbl = "BSIMFB01 ${s.vm.width}x${s.vm.height} seq=${s.vm.last_seq}"
+                    ui.kit.button(
+                        mut v,
+                        "android_fb",
+                        fb_lbl,
+                        ui.kit.ButtonStyle { kind: .Secondary, size: .Lg, fill: true },
+                        theme,
+                        ShellMsg.ViewportTap { x: 180, y: 186 },
+                    )
+                }
+                v.label("Overlay: ${s.last_overlay_json}")
+            }
+
+            v.col("inspector", ui.Box { gap: 8.0, w: .Fill, h: .Hug }) { mut v =>
+                v.label("Device Controls")
+                let ori_lbl = if s.landscape { "Portrait" } else { "Landscape" }
+                let pos_lbl = if s.unfolded { "Fold Phone" } else { "Unfold Tablet" }
+                let thm_lbl = if s.dark_mode { "Light Mode" } else { "Dark Mode" }
+                v.row("cfg_row_1", ui.Box { gap: 6.0 }) { mut v =>
+                    ui.kit.button(mut v, "btn_rotate", ori_lbl, ui.kit.ButtonStyle { size: .Sm }, theme, ShellMsg.ToggleOrientation)
+                    ui.kit.button(mut v, "btn_posture", pos_lbl, ui.kit.ButtonStyle { size: .Sm }, theme, ShellMsg.TogglePosture)
+                    ui.kit.button(mut v, "btn_theme", thm_lbl, ui.kit.ButtonStyle { size: .Sm }, theme, ShellMsg.ToggleTheme)
+                }
+                v.row("cfg_row_2", ui.Box { gap: 6.0 }) { mut v =>
+                    ui.kit.button(mut v, "btn_locale", "Locale: ${locale_for_idx(s.locale_idx)}", ui.kit.ButtonStyle { size: .Sm }, theme, ShellMsg.CycleLocale)
+                    ui.kit.button(mut v, "btn_font", "Font: ${font_scale_for_idx(s.font_scale_idx)}x", ui.kit.ButtonStyle { size: .Sm }, theme, ShellMsg.CycleFontScale)
+                }
+                ui.kit.switch(mut v, "sw_bounds", "Layout Bounds", s.vm.layout_bounds_on, ShellMsg.ToggleLayoutBounds, theme)
+
+                v.label("Checkpoints (Mode A <1ms Rewind)")
+                ui.kit.button(mut v, "btn_cp_add", "+ Create Checkpoint", ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, theme, ShellMsg.CreateCheckpoint)
+                v.row("cp_strip", ui.Box { gap: 4.0 }) { mut v =>
+                    let ci: u64 = 0u64
+                    while ci < s.vm.checkpoints.len() && ci < 8u64 {
+                        let lbl = s.vm.checkpoints[ci]
+                        ui.kit.button(
+                            mut v,
+                            "cp_${ci}",
+                            lbl,
+                            ui.kit.ButtonStyle { kind: .Secondary, size: .Sm },
+                            theme,
+                            ShellMsg.RewindCheckpoint { id: ci.to_u32() },
+                        )
+                        ci += 1u64
+                    }
+                }
+                ui.kit.button(mut v, "btn_simrec", "Export .simrec", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, theme, ShellMsg.ExportSimrec)
+                v.label("State: ${s.vm.render_state_label} | ${s.status_toast}")
+            }
+        }
+    }
+}
+
+fn sync_shm_to_runner(
+    mut r: ui.app.Runner<ui.app.Main, ShellMsg>,
+    mut s: DesktopShellState,
+    shm_path: str,
+) needs { ui.WindowHost, std.sys.Fs } {
+    try {
+        let (hdr, rgba) = fs_shm_read_active_frame(shm_path)?
+        if hdr.write_seq != s.vm.last_seq || s.frame_image.is_none() {
+            s.vm.last_seq = hdr.write_seq
+            s.vm.width = hdr.width
+            s.vm.height = hdr.height
+            s.vm.render_state_label = if hdr.render_state == 2u32 { "LiveAttached" } else { "SemanticOnly" }
+            let ov = try { fs_shm_read_overlay(shm_path)? } catch { _ => "{}" }
+            s.last_overlay_json = ov
+            let w_px = hdr.width.to_u64()
+            let h_px = hdr.height.to_u64()
+            if rgba.len() >= w_px * h_px * 4u64 && w_px > 0u64 && h_px > 0u64 {
+                let _ = r.with_window(ui.app.Main {}, |mut sh| {
+                    s.frame_image = sh.upload_image(rgba, w_px, h_px)
+                })
+            }
+        }
+    } catch {
+        _ => {}
+    }
+}
+
+pub fn run_desktop_window_attach(
+    port: u16,
+    shm_path: str,
+) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Net, std.sys.Stdio } fails { std.sys.IoError } {
+    let reply = send_line(port, "ATTACH")?
+    std.sys.Stdio.write_out("DESKTOP_ATTACH ${reply}\n")?
+    let s = new_desktop_shell_state(port, shm_path)
+    s.vm.connected = true
+    s.vm.render_state_label = "LiveAttached"
+
+    let r = ui.app.Runner.open<ui.app.Main, ShellMsg>()
+    defer r.close()
+    r.set_quit_policy(.Explicit)
+    r.set_idle_wait_ms(16u64)
+
+    let cont = true
+    while cont && !s.should_quit {
+        sync_shm_to_runner(mut r, mut s, shm_path)
+        cont = r.next(
+            mut s,
+            { _st, mut sh => {
+                sh.window(ui.app.Main {}, "BloodSim Live", 920.0, 740.0)
+                sh.on_close(ShellMsg.DetachAndQuit)
+                sh.every("shm_poll", std.time.millis(16), ShellMsg.PollFrame)
+            } },
+            { _win, st, mut v => { desktop_draw(st, mut v) } },
+            { mut st, move msg, mut cmds => {
+                desktop_on_mut(mut st, move msg, mut cmds)
+            } },
+        )
+        while s.pending_cmds.len() > 0u64 {
+            let cmd = s.pending_cmds[0u64].clone()
+            let rest: Vec<str> = Vec.new()
+            let i: u64 = 1u64
+            while i < s.pending_cmds.len() {
+                rest.push(s.pending_cmds[i].clone())
+                i += 1u64
+            }
+            s.pending_cmds = rest
+            if cmd != "EXPORT_SIMREC" {
+                try {
+                    let resp = send_line(port, cmd)?
+                    s.status_toast = resp
+                } catch {
+                    _ => {}
+                }
+            }
+        }
+    }
+    try { let _ = send_line(port, "DETACH")? } catch { _ => {} }
+    0u8
+}
+
+pub fn run_desktop_window_standalone(
+    mut ctrl: mcp_adb.McpController,
+) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError, vm_core.VmError, bsqlite.Error, zip.Error } {
+    aosp_bridge.session_sync_display_list(mut ctrl.session, Option.None)
+    let init_rgba = render_pipeline.rp_attach_viewer(mut ctrl.session.render, Option.Some(render_pipeline.clone_overlay(ctrl.arbiter.overlay)))
+    let s = new_desktop_shell_state(0u16, "")
+    s.vm.connected = true
+    s.vm.render_state_label = "LiveAttached"
+    s.vm.width = ctrl.session.render.width
+    s.vm.height = ctrl.session.render.height
+    s.vm.last_seq = 1u64
+    let pending_rgba = init_rgba.clone()
+
+    let r = ui.app.Runner.open<ui.app.Main, ShellMsg>()
+    defer r.close()
+    r.set_quit_policy(.Explicit)
+    r.set_idle_wait_ms(16u64)
+
+    let cont = true
+    while cont && !s.should_quit {
+        if pending_rgba.len() >= s.vm.width.to_u64() * s.vm.height.to_u64() * 4u64 {
+            let w_px = s.vm.width.to_u64()
+            let h_px = s.vm.height.to_u64()
+            let _ = r.with_window(ui.app.Main {}, |mut sh| {
+                s.frame_image = sh.upload_image(pending_rgba, w_px, h_px)
+            })
+        }
+        cont = r.next(
+            mut s,
+            { _st, mut sh => {
+                sh.window(ui.app.Main {}, "BloodSim Desktop", 920.0, 740.0)
+                sh.on_close(ShellMsg.DetachAndQuit)
+            } },
+            { _win, st, mut v => { desktop_draw(st, mut v) } },
+            { mut st, move msg, mut cmds => {
+                desktop_on_mut(mut st, move msg, mut cmds)
+            } },
+        )
+        while s.pending_cmds.len() > 0u64 {
+            let cmd = s.pending_cmds[0u64].clone()
+            let rest: Vec<str> = Vec.new()
+            let i: u64 = 1u64
+            while i < s.pending_cmds.len() {
+                rest.push(s.pending_cmds[i].clone())
+                i += 1u64
+            }
+            s.pending_cmds = rest
+            if cmd == "TAKEOVER" {
+                let _ = mcp_adb.arbiter_set_lease(mut ctrl.arbiter, mcp_adb.InputLease.HumanTakeover)
+            } else if cmd == "PAUSE" {
+                let _ = mcp_adb.arbiter_set_lease(mut ctrl.arbiter, mcp_adb.InputLease.HumanPaused)
+            } else if cmd == "HANDBACK" || cmd == "RESUME" {
+                let _ = mcp_adb.arbiter_set_lease(mut ctrl.arbiter, mcp_adb.InputLease.AgentOwned)
+            } else if str_starts(cmd, "TAP ") {
+                let toks = split_space_tokens(cmd)
+                if toks.len() >= 3u64 {
+                    let (_ok, _ec, _b) = mcp_adb.controller_exec_tool(mut ctrl, "tap", "{\"x\":${toks[1]},\"y\":${toks[2]}}", "human")?
+                }
+            } else if cmd == "KEY BACK" {
+                let (_ok, _ec, _b) = mcp_adb.controller_exec_tool(mut ctrl, "press_key", "{\"key\":\"BACK\"}", "human")?
+            } else if str_starts(cmd, "CONFIG ") {
+                let toks = split_space_tokens(cmd)
+                if toks.len() >= 3u64 {
+                    aosp_bridge.session_apply_config(mut ctrl.session, toks[1], toks[2], Option.Some(render_pipeline.clone_overlay(ctrl.arbiter.overlay)))
+                }
+            } else if str_starts(cmd, "CHECKPOINT ") {
+                let lbl = substr_from(cmd, 11u64)
+                let cp_id = aosp_bridge.session_checkpoint_create(mut ctrl.session, lbl)?
+                ctrl.checkpoint_labels.push(mcp_adb.CheckpointMeta {
+                    id: cp_id, label: lbl, parent_id: Option.None,
+                    uptime_ms: ctrl.session.vm.scheduler.clock.uptime_ns / vm_core.NS_PER_MS,
+                })
+            } else if str_starts(cmd, "REWIND ") {
+                let cid = parse_i32_basic(substr_from(cmd, 7u64)).to_u32()
+                aosp_bridge.session_checkpoint_rewind(mut ctrl.session, cid)?
+                aosp_bridge.session_sync_display_list(mut ctrl.session, Option.Some(render_pipeline.clone_overlay(ctrl.arbiter.overlay)))
+            } else if cmd == "EXPORT_SIMREC" {
+                let (_ok, _ec, body) = mcp_adb.controller_exec_tool(mut ctrl, "recording_export", "{\"path\":\"bloodsim_desktop.simrec\"}", "human")?
+                s.status_toast = body
+            }
+            s.vm.width = ctrl.session.render.width
+            s.vm.height = ctrl.session.render.height
+            s.vm.last_seq += 1u64
+            pending_rgba = ctrl.session.render.last_rgba.clone()
+        }
+    }
+    render_pipeline.rp_detach_viewer(mut ctrl.session.render)
+    0u8
+}

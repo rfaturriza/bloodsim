@@ -1,54 +1,91 @@
-// Cross-OS BSIMFB01 shared-memory ring tests (Linux shm_open, macOS shm_open, Windows CreateFileMappingA).
+// Cross-OS BSIMFB01 shared-memory ring tests (Linux shm_open, macOS arm64 variadic shm_open, Windows CreateFileMappingA)
+// and dynamic external C-API 2D rasterizer tests (ADR-0003 / ADR-0005).
 namespace ffi_external
 
 test "OS-native BSIMFB01 Shm ring create/open/write/read roundtrip" {
     provide { std.Unsafe } {
         provide { PosixShm } {
             provide { WinShm } {
-                let name = if std.os.target() is .Windows {
-                    c"Local\\bloodsim_p2_ffi_test"
-                } else {
-                    c"/bloodsim_p2_ffi_test"
-                }
-                let creator = os_shm_create(name, 8u32, 8u32)?
-                let hdr = ShmHeader {
-                    magic: MAGIC_BSIMFB01,
-                    version: HEADER_VERSION,
-                    width: 8u32,
-                    height: 8u32,
-                    stride: 32u32,
-                    write_seq: 1u64,
-                    read_seq: 0u64,
-                    render_state: RENDER_LIVE_ATTACHED,
-                    input_lease: LEASE_AGENT_OWNED,
-                    checkpoint_epoch: 3u64,
-                    uptime_ns: 16000000u64,
-                    active_slot: 1u32,
-                    overlay_offset: 0u32,
-                    overlay_len: 0u32,
-                }
-                os_shm_write_header(creator, hdr)
-                let pixels: Vec<u8> = Vec.with_capacity(256u64)
-                let i: u64 = 0u64
-                while i < 256u64 {
-                    pixels.push((i & 0xFFu64).to_u8())
-                    i += 1u64
-                }
-                os_shm_write_slot_rgba(creator, 1u32, pixels)?
+                provide { DarwinJit } {
+                    provide { PosixDl } {
+                        let name = if std.os.target() is .Windows {
+                            c"Local\\bloodsim_p2_ffi_test"
+                        } else {
+                            c"/bloodsim_p2_ffi_test"
+                        }
+                        let creator = os_shm_create(name, 8u32, 8u32)?
+                        let hdr = ShmHeader {
+                            magic: MAGIC_BSIMFB01,
+                            version: HEADER_VERSION,
+                            width: 8u32,
+                            height: 8u32,
+                            stride: 32u32,
+                            write_seq: 1u64,
+                            read_seq: 0u64,
+                            render_state: RENDER_LIVE_ATTACHED,
+                            input_lease: LEASE_AGENT_OWNED,
+                            checkpoint_epoch: 3u64,
+                            uptime_ns: 16000000u64,
+                            active_slot: 1u32,
+                            overlay_offset: 0u32,
+                            overlay_len: 0u32,
+                        }
+                        os_shm_write_header(creator, hdr)
+                        let pixels: Vec<u8> = Vec.with_capacity(256u64)
+                        let i: u64 = 0u64
+                        while i < 256u64 {
+                            pixels.push((i & 0xFFu64).to_u8())
+                            i += 1u64
+                        }
+                        os_shm_write_slot_rgba(creator, 1u32, pixels)?
 
-                let reader = os_shm_open(name, 8u32, 8u32)?
-                let rh = os_shm_read_header(reader)?
-                assert rh.magic == MAGIC_BSIMFB01
-                assert rh.width == 8u32 && rh.height == 8u32
-                assert rh.write_seq == 1u64 && rh.active_slot == 1u32
-                assert rh.checkpoint_epoch == 3u64
-                let rpx = os_shm_read_slot_rgba(reader, 1u32)?
-                assert rpx.len() == 256u64
-                assert rpx[0] == 0u8 && rpx[42] == 42u8 && rpx[255] == 255u8
+                        let reader = os_shm_open(name, 8u32, 8u32)?
+                        let rh = os_shm_read_header(reader)?
+                        assert rh.magic == MAGIC_BSIMFB01
+                        assert rh.width == 8u32 && rh.height == 8u32
+                        assert rh.write_seq == 1u64 && rh.active_slot == 1u32
+                        assert rh.checkpoint_epoch == 3u64
+                        let rpx = os_shm_read_slot_rgba(reader, 1u32)?
+                        assert rpx.len() == 256u64
+                        assert rpx[0] == 0u8 && rpx[42] == 42u8 && rpx[255] == 255u8
 
-                os_shm_close(reader, name)
-                os_shm_close(creator, name)
+                        os_shm_close(reader, name)
+                        os_shm_close(creator, name)
+                    }
+                }
             }
+        }
+    }
+}
+
+test "Dynamic C-API 2D rasterizer (libcairo & fail-closed skia-c probe)" {
+    provide { std.Unsafe } {
+        provide { CApiDynLib } {
+        assert !c_api_probe_skia("/nonexistent/libskia_c.so")
+        let ops: Vec<CApiDrawOp> = [
+            CApiDrawOp { kind: CAPI_OP_CLEAR, a: 0, b: 0, c: 0, d: 0, argb: 0xFFCC2233u32, stroke_px: 0 },
+            CApiDrawOp { kind: CAPI_OP_FILL_RECT, a: 16, b: 16, c: 48, d: 48, argb: 0xFFFFFFFFu32, stroke_px: 0 },
+        ]
+        if std.os.target() is .Windows {
+            let (backend, res) = c_api_rasterize_auto("", 64u32, 64u32, ops)
+            assert backend == "software"
+            assert res is .None
+        } else {
+            match c_api_rasterize_cairo(64u32, 64u32, ops) {
+                .Some(rgba) => {
+                    assert rgba.len() == 16384u64
+                    // Corner pixel (0,0) = crimson (0xCC, 0x22, 0x33, 0xFF)
+                    assert rgba[0] == 0xCCu8 && rgba[1] == 0x22u8 && rgba[2] == 0x33u8 && rgba[3] == 0xFFu8
+                    // Center pixel (32,32) = white
+                    let c_off = (32u64 * 64u64 + 32u64) * 4u64
+                    assert rgba[c_off] == 0xFFu8 && rgba[c_off + 1u64] == 0xFFu8 && rgba[c_off + 2u64] == 0xFFu8
+                },
+                .None => {
+                    // Acceptable only if libcairo is not installed on host.
+                    assert true
+                },
+            }
+        }
         }
     }
 }

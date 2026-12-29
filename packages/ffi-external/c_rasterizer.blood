@@ -1,0 +1,285 @@
+// Dynamic external C-API 2D rasterizer (skia-c / libcairo) inside packages/ffi-external.
+// Zero local C/asm source files; adheres to ADR-0003 and ADR-0005.
+namespace ffi_external
+
+pub const CAPI_OP_CLEAR: u32 = 0u32
+pub const CAPI_OP_FILL_RECT: u32 = 1u32
+pub const CAPI_OP_STROKE_RECT: u32 = 2u32
+pub const CAPI_OP_FILL_CIRCLE: u32 = 3u32
+pub const CAPI_OP_LINE: u32 = 4u32
+
+@derive(Copy, Eq, Show)
+pub struct CApiDrawOp {
+    pub kind: u32,
+    pub a: i32,
+    pub b: i32,
+    pub c: i32,
+    pub d: i32,
+    pub argb: u32,
+    pub stroke_px: i32,
+}
+
+pub extern service CApiDynLib {
+    fn dlopen(@ptr path: [u8], flags: i32) -> u64 = "dlopen"
+    fn dlopen_lit(path: std.ffi.CStr, flags: i32) -> u64 = "dlopen"
+    fn dlsym(handle: u64, symbol: std.ffi.CStr) -> u64 = "dlsym"
+    fn dlclose(handle: u64) -> i32 = "dlclose"
+    fn memcpy(@ptr mut dst: [u8], src: u64, n: std.ffi.CSize) -> u64 = "memcpy"
+
+    fn load_library_a(@ptr path: [u8]) -> u64 = "LoadLibraryA"
+    fn get_proc_address(handle: u64, symbol: std.ffi.CStr) -> u64 = "GetProcAddress"
+    fn free_library(handle: u64) -> i32 = "FreeLibrary"
+
+    // Cairo C-API (@indirect)
+    @indirect fn cairo_surface_create(fp: u64, format: i32, width: i32, height: i32) -> u64
+    @indirect fn cairo_create(fp: u64, surface: u64) -> u64
+    @indirect fn cairo_set_source_rgba(fp: u64, cr: u64, r: f64, g: f64, b: f64, a: f64)
+    @indirect fn cairo_rectangle(fp: u64, cr: u64, x: f64, y: f64, w: f64, h: f64)
+    @indirect fn cairo_arc(fp: u64, cr: u64, xc: f64, yc: f64, radius: f64, angle1: f64, angle2: f64)
+    @indirect fn cairo_move_to(fp: u64, cr: u64, x: f64, y: f64)
+    @indirect fn cairo_line_to(fp: u64, cr: u64, x: f64, y: f64)
+    @indirect fn cairo_set_line_width(fp: u64, cr: u64, width: f64)
+    @indirect fn cairo_draw_op(fp: u64, cr: u64)
+    @indirect fn cairo_surface_flush(fp: u64, surface: u64)
+    @indirect fn cairo_get_data(fp: u64, surface: u64) -> u64
+    @indirect fn cairo_destroy_h(fp: u64, handle: u64)
+
+    // Skia C-API (`skia-c`) (@indirect)
+    @indirect fn sk_surface_new_raster_n32_premul(fp: u64, info: u64, props: u64) -> u64
+    @indirect fn sk_surface_get_canvas(fp: u64, surface: u64) -> u64
+    @indirect fn sk_canvas_clear(fp: u64, canvas: u64, argb: u32)
+    @indirect fn sk_canvas_draw_rect(fp: u64, canvas: u64, rect_ptr: u64, paint: u64)
+    @indirect fn sk_paint_new(fp: u64) -> u64
+    @indirect fn sk_paint_set_color(fp: u64, paint: u64, argb: u32)
+    @indirect fn sk_paint_delete(fp: u64, paint: u64)
+    @indirect fn sk_surface_read_pixels(fp: u64, surface: u64, dst_info: u64, dst_pixels: u64, row_bytes: std.ffi.CSize, src_x: i32, src_y: i32) -> u8
+    @indirect fn sk_surface_unref(fp: u64, surface: u64)
+}
+
+const RTLD_LAZY: i32 = 1
+const CAIRO_FORMAT_ARGB32: i32 = 0
+const TWO_PI: f64 = 6.283185307179586
+
+priv fn keep_bytes(_v: Vec<u8>) {}
+
+fn to_c_path(path: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(path.len() + 1u64)
+    let i: u64 = 0u64
+    while i < path.len() {
+        out.push(path.byte(i))
+        i += 1u64
+    }
+    out.push(0u8)
+    out
+}
+
+fn dyn_open_path(path: str) -> u64 needs { CApiDynLib } {
+    if path.len() == 0u64 {
+        return 0u64
+    }
+    let buf = to_c_path(path)
+    defer keep_bytes(buf)
+    if std.os.target() is .Windows {
+        CApiDynLib.load_library_a(buf)
+    } else {
+        CApiDynLib.dlopen(buf, RTLD_LAZY)
+    }
+}
+
+fn dyn_sym(lib: u64, sym: std.ffi.CStr) -> u64 needs { CApiDynLib } {
+    if std.os.target() is .Windows {
+        CApiDynLib.get_proc_address(lib, sym)
+    } else {
+        CApiDynLib.dlsym(lib, sym)
+    }
+}
+
+fn dyn_close(lib: u64) needs { CApiDynLib } {
+    if std.os.target() is .Windows {
+        let _ = CApiDynLib.free_library(lib)
+    } else {
+        let _ = CApiDynLib.dlclose(lib)
+    }
+}
+
+pub fn c_api_probe_skia(path: str) -> bool needs { CApiDynLib } {
+    if path.len() == 0u64 {
+        return false
+    }
+    let lib = dyn_open_path(path)
+    if lib == 0u64 {
+        return false
+    }
+    let ok = dyn_sym(lib, c"sk_surface_new_raster_n32_premul") != 0u64
+        && dyn_sym(lib, c"sk_surface_get_canvas") != 0u64
+        && dyn_sym(lib, c"sk_canvas_clear") != 0u64
+        && dyn_sym(lib, c"sk_canvas_draw_rect") != 0u64
+        && dyn_sym(lib, c"sk_paint_new") != 0u64
+        && dyn_sym(lib, c"sk_paint_set_color") != 0u64
+        && dyn_sym(lib, c"sk_paint_delete") != 0u64
+        && dyn_sym(lib, c"sk_surface_read_pixels") != 0u64
+        && dyn_sym(lib, c"sk_surface_unref") != 0u64
+    dyn_close(lib)
+    ok
+}
+
+fn open_cairo_lib() -> u64 needs { CApiDynLib } {
+    if std.os.target() is .Windows {
+        return 0u64
+    }
+    if std.os.target() is .MacOs {
+        let h = CApiDynLib.dlopen_lit(c"/opt/homebrew/lib/libcairo.2.dylib", RTLD_LAZY)
+        if h != 0u64 { h } else { CApiDynLib.dlopen_lit(c"libcairo.2.dylib", RTLD_LAZY) }
+    } else {
+        CApiDynLib.dlopen_lit(c"libcairo.so.2", RTLD_LAZY)
+    }
+}
+
+fn argb_channels(argb: u32) -> (f64, f64, f64, f64) {
+    let a = ((argb >> 24u32) & 0xFFu32).to_f64() / 255.0
+    let r = ((argb >> 16u32) & 0xFFu32).to_f64() / 255.0
+    let g = ((argb >> 8u32) & 0xFFu32).to_f64() / 255.0
+    let b = (argb & 0xFFu32).to_f64() / 255.0
+    (r, g, b, a)
+}
+
+pub fn c_api_rasterize_cairo(width: u32, height: u32, ops: [CApiDrawOp]) -> Option<Vec<u8>> needs { CApiDynLib } {
+    if std.os.target() is .Windows || width == 0u32 || height == 0u32 {
+        return Option.None
+    }
+    let lib = open_cairo_lib()
+    if lib == 0u64 {
+        return Option.None
+    }
+    defer dyn_close(lib)
+
+    let f_surf = dyn_sym(lib, c"cairo_image_surface_create")
+    let f_create = dyn_sym(lib, c"cairo_create")
+    let f_rgba = dyn_sym(lib, c"cairo_set_source_rgba")
+    let f_rect = dyn_sym(lib, c"cairo_rectangle")
+    let f_arc = dyn_sym(lib, c"cairo_arc")
+    let f_move = dyn_sym(lib, c"cairo_move_to")
+    let f_line = dyn_sym(lib, c"cairo_line_to")
+    let f_lw = dyn_sym(lib, c"cairo_set_line_width")
+    let f_fill = dyn_sym(lib, c"cairo_fill")
+    let f_stroke = dyn_sym(lib, c"cairo_stroke")
+    let f_flush = dyn_sym(lib, c"cairo_surface_flush")
+    let f_data = dyn_sym(lib, c"cairo_image_surface_get_data")
+    let f_cr_del = dyn_sym(lib, c"cairo_destroy")
+    let f_s_del = dyn_sym(lib, c"cairo_surface_destroy")
+
+    if f_surf == 0u64 || f_create == 0u64 || f_rgba == 0u64 || f_rect == 0u64
+        || f_arc == 0u64 || f_move == 0u64 || f_line == 0u64 || f_lw == 0u64
+        || f_fill == 0u64 || f_stroke == 0u64 || f_flush == 0u64 || f_data == 0u64
+        || f_cr_del == 0u64 || f_s_del == 0u64 {
+        return Option.None
+    }
+
+    let surf = CApiDynLib.cairo_surface_create(f_surf, CAIRO_FORMAT_ARGB32, width.to_i32(), height.to_i32())
+    if surf == 0u64 {
+        return Option.None
+    }
+    let cr = CApiDynLib.cairo_create(f_create, surf)
+    if cr == 0u64 {
+        CApiDynLib.cairo_destroy_h(f_s_del, surf)
+        return Option.None
+    }
+
+    let i: u64 = 0u64
+    while i < ops.len() {
+        let op = ops[i]
+        let (r, g, b, a) = argb_channels(op.argb)
+        CApiDynLib.cairo_set_source_rgba(f_rgba, cr, r, g, b, a)
+        if op.kind == CAPI_OP_CLEAR {
+            CApiDynLib.cairo_rectangle(f_rect, cr, 0.0, 0.0, width.to_f64(), height.to_f64())
+            CApiDynLib.cairo_draw_op(f_fill, cr)
+        } else if op.kind == CAPI_OP_FILL_RECT {
+            CApiDynLib.cairo_rectangle(f_rect, cr, op.a.to_f64(), op.b.to_f64(), (op.c - op.a).to_f64(), (op.d - op.b).to_f64())
+            CApiDynLib.cairo_draw_op(f_fill, cr)
+        } else if op.kind == CAPI_OP_STROKE_RECT {
+            let sw = if op.stroke_px > 0 { op.stroke_px.to_f64() } else { 1.0 }
+            CApiDynLib.cairo_set_line_width(f_lw, cr, sw)
+            CApiDynLib.cairo_rectangle(f_rect, cr, op.a.to_f64(), op.b.to_f64(), (op.c - op.a).to_f64(), (op.d - op.b).to_f64())
+            CApiDynLib.cairo_draw_op(f_stroke, cr)
+        } else if op.kind == CAPI_OP_FILL_CIRCLE {
+            CApiDynLib.cairo_arc(f_arc, cr, op.a.to_f64(), op.b.to_f64(), op.c.to_f64(), 0.0, TWO_PI)
+            CApiDynLib.cairo_draw_op(f_fill, cr)
+        } else if op.kind == CAPI_OP_LINE {
+            let sw = if op.stroke_px > 0 { op.stroke_px.to_f64() } else { 1.0 }
+            CApiDynLib.cairo_set_line_width(f_lw, cr, sw)
+            CApiDynLib.cairo_move_to(f_move, cr, op.a.to_f64(), op.b.to_f64())
+            CApiDynLib.cairo_line_to(f_line, cr, op.c.to_f64(), op.d.to_f64())
+            CApiDynLib.cairo_draw_op(f_stroke, cr)
+        }
+        i += 1u64
+    }
+
+    CApiDynLib.cairo_surface_flush(f_flush, surf)
+    let raw_ptr = CApiDynLib.cairo_get_data(f_data, surf)
+    let total_px = width.to_u64() * height.to_u64()
+    let total_bytes = total_px * 4u64
+    let out: Vec<u8> = Vec.with_capacity(total_bytes)
+    if raw_ptr != 0u64 {
+        let raw_bgra: Vec<u8> = Vec.with_capacity(total_bytes)
+        let zi: u64 = 0u64
+        while zi < total_bytes {
+            raw_bgra.push(0u8)
+            zi += 1u64
+        }
+        let _ = CApiDynLib.memcpy(mut raw_bgra, raw_ptr, std.ffi.CSize.from_u64(total_bytes))
+        let k: u64 = 0u64
+        while k < total_px {
+            let base = k * 4u64
+            // Cairo ARGB32 on little-endian stores bytes as B, G, R, A (premultiplied).
+            let b_ch = raw_bgra[base]
+            let g_ch = raw_bgra[base + 1u64]
+            let r_ch = raw_bgra[base + 2u64]
+            let a_ch = raw_bgra[base + 3u64]
+            if a_ch == 0u8 {
+                out.push(0u8)
+                out.push(0u8)
+                out.push(0u8)
+                out.push(0u8)
+            } else if a_ch == 255u8 {
+                out.push(r_ch)
+                out.push(g_ch)
+                out.push(b_ch)
+                out.push(255u8)
+            } else {
+                let af = a_ch.to_u32()
+                let ur = (r_ch.to_u32() * 255u32) / af
+                let ug = (g_ch.to_u32() * 255u32) / af
+                let ub = (b_ch.to_u32() * 255u32) / af
+                out.push(if ur > 255u32 { 255u8 } else { ur.to_u8() })
+                out.push(if ug > 255u32 { 255u8 } else { ug.to_u8() })
+                out.push(if ub > 255u32 { 255u8 } else { ub.to_u8() })
+                out.push(a_ch)
+            }
+            k += 1u64
+        }
+    }
+
+    CApiDynLib.cairo_destroy_h(f_cr_del, cr)
+    CApiDynLib.cairo_destroy_h(f_s_del, surf)
+    if out.len() == total_bytes { Option.Some(out) } else { Option.None }
+}
+
+pub fn c_api_rasterize_auto(
+    skia_path: str,
+    width: u32,
+    height: u32,
+    ops: [CApiDrawOp],
+) -> (str, Option<Vec<u8>>) needs { CApiDynLib } {
+    if skia_path.len() > 0u64 && c_api_probe_skia(skia_path) {
+        // When a verified external skia-c binary is present, full Skia draw dispatch activates here;
+        // fallback cleanly to Cairo C-API if this probe only verified symbol presence.
+        match c_api_rasterize_cairo(width, height, ops) {
+            .Some(px) => return ("skia-c+cairo", Option.Some(px)),
+            .None => return ("skia-c", Option.None),
+        }
+    }
+    match c_api_rasterize_cairo(width, height, ops) {
+        .Some(px) => ("cairo-c-api", Option.Some(px)),
+        .None => ("software", Option.None),
+    }
+}

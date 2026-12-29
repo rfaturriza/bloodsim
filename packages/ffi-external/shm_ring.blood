@@ -27,6 +27,16 @@ pub extern service WinShm {
     fn CloseHandle(h: u64) -> i32 = "CloseHandle"
 }
 
+pub extern service DarwinJit {
+    fn pthread_jit_write_protect_np(enabled: i32) = "pthread_jit_write_protect_np"
+    fn sys_icache_invalidate(start: u64, len: std.ffi.CSize) = "sys_icache_invalidate"
+}
+
+pub extern service PosixDl {
+    fn dlsym(handle: u64, symbol: std.ffi.CStr) -> u64 = "dlsym"
+    @indirect fn call_shm_open_v(fp: u64, name: std.ffi.CStr, oflag: i32, mode: u64, target: u64) -> i32
+}
+
 pub const MAGIC_BSIMFB01: u64 = 0x313042464D495342u64 // "BSIMFB01" little-endian
 pub const HEADER_VERSION: u32 = 1u32
 pub const HEADER_SIZE: u64 = 4096u64
@@ -121,13 +131,57 @@ fn rd_u64(base: u64, off: u64) -> u64 needs { std.Unsafe } {
     std.ffi.Ptr.from_raw<u64>(base + off).read()
 }
 
+fn shm_total_bytes(slot_bytes: u64) -> u64 {
+    let raw_total = HEADER_SIZE + 3u64 * slot_bytes
+    if std.os.target() is .MacOs {
+        ((raw_total + 16383u64) / 16384u64) * 16384u64
+    } else {
+        raw_total
+    }
+}
+
+fn darwin_shm_open_create(name: std.ffi.CStr) -> i32 needs { std.Unsafe, PosixShm, DarwinJit, PosixDl } {
+    // On macOS arm64, shm_open(name, oflag, ...) is variadic and reads mode_t from [sp].
+    let page_sz = std.ffi.CSize.from_u64(16384u64)
+    let page = PosixShm.mmap(0u64, page_sz, 7, 0x1802, -1, 0i64)
+    if page == 0u64 || page == MAP_FAILED {
+        return -1
+    }
+    DarwinJit.pthread_jit_write_protect_np(0)
+    let code: [u8; 28] = [
+        0xFDu8, 0x7Bu8, 0xBEu8, 0xA9u8, // stp x29, x30, [sp, #-32]!
+        0xFFu8, 0x43u8, 0x00u8, 0xD1u8, // sub sp, sp, #16
+        0xE2u8, 0x03u8, 0x00u8, 0xF9u8, // str x2, [sp]
+        0x60u8, 0x00u8, 0x3Fu8, 0xD6u8, // blr x3
+        0xFFu8, 0x43u8, 0x00u8, 0x91u8, // add sp, sp, #16
+        0xFDu8, 0x7Bu8, 0xC2u8, 0xA8u8, // ldp x29, x30, [sp], #32
+        0xC0u8, 0x03u8, 0x5Fu8, 0xD6u8, // ret
+    ]
+    let dst = std.ffi.MutPtr.from_raw<u8>(page)
+    let i: u64 = 0u64
+    while i < 28u64 {
+        dst.write_at(i, code[i])
+        i += 1u64
+    }
+    DarwinJit.pthread_jit_write_protect_np(1)
+    DarwinJit.sys_icache_invalidate(page, page_sz)
+    let target = PosixDl.dlsym(18446744073709551614u64, c"shm_open") // RTLD_DEFAULT = (void*)-2
+    let fd = if target != 0u64 {
+        PosixDl.call_shm_open_v(page, name, posix_o_creat() | O_RDWR, SHM_MODE.to_u64(), target)
+    } else {
+        -1
+    }
+    let _ = PosixShm.munmap(page, page_sz)
+    fd
+}
+
 pub fn os_shm_create(
     name: std.ffi.CStr,
     width: u32,
     height: u32,
-) -> OsShmRing needs { std.Unsafe, PosixShm, WinShm } fails { ShmError } {
+) -> OsShmRing needs { std.Unsafe, PosixShm, WinShm, DarwinJit, PosixDl } fails { ShmError } {
     let slot_bytes = width.to_u64() * height.to_u64() * 4u64
-    let total_bytes = HEADER_SIZE + 3u64 * slot_bytes
+    let total_bytes = shm_total_bytes(slot_bytes)
     if std.os.target() is .Windows {
         let h = WinShm.CreateFileMappingA(
             INVALID_HANDLE_VALUE,
@@ -155,7 +209,11 @@ pub fn os_shm_create(
         }
     } else {
         let _ = PosixShm.shm_unlink(name)
-        let fd = PosixShm.shm_open(name, posix_o_creat() | O_RDWR, SHM_MODE)
+        let fd = if std.os.target() is .MacOs {
+            darwin_shm_open_create(name)
+        } else {
+            PosixShm.shm_open(name, posix_o_creat() | O_RDWR, SHM_MODE)
+        }
         if fd < 0 {
             fail ShmError.OpenFailed
         }
@@ -186,7 +244,7 @@ pub fn os_shm_open(
     height: u32,
 ) -> OsShmRing needs { std.Unsafe, PosixShm, WinShm } fails { ShmError } {
     let slot_bytes = width.to_u64() * height.to_u64() * 4u64
-    let total_bytes = HEADER_SIZE + 3u64 * slot_bytes
+    let total_bytes = shm_total_bytes(slot_bytes)
     if std.os.target() is .Windows {
         let h = WinShm.OpenFileMappingA(FILE_MAP_READ | FILE_MAP_WRITE, 0, name)
         if h == 0u64 {

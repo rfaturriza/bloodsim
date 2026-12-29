@@ -8,7 +8,7 @@
 
 1. **Default Policy (100% Pure Blood Source Tree):**
    - **Zero local `.c`, `.cpp`, `.m`, or `.S` source files** are permitted in the `bloodsim` repository.
-   - All `allow_ffi: true` declarations and `std.Unsafe` imports are **strictly confined** to `packages/ffi-external`.
+   - All custom `extern service` declarations, non-empty `ffi: Ffi { symbols: [...] }` lists, and `std.Unsafe` pointer operations are **strictly confined** to `packages/ffi-external`. *(First-party Blood stdlib/toolkit packages such as `pkg/ui` may propagate `Dep { source: .Blood, allow_ffi: true, allow_callbacks: [...] }` in `packages/gui-shell` and `packages/cli`, and the root CLI entry manifest carries an empty `ffi: Ffi { symbols: [] }` solely so `main()` can call `provide { std.Unsafe } { provide { ffi_external.CApiDynLib } { ... } }` as required by Blood `v0.0.26`.)*
    - Runtime ABI trampolines (macOS `arm64` variadic thunks, Windows `x86_64` System V ↔ MS x64 thunks, and `%fs:` TLS rewrite caves) are emitted dynamically by pure Blood bytes into `mmap`/`VirtualAlloc` (`RW → RX` / `MAP_JIT`) pages.
    - Third-party C/C++/COM/Obj-C engines (`skia-c`, `angle-c`, `swiftshader`, `webview-c`) are linked strictly as **prebuilt external C-API wrappers** fetched and SHA-256-verified during `bloodsim setup`.
 2. **Formal Phase 0 Go/No-Go Escape Hatch:**
