@@ -35,15 +35,29 @@ jobs:
             exit 1
           fi
           echo "ADR0005_ALL_OK=1"
-      - name: Verify Phase 4 workspace, tests, release build, probes, and benchmarks
+      - name: Verify Phase 0-4 workspace, tests, release build, real APKs, and benchmarks
         run: |
           export PATH="$HOME/.local/blood:$PATH"
           blood check
           blood test
           blood build --release -o /tmp/bloodsim packages/cli
+          size_b=$(wc -c < /tmp/bloodsim)
+          echo "bloodsim binary bytes=$size_b"
+          test "$size_b" -le 26214400
           /tmp/bloodsim --version
           /tmp/bloodsim bench-snapshot
-          python3 scripts/phase4-verify.py --bloodsim /tmp/bloodsim
+          /tmp/bloodsim bench-tier2
+          python3 scripts/conformance-diff.py --bloodsim /tmp/bloodsim
+          python3 scripts/phase2-verify.py --bloodsim /tmp/bloodsim
+          python3 scripts/phase3-verify.py --bloodsim /tmp/bloodsim
+          mkdir -p "$RUNNER_TEMP/bloodsim-ext"
+          curl -fsSL -o "$RUNNER_TEMP/bloodsim-ext/apksim-testapp-0.109.0.apk" \
+            "https://github.com/aglose/apksim/releases/download/v0.109.0/apksim-testapp-0.109.0.apk"
+          curl -fsSL -o "$RUNNER_TEMP/bloodsim-ext/flutter-mapos.apk" \
+            "https://github.com/map-os/map-os-app-flutter/releases/download/v2.0.2/app-x86_64-release.apk"
+          python3 scripts/phase4-verify.py --bloodsim /tmp/bloodsim \
+            --real-apk "$RUNNER_TEMP/bloodsim-ext/apksim-testapp-0.109.0.apk" \
+            --flutter-apk "$RUNNER_TEMP/bloodsim-ext/flutter-mapos.apk"
           python3 scripts/bench.py --bloodsim /tmp/bloodsim --runs 1
 
   macos-arm64:
@@ -66,15 +80,41 @@ jobs:
             exit 1
           fi
           echo "ADR0005_ALL_OK=1"
-      - name: Verify Phase 4 workspace, tests, release build, probes, and benchmarks
+      - name: Verify Phase 0-4 workspace, tests, release build, real APKs, ANGLE, and benchmarks
         run: |
           export PATH="$HOME/.local/blood:$PATH"
           blood check
           blood test
           blood build --release -o /tmp/bloodsim packages/cli
+          size_b=$(wc -c < /tmp/bloodsim)
+          echo "bloodsim binary bytes=$size_b"
+          test "$size_b" -le 26214400
           /tmp/bloodsim --version
           /tmp/bloodsim bench-snapshot
-          python3 scripts/phase4-verify.py --bloodsim /tmp/bloodsim
+          /tmp/bloodsim bench-tier2
+          python3 scripts/conformance-diff.py --bloodsim /tmp/bloodsim
+          python3 scripts/phase2-verify.py --bloodsim /tmp/bloodsim
+          python3 scripts/phase3-verify.py --bloodsim /tmp/bloodsim
+          mkdir -p "$RUNNER_TEMP/bloodsim-ext"
+          curl -fsSL -o "$RUNNER_TEMP/bloodsim-ext/apksim-testapp-0.109.0.apk" \
+            "https://github.com/aglose/apksim/releases/download/v0.109.0/apksim-testapp-0.109.0.apk"
+          curl -fsSL -o "$RUNNER_TEMP/bloodsim-ext/flutter-mapos.apk" \
+            "https://github.com/map-os/map-os-app-flutter/releases/download/v2.0.2/app-arm64-v8a-release.apk"
+          EGL_ARGS=()
+          CHROME_LIB="/Applications/Google Chrome.app/Contents/Frameworks/Google Chrome Framework.framework/Versions/Current/Libraries"
+          if [ -f "$CHROME_LIB/libEGL.dylib" ] && [ -f "$CHROME_LIB/libGLESv2.dylib" ]; then
+            echo "Found Chrome ANGLE at $CHROME_LIB"
+            EGL_ARGS=(--egl "$CHROME_LIB/libEGL.dylib" --gles "$CHROME_LIB/libGLESv2.dylib")
+          elif [ -f "/opt/homebrew/lib/libEGL.dylib" ] && [ -f "/opt/homebrew/lib/libGLESv2.dylib" ]; then
+            echo "Found Homebrew ANGLE at /opt/homebrew/lib"
+            EGL_ARGS=(--egl "/opt/homebrew/lib/libEGL.dylib" --gles "/opt/homebrew/lib/libGLESv2.dylib")
+          else
+            echo "No prebuilt ANGLE dylib detected on macOS runner"
+          fi
+          python3 scripts/phase4-verify.py --bloodsim /tmp/bloodsim \
+            --real-apk "$RUNNER_TEMP/bloodsim-ext/apksim-testapp-0.109.0.apk" \
+            --flutter-apk "$RUNNER_TEMP/bloodsim-ext/flutter-mapos.apk" \
+            "${EGL_ARGS[@]}"
           python3 scripts/bench.py --bloodsim /tmp/bloodsim --runs 1
 
   windows-x86_64:
@@ -132,7 +172,7 @@ jobs:
             exit 1
           }
           Write-Host "ADR0005_ALL_OK=1"
-      - name: Verify Phase 4 workspace, tests, release build, probes, and benchmarks
+      - name: Verify Phase 0-4 workspace, tests, release build, real APKs, ANGLE, and benchmarks
         run: |
           $env:PATH = "$env:USERPROFILE\.local\blood;$env:PATH"
           blood check
@@ -142,11 +182,48 @@ jobs:
           $bin = Join-Path $env:TEMP "bloodsim.exe"
           blood build --release -o $bin packages/cli
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $sz = (Get-Item $bin).Length
+          Write-Host "bloodsim.exe bytes=$sz"
+          if ($sz -gt 26214400) { throw "Binary exceeds 25 MB limit: $sz" }
           & $bin --version
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & $bin bench-snapshot
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python scripts/phase4-verify.py --bloodsim $bin
+          & $bin bench-tier2
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/conformance-diff.py --bloodsim $bin
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/phase2-verify.py --bloodsim $bin
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/phase3-verify.py --bloodsim $bin
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $ext = Join-Path $env:RUNNER_TEMP "bloodsim-ext"
+          New-Item -ItemType Directory -Force -Path $ext | Out-Null
+          $testapp = Join-Path $ext "apksim-testapp-0.109.0.apk"
+          $flutter = Join-Path $ext "flutter-mapos.apk"
+          Invoke-WebRequest -Uri "https://github.com/aglose/apksim/releases/download/v0.109.0/apksim-testapp-0.109.0.apk" -OutFile $testapp
+          Invoke-WebRequest -Uri "https://github.com/map-os/map-os-app-flutter/releases/download/v2.0.2/app-x86_64-release.apk" -OutFile $flutter
+          $eglArgs = @()
+          $roots = @(
+            "C:\Program Files (x86)\Microsoft\Edge\Application",
+            "C:\Program Files\Google\Chrome\Application"
+          )
+          foreach ($root in $roots) {
+            if (Test-Path $root) {
+              $found = Get-ChildItem -Path $root -Recurse -Filter "libEGL.dll" -ErrorAction SilentlyContinue |
+                Where-Object { Test-Path (Join-Path $_.DirectoryName "libGLESv2.dll") } |
+                Select-Object -First 1
+              if ($found) {
+                $dir = $found.DirectoryName
+                Write-Host "Found ANGLE at $dir"
+                $env:PATH = "$dir;$env:PATH"
+                $eglArgs = @("--egl", (Join-Path $dir "libEGL.dll"), "--gles", (Join-Path $dir "libGLESv2.dll"))
+                break
+              }
+            }
+          }
+          if ($eglArgs.Count -eq 0) { Write-Host "No prebuilt ANGLE dll detected on Windows runner" }
+          python scripts/phase4-verify.py --bloodsim $bin --real-apk $testapp --flutter-apk $flutter @eglArgs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python scripts/bench.py --bloodsim $bin --runs 1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

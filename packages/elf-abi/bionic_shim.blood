@@ -53,6 +53,133 @@ pub fn is_supported_bionic_symbol(sym: str) -> bool {
         || sym == "__stack_chk_fail" || sym == "__gmon_start__"
         || sym == "_Jv_RegisterClasses" || sym == "_ITM_registerTMCloneTable" || sym == "_ITM_deregisterTMCloneTable"
         || sym == "JNI_OnLoad" || sym == "JNI_OnUnload"
+        || is_supported_libc_extra(sym)
+        || is_supported_libm_symbol(sym)
+        || is_supported_egl_symbol(sym)
+        || is_supported_gles2_symbol(sym)
+}
+
+fn is_supported_libc_extra(sym: str) -> bool {
+    is_supported_libc_net_fs(sym)
+        || is_supported_libc_pthread_proc(sym)
+        || is_supported_libc_str_io_locale(sym)
+}
+
+fn is_supported_libc_net_fs(sym: str) -> bool {
+    sym == "__cmsg_nxthdr" || sym == "__openat_2" || sym == "__read_chk"
+        || sym == "accept" || sym == "bind" || sym == "chdir" || sym == "connect"
+        || sym == "dup2" || sym == "epoll_create" || sym == "faccessat" || sym == "fdopendir"
+        || sym == "fileno" || sym == "fstat64" || sym == "fstatat64" || sym == "fsync"
+        || sym == "ftruncate64" || sym == "freeaddrinfo" || sym == "gai_strerror"
+        || sym == "getaddrinfo" || sym == "gethostname" || sym == "getnameinfo"
+        || sym == "getpagesize" || sym == "getpeername" || sym == "getsockname" || sym == "getsockopt"
+        || sym == "if_indextoname" || sym == "if_nametoindex" || sym == "inet_ntop" || sym == "inet_pton"
+        || sym == "inotify_add_watch" || sym == "inotify_init1" || sym == "inotify_rm_watch"
+        || sym == "isatty" || sym == "listen" || sym == "lseek64" || sym == "lstat64"
+        || sym == "madvise" || sym == "mkdirat" || sym == "openat" || sym == "pipe2"
+        || sym == "readlink" || sym == "readlinkat" || sym == "recvfrom" || sym == "recvmsg"
+        || sym == "renameat" || sym == "rewinddir" || sym == "sendfile64" || sym == "sendmsg"
+        || sym == "sendto" || sym == "setsockopt" || sym == "shutdown" || sym == "symlinkat"
+        || sym == "timerfd_create" || sym == "timerfd_settime" || sym == "unlinkat" || sym == "utimensat"
+}
+
+fn is_supported_libc_pthread_proc(sym: str) -> bool {
+    sym == "__cxa_thread_atexit_impl" || sym == "_exit" || sym == "dladdr" || sym == "dlerror"
+        || sym == "environ" || sym == "execvp" || sym == "fork" || sym == "kill"
+        || sym == "localtime_r" || sym == "malloc_usable_size"
+        || sym == "pthread_attr_destroy" || sym == "pthread_attr_getstack" || sym == "pthread_attr_init"
+        || sym == "pthread_attr_setdetachstate" || sym == "pthread_attr_setstacksize"
+        || sym == "pthread_condattr_destroy" || sym == "pthread_condattr_init" || sym == "pthread_condattr_setclock"
+        || sym == "pthread_getattr_np" || sym == "pthread_mutexattr_destroy" || sym == "pthread_mutexattr_init"
+        || sym == "pthread_mutexattr_settype" || sym == "pthread_setname_np" || sym == "pthread_sigmask"
+        || sym == "sched_setaffinity" || sym == "sem_destroy" || sym == "sem_init"
+        || sym == "sem_post" || sym == "sem_trywait" || sym == "sem_wait"
+        || sym == "setpriority" || sym == "setsid" || sym == "sigaction" || sym == "sigaddset"
+        || sym == "sigemptyset" || sym == "time" || sym == "tzset" || sym == "wait"
+}
+
+fn is_supported_libc_str_io_locale(sym: str) -> bool {
+    sym == "__ctype_get_mb_cur_max" || sym == "__strcpy_chk" || sym == "bsearch"
+        || sym == "feof" || sym == "ferror" || sym == "fgets" || sym == "fputs" || sym == "fputwc"
+        || sym == "freelocale" || sym == "fseeko" || sym == "ftell" || sym == "ftello"
+        || sym == "getc" || sym == "getwc" || sym == "isdigit_l" || sym == "islower_l"
+        || sym == "isupper_l" || sym == "iswlower_l" || sym == "isxdigit_l"
+        || sym == "mbrlen" || sym == "mbrtowc" || sym == "mbsnrtowcs" || sym == "mbsrtowcs"
+        || sym == "mbtowc" || sym == "newlocale" || sym == "perror" || sym == "puts"
+        || sym == "qsort" || sym == "rand" || sym == "setbuf" || sym == "setlocale"
+        || sym == "strcasestr" || sym == "strcspn" || sym == "strdup" || sym == "strftime_l"
+        || sym == "strncat" || sym == "strndup" || sym == "strnlen" || sym == "strrchr"
+        || sym == "strspn" || sym == "strtof" || sym == "strtok_r" || sym == "strtold_l"
+        || sym == "strtoll_l" || sym == "strtoull" || sym == "strtoull_l"
+        || sym == "ungetc" || sym == "ungetwc" || sym == "uselocale"
+        || sym == "vsprintf" || sym == "vsscanf" || sym == "wcrtomb" || sym == "wcslen"
+        || sym == "wcsnrtombs" || sym == "wmemchr"
+}
+
+fn is_supported_libm_symbol(sym: str) -> bool {
+    sym == "acos" || sym == "acosf" || sym == "acosh" || sym == "asin" || sym == "asinf" || sym == "asinh"
+        || sym == "atan" || sym == "atan2" || sym == "atan2f" || sym == "atanh"
+        || sym == "cbrt" || sym == "cbrtf" || sym == "cosf" || sym == "cosh" || sym == "erff"
+        || sym == "exp" || sym == "exp2" || sym == "exp2f" || sym == "expf" || sym == "fabsf"
+        || sym == "fma" || sym == "fmod" || sym == "fmodf" || sym == "hypot" || sym == "hypotf"
+        || sym == "ilogbf" || sym == "llround" || sym == "log" || sym == "log2" || sym == "log2f"
+        || sym == "modff" || sym == "nextafterf" || sym == "powf" || sym == "remainder" || sym == "round"
+        || sym == "scalbnf" || sym == "sincosf" || sym == "sinf" || sym == "sinh"
+        || sym == "tan" || sym == "tanf" || sym == "tanh" || sym == "tanhf" || sym == "trunc"
+}
+
+fn is_supported_egl_symbol(sym: str) -> bool {
+    sym == "eglChooseConfig" || sym == "eglCreateContext" || sym == "eglCreatePbufferSurface"
+        || sym == "eglCreateWindowSurface" || sym == "eglDestroyContext" || sym == "eglDestroySurface"
+        || sym == "eglGetCurrentContext" || sym == "eglGetCurrentDisplay" || sym == "eglGetCurrentSurface"
+        || sym == "eglGetDisplay" || sym == "eglGetError" || sym == "eglGetProcAddress"
+        || sym == "eglInitialize" || sym == "eglMakeCurrent" || sym == "eglQueryString"
+        || sym == "eglQuerySurface" || sym == "eglSwapBuffers" || sym == "eglTerminate"
+}
+
+fn is_supported_gles2_symbol(sym: str) -> bool {
+    is_supported_gles2_core(sym) || is_supported_gles2_uniform_state(sym)
+}
+
+fn is_supported_gles2_core(sym: str) -> bool {
+    sym == "glActiveTexture" || sym == "glAttachShader" || sym == "glBindAttribLocation"
+        || sym == "glBindBuffer" || sym == "glBindFramebuffer" || sym == "glBindRenderbuffer"
+        || sym == "glBindTexture" || sym == "glBlendColor" || sym == "glBlendEquation"
+        || sym == "glBlendFunc" || sym == "glBufferData" || sym == "glBufferSubData"
+        || sym == "glCheckFramebufferStatus" || sym == "glClear" || sym == "glClearColor"
+        || sym == "glClearStencil" || sym == "glColorMask" || sym == "glCompileShader"
+        || sym == "glCompressedTexImage2D" || sym == "glCompressedTexSubImage2D" || sym == "glCopyTexSubImage2D"
+        || sym == "glCreateProgram" || sym == "glCreateShader" || sym == "glCullFace"
+        || sym == "glDeleteBuffers" || sym == "glDeleteFramebuffers" || sym == "glDeleteProgram"
+        || sym == "glDeleteRenderbuffers" || sym == "glDeleteShader" || sym == "glDeleteTextures"
+        || sym == "glDepthMask" || sym == "glDisable" || sym == "glDisableVertexAttribArray"
+        || sym == "glDrawArrays" || sym == "glDrawElements" || sym == "glEnable"
+        || sym == "glEnableVertexAttribArray" || sym == "glFinish" || sym == "glFlush"
+        || sym == "glFramebufferRenderbuffer" || sym == "glFramebufferTexture2D" || sym == "glFrontFace"
+        || sym == "glGenBuffers" || sym == "glGenFramebuffers" || sym == "glGenRenderbuffers"
+        || sym == "glGenTextures" || sym == "glGenerateMipmap" || sym == "glGetBufferParameteriv"
+        || sym == "glGetError" || sym == "glGetFramebufferAttachmentParameteriv" || sym == "glGetIntegerv"
+        || sym == "glGetProgramInfoLog" || sym == "glGetProgramiv" || sym == "glGetRenderbufferParameteriv"
+        || sym == "glGetShaderInfoLog" || sym == "glGetShaderPrecisionFormat" || sym == "glGetShaderiv"
+        || sym == "glGetString" || sym == "glGetUniformLocation" || sym == "glIsTexture"
+}
+
+fn is_supported_gles2_uniform_state(sym: str) -> bool {
+    sym == "glLineWidth" || sym == "glLinkProgram" || sym == "glPixelStorei"
+        || sym == "glReadPixels" || sym == "glRenderbufferStorage" || sym == "glScissor"
+        || sym == "glShaderSource" || sym == "glStencilFunc" || sym == "glStencilFuncSeparate"
+        || sym == "glStencilMask" || sym == "glStencilMaskSeparate" || sym == "glStencilOp"
+        || sym == "glStencilOpSeparate" || sym == "glTexImage2D" || sym == "glTexParameterf"
+        || sym == "glTexParameterfv" || sym == "glTexParameteri" || sym == "glTexParameteriv"
+        || sym == "glTexSubImage2D" || sym == "glUniform1f" || sym == "glUniform1fv"
+        || sym == "glUniform1i" || sym == "glUniform1iv" || sym == "glUniform2f"
+        || sym == "glUniform2fv" || sym == "glUniform2i" || sym == "glUniform2iv"
+        || sym == "glUniform3f" || sym == "glUniform3fv" || sym == "glUniform3i"
+        || sym == "glUniform3iv" || sym == "glUniform4f" || sym == "glUniform4fv"
+        || sym == "glUniform4i" || sym == "glUniform4iv" || sym == "glUniformMatrix2fv"
+        || sym == "glUniformMatrix3fv" || sym == "glUniformMatrix4fv" || sym == "glUseProgram"
+        || sym == "glVertexAttrib1f" || sym == "glVertexAttrib2fv" || sym == "glVertexAttrib3fv"
+        || sym == "glVertexAttrib4fv" || sym == "glVertexAttribPointer" || sym == "glViewport"
 }
 
 // Translates Linux/Bionic errno numbers to host OS errno values.

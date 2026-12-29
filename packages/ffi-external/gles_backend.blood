@@ -29,6 +29,8 @@ pub struct GlesProbeInfo {
 pub extern service GlesDynLib {
     // EGL 1.5 (@indirect)
     @indirect fn egl_get_display(fp: u64, display_id: u64) -> u64
+    @indirect fn egl_get_proc_address(fp: u64, name: std.ffi.CStr) -> u64
+    @indirect fn egl_get_platform_display_ext(fp: u64, platform: u32, native_dpy: u64, @ptr attribs: [u8]) -> u64
     @indirect fn egl_initialize(fp: u64, dpy: u64, @ptr mut major: [u8], @ptr mut minor: [u8]) -> u32
     @indirect fn egl_choose_config(fp: u64, dpy: u64, @ptr attribs: [u8], @ptr mut cfg_out: [u8], cfg_size: i32, @ptr mut num_cfg: [u8]) -> u32
     @indirect fn egl_bind_api(fp: u64, api: u32) -> u32
@@ -67,6 +69,11 @@ const EGL_HEIGHT: i32 = 0x3056
 const EGL_NONE: i32 = 0x3038
 const EGL_OPENGL_ES_API: u32 = 0x30A0u32
 const EGL_CONTEXT_CLIENT_VERSION: i32 = 0x3098
+const EGL_PLATFORM_ANGLE_ANGLE: u32 = 0x3202u32
+const EGL_PLATFORM_ANGLE_TYPE_ANGLE: i32 = 0x3203
+const EGL_PLATFORM_ANGLE_TYPE_D3D11_ANGLE: i32 = 0x3208
+const EGL_PLATFORM_ANGLE_DEVICE_TYPE_ANGLE: i32 = 0x3209
+const EGL_PLATFORM_ANGLE_DEVICE_TYPE_D3D_WARP_ANGLE: i32 = 0x320B
 
 const GL_COLOR_BUFFER_BIT: u32 = 0x4000u32
 const GL_SCISSOR_TEST: u32 = 0x0C11u32
@@ -103,6 +110,38 @@ fn gles_read_u64_le(b: [u8]) -> u64 {
     acc
 }
 
+fn gles_open_display(h_egl: u64, fp_get_dpy: u64, fp_init: u64) -> (u64, i32, i32) needs { CApiDynLib, GlesDynLib } {
+    let maj_b: Vec<u8> = [0u8, 0u8, 0u8, 0u8]
+    let min_b: Vec<u8> = [0u8, 0u8, 0u8, 0u8]
+    let dpy = GlesDynLib.egl_get_display(fp_get_dpy, EGL_DEFAULT_DISPLAY)
+    if dpy != 0u64 && GlesDynLib.egl_initialize(fp_init, dpy, mut maj_b, mut min_b) == EGL_TRUE_V {
+        return (dpy, gles_read_i32_le(maj_b), gles_read_i32_le(min_b))
+    }
+    if std.os.target() is .Windows {
+        let fp_gpa = dyn_sym(h_egl, c"eglGetProcAddress")
+        let fp_plat = if fp_gpa != 0u64 {
+            GlesDynLib.egl_get_proc_address(fp_gpa, c"eglGetPlatformDisplayEXT")
+        } else {
+            dyn_sym(h_egl, c"eglGetPlatformDisplayEXT")
+        }
+        if fp_plat != 0u64 {
+            let warp_attr: Vec<u8> = Vec.new()
+            gles_push_i32_le(mut warp_attr, EGL_PLATFORM_ANGLE_TYPE_ANGLE)
+            gles_push_i32_le(mut warp_attr, EGL_PLATFORM_ANGLE_TYPE_D3D11_ANGLE)
+            gles_push_i32_le(mut warp_attr, EGL_PLATFORM_ANGLE_DEVICE_TYPE_ANGLE)
+            gles_push_i32_le(mut warp_attr, EGL_PLATFORM_ANGLE_DEVICE_TYPE_D3D_WARP_ANGLE)
+            gles_push_i32_le(mut warp_attr, EGL_NONE)
+            maj_b = [0u8, 0u8, 0u8, 0u8]
+            min_b = [0u8, 0u8, 0u8, 0u8]
+            let wdpy = GlesDynLib.egl_get_platform_display_ext(fp_plat, EGL_PLATFORM_ANGLE_ANGLE, EGL_DEFAULT_DISPLAY, warp_attr)
+            if wdpy != 0u64 && GlesDynLib.egl_initialize(fp_init, wdpy, mut maj_b, mut min_b) == EGL_TRUE_V {
+                return (wdpy, gles_read_i32_le(maj_b), gles_read_i32_le(min_b))
+            }
+        }
+    }
+    (0u64, 0, 0)
+}
+
 fn gles_candidates(egl_override: str, gles_override: str, gpu_mode: str) -> Vec<(str, str)> {
     let out: Vec<(str, str)> = Vec.new()
     if egl_override.len() > 0u64 && gles_override.len() > 0u64 {
@@ -115,6 +154,10 @@ fn gles_candidates(egl_override: str, gles_override: str, gpu_mode: str) -> Vec<
         }
         out.push(("libEGL.dylib", "libGLESv2.dylib"))
         out.push(("/opt/homebrew/lib/libEGL.dylib", "/opt/homebrew/lib/libGLESv2.dylib"))
+        out.push((
+            "/Applications/Google Chrome.app/Contents/Frameworks/Google Chrome Framework.framework/Versions/Current/Libraries/libEGL.dylib",
+            "/Applications/Google Chrome.app/Contents/Frameworks/Google Chrome Framework.framework/Versions/Current/Libraries/libGLESv2.dylib",
+        ))
     } else if std.os.target() is .Windows {
         out.push(("libEGL.dll", "libGLESv2.dll"))
     } else {
@@ -175,12 +218,8 @@ pub fn gles_probe(
         if fp_get_dpy != 0u64 && fp_init != 0u64 && fp_choose != 0u64 && fp_bind != 0u64
             && fp_pbuf != 0u64 && fp_ctx != 0u64 && fp_mkcur != 0u64 && fp_term != 0u64
         {
-            let dpy = GlesDynLib.egl_get_display(fp_get_dpy, EGL_DEFAULT_DISPLAY)
-            let maj_b: Vec<u8> = [0u8, 0u8, 0u8, 0u8]
-            let min_b: Vec<u8> = [0u8, 0u8, 0u8, 0u8]
-            if dpy != 0u64 && GlesDynLib.egl_initialize(fp_init, dpy, mut maj_b, mut min_b) == EGL_TRUE_V {
-                let maj = gles_read_i32_le(maj_b)
-                let min = gles_read_i32_le(min_b)
+            let (dpy, maj, min) = gles_open_display(h_egl, fp_get_dpy, fp_init)
+            if dpy != 0u64 {
                 let _ = GlesDynLib.egl_bind_api(fp_bind, EGL_OPENGL_ES_API)
                 let cfg_attr: Vec<u8> = Vec.new()
                 gles_push_i32_le(mut cfg_attr, EGL_SURFACE_TYPE); gles_push_i32_le(mut cfg_attr, EGL_PBUFFER_BIT)
@@ -301,10 +340,8 @@ pub fn gles_render_offscreen(
             continue
         }
 
-        let dpy = GlesDynLib.egl_get_display(fp_get_dpy, EGL_DEFAULT_DISPLAY)
-        let maj_b: Vec<u8> = [0u8, 0u8, 0u8, 0u8]
-        let min_b: Vec<u8> = [0u8, 0u8, 0u8, 0u8]
-        if dpy == 0u64 || GlesDynLib.egl_initialize(fp_init, dpy, mut maj_b, mut min_b) != EGL_TRUE_V {
+        let (dpy, _maj, _min) = gles_open_display(h_egl, fp_get_dpy, fp_init)
+        if dpy == 0u64 {
             dyn_close(h_gles)
             dyn_close(h_egl)
             ci += 1u64

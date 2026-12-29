@@ -120,13 +120,14 @@ pub fn elf_registry_load(
     }
     let span = max_va - min_va
     let is_win_x64 = std.os.target() is .Windows && std.os.host_cpu() is .X86_64
-    let tls_extra: u64 = if is_win_x64 { 4096u64 } else { 0u64 }
+    let needs_guest_tls = is_win_x64 || img.header.e_machine == EM_AARCH64
+    let tls_extra: u64 = if needs_guest_tls { pg } else { 0u64 }
     let alloc_span = span + tls_extra
     let tls_off = span
 
-    // Allocate one contiguous RX-capable (staged RW) exec_reg so PC-relative addressing stays intact.
+    // Allocate one contiguous region so PC-relative addressing stays intact (plain RW->RX on macOS).
     let exec_reg = try {
-        ffi_external.exec_region_alloc(alloc_span)?
+        ffi_external.exec_region_alloc_elf(alloc_span)?
     } catch {
         e => fail ElfLoadError.Exec(e)
     }
@@ -141,8 +142,8 @@ pub fn elf_registry_load(
         }
     }
 
-    if is_win_x64 {
-        // Initialize Guest TLS Block: fs:0x00 self-pointer and fs:0x28 stack canary.
+    if needs_guest_tls {
+        // Initialize Guest TLS Block: self-pointer at +0x00 and stack canary at +0x28.
         try {
             ffi_external.exec_region_write_u64(exec_reg, tls_off, base + tls_off)?
             ffi_external.exec_region_write_u64(exec_reg, tls_off + 0x28u64, 0x5A17C0DECAFEBABEu64)?
@@ -169,7 +170,7 @@ pub fn elf_registry_load(
                 k += 1u64
             }
             if img.header.e_machine == EM_AARCH64 && (p.p_flags & PF_X) != 0u32 && p.p_filesz >= 8u64 {
-                let rep = arm64_rewrite_tpidr_el0_bytes(mut seg, span - 8u64)
+                let rep = arm64_rewrite_tpidr_el0_segment(mut seg, dst_off, tls_off)
                 tpidr_patches += rep.patched_offsets.len()
             } else if is_win_x64 && img.header.e_machine == EM_X86_64 && (p.p_flags & PF_X) != 0u32 && p.p_filesz >= 9u64 {
                 let wrep = win64_scan_and_rewrite_fs_tls(mut seg, dst_off, tls_off)

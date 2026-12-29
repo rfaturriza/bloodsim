@@ -166,3 +166,29 @@ test "Win64 MS64<->SysV trampolines, %fs: TLS rewriter, DWARF guard, and synthet
     assert elf_find_export_vaddr(img, "nativeWin64Spawn") is .Some(0x0220u64)
     assert win32_bionic_mapping_table().len() >= 8u64
 }
+
+test "Flutter host symbol coverage preserves Android-NDK gaps and segment-relative ARM64 TLS rewrite" {
+    assert is_supported_bionic_symbol("eglInitialize")
+    assert is_supported_bionic_symbol("glClearColor")
+    assert is_supported_bionic_symbol("atan2f")
+    assert is_supported_bionic_symbol("getaddrinfo")
+    assert is_supported_bionic_symbol("pthread_setname_np")
+    assert !is_supported_bionic_symbol("AAssetManager_open")
+    assert !is_supported_bionic_symbol("ALooper_pollOnce")
+    assert !is_supported_bionic_symbol("ANativeWindow_lock")
+    assert !is_supported_bionic_symbol("AndroidBitmap_lockPixels")
+    assert !is_supported_bionic_symbol("eglCreateImageKHR")
+
+    // mrs x19, tpidr_el0 at seg_off=0x100, tls_literal_off=0x200 -> delta=+0x100 (imm19=0x40)
+    let seg: Vec<u8> = Vec.new()
+    push_u32_t(mut seg, 0xD53BD053u32)
+    push_u32_t(mut seg, 0xD65F03C0u32)
+    let rep = arm64_rewrite_tpidr_el0_segment(mut seg, 0x100u64, 0x200u64)
+    assert rep.patched_offsets.len() == 1u64
+    assert rep.patched_offsets[0] == 0x100u64
+    let patched = seg[0].to_u32()
+        | (seg[1].to_u32() << 8u32)
+        | (seg[2].to_u32() << 16u32)
+        | (seg[3].to_u32() << 24u32)
+    assert patched == (0x58000000u32 | (0x40u32 << 5u32) | 19u32)
+}

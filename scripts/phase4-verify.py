@@ -13,6 +13,7 @@
 """
 import argparse
 import base64
+import hashlib
 import json
 import os
 import platform
@@ -23,6 +24,7 @@ import sys
 import tempfile
 import threading
 import zipfile
+import zlib
 from pathlib import Path
 
 META = {
@@ -148,14 +150,50 @@ def verify_win64_elf_probe(bloodsim: str) -> dict:
     return data
 
 
-def verify_gles_probe(bloodsim: str) -> dict:
-    res = subprocess.run(
-        [bloodsim, "gles-probe", "--verify-pixels"],
-        text=True,
-        capture_output=True,
-        check=True,
-        timeout=30,
-    )
+def recv_exact(sock: socket.socket, n: int) -> bytes:
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = sock.recv(n - len(buf))
+        if not chunk:
+            raise RuntimeError(f"Unexpected EOF after {len(buf)}/{n} bytes")
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+def recv_json_rpc(sock: socket.socket) -> dict:
+    buf = bytearray()
+    while True:
+        chunk = sock.recv(4096)
+        if not chunk:
+            break
+        buf.extend(chunk)
+        try:
+            return json.loads(buf.decode("utf-8"))
+        except json.JSONDecodeError:
+            continue
+    return json.loads(buf.decode("utf-8"))
+
+
+def minimal_dex() -> bytes:
+    hdr = bytearray(112)
+    hdr[0:8] = b"dex\n035\x00"
+    hdr[32:36] = (112).to_bytes(4, "little")
+    hdr[36:40] = (112).to_bytes(4, "little")
+    hdr[40:44] = (0x12345678).to_bytes(4, "little")
+    hdr[12:32] = hashlib.sha1(hdr[32:]).digest()
+    hdr[8:12] = (zlib.adler32(hdr[12:]) & 0xFFFFFFFF).to_bytes(4, "little")
+    return bytes(hdr)
+
+
+def host_android_abi() -> str:
+    return "arm64-v8a" if platform.machine().lower() in ("arm64", "aarch64") else "x86_64"
+
+
+def verify_gles_probe(bloodsim: str, egl_path: str = "", gles_path: str = "") -> dict:
+    cmd = [bloodsim, "gles-probe", "--verify-pixels"]
+    if egl_path and gles_path:
+        cmd.extend(["--egl", egl_path, "--gles", gles_path])
+    res = subprocess.run(cmd, text=True, capture_output=True, check=True, timeout=30)
     data = json.loads(res.stdout.strip().splitlines()[-1])
     assert data["status"] == "ok", data
     miss = subprocess.run(
@@ -167,7 +205,9 @@ def verify_gles_probe(bloodsim: str) -> dict:
     )
     miss_data = json.loads(miss.stdout.strip().splitlines()[-1])
     assert miss_data["available"] is False, miss_data
-    if platform.system() == "Linux" and data["available"]:
+    if platform.system() == "Linux":
+        assert data["available"] is True, data
+    if data["available"]:
         assert data["egl_major"] >= 1, data
         assert data["bytes"] == 4096, data
         r0, g0, b0, a0 = data["px_0_0"]
@@ -183,6 +223,84 @@ def verify_webview_probe(bloodsim: str) -> dict:
     assert data["fallback_engine"] == "blood-dom-headless", data
     assert data["os_family"] in ("linux", "macos", "windows"), data
     return data
+
+
+def verify_real_androidx_apk(bloodsim: str, apk_path: str) -> dict:
+    abi = host_android_abi()
+    entry = f"lib/{abi}/libandroidx.graphics.path.so"
+    with tempfile.TemporaryDirectory(prefix="bloodsim-androidx-") as td:
+        mini = Path(td) / "mini_gp.apk"
+        with zipfile.ZipFile(apk_path) as zf:
+            so_bytes = zf.read(entry)
+        with zipfile.ZipFile(mini, "w") as out:
+            out.writestr("classes.dex", minimal_dex())
+            out.writestr(entry, so_bytes)
+        res = subprocess.run(
+            [bloodsim, "elf-verify", str(mini)],
+            text=True,
+            capture_output=True,
+            check=True,
+            timeout=30,
+        )
+        data = json.loads(res.stdout.strip().splitlines()[-1])
+    assert data["status"] == "ok", data
+    assert data["libs_loaded"] == 1, data
+    assert data["jni_onload_version"] == 65542, data
+    assert data["registered_natives"] == 8, data
+    assert data["vm_mode"] == "ModeA_Deterministic", data
+    return {"abi": abi, "entry": entry, **data}
+
+
+def verify_real_flutter_apk(bloodsim: str, flutter_apk_path: str) -> dict:
+    abi = host_android_abi()
+    res = subprocess.run(
+        [bloodsim, "compat", flutter_apk_path, "--json"],
+        text=True,
+        capture_output=True,
+        check=True,
+        timeout=60,
+    )
+    compat = json.loads(res.stdout)
+    assert compat["dex_count"] >= 1, compat
+    by_path = {lib["path"]: lib for lib in compat["libs"]}
+    p_app = f"lib/{abi}/libapp.so"
+    p_ds = f"lib/{abi}/libdatastore_shared_counter.so"
+    p_fl = f"lib/{abi}/libflutter.so"
+    for req in (p_app, p_ds, p_fl):
+        assert req in by_path, f"Missing {req} in {sorted(by_path)}"
+    assert len(by_path[p_app]["unresolved_symbols"]) == 0, by_path[p_app]
+    assert len(by_path[p_ds]["unresolved_symbols"]) == 0, by_path[p_ds]
+    fl_unres = by_path[p_fl]["unresolved_symbols"]
+    assert len(fl_unres) <= 35, f"Too many unresolved libflutter.so symbols ({len(fl_unres)}): {fl_unres}"
+
+    with tempfile.TemporaryDirectory(prefix="bloodsim-flutter-") as td:
+        mini = Path(td) / "mini_fl.apk"
+        with zipfile.ZipFile(flutter_apk_path) as zf:
+            app_b = zf.read(p_app)
+            ds_b = zf.read(p_ds)
+        with zipfile.ZipFile(mini, "w") as out:
+            out.writestr("classes.dex", minimal_dex())
+            out.writestr(p_app, app_b)
+            out.writestr(p_ds, ds_b)
+        ev = subprocess.run(
+            [bloodsim, "elf-verify", str(mini)],
+            text=True,
+            capture_output=True,
+            check=True,
+            timeout=60,
+        )
+        ev_data = json.loads(ev.stdout.strip().splitlines()[-1])
+    assert ev_data["status"] == "ok", ev_data
+    assert ev_data["libs_loaded"] == 2, ev_data
+    assert ev_data["vm_mode"] == "ModeA_Deterministic", ev_data
+    return {
+        "abi": abi,
+        "dex_count": compat["dex_count"],
+        "libflutter_unresolved": len(fl_unres),
+        "libapp_unresolved": 0,
+        "libdatastore_unresolved": 0,
+        "elf_verify": ev_data,
+    }
 
 
 def verify_adb_dart_vm_relay(bloodsim: str, apk_arg: str) -> list[str]:
@@ -226,18 +344,17 @@ def verify_adb_dart_vm_relay(bloodsim: str, apk_arg: str) -> list[str]:
         with socket.create_connection(("127.0.0.1", adb_port), timeout=5) as s:
             cmd = f"host:forward:tcp:0;tcp:{vm_port}"
             s.sendall(f"{len(cmd):04x}{cmd}".encode("utf-8"))
-            assert s.recv(8) == b"OKAYOKAY"
+            assert recv_exact(s, 8) == b"OKAYOKAY"
         for idx, method in enumerate(["getVM", "reloadSources"], start=1):
             with socket.create_connection(("127.0.0.1", adb_port), timeout=5) as s:
                 tcmd = "host:transport-any"
                 s.sendall(f"{len(tcmd):04x}{tcmd}".encode("utf-8"))
-                assert s.recv(4) == b"OKAY"
+                assert recv_exact(s, 4) == b"OKAY"
                 rcmd = f"tcp:{vm_port}"
                 s.sendall(f"{len(rcmd):04x}{rcmd}".encode("utf-8"))
-                assert s.recv(4) == b"OKAY"
+                assert recv_exact(s, 4) == b"OKAY"
                 s.sendall(json.dumps({"jsonrpc": "2.0", "id": idx, "method": method}).encode("utf-8"))
-                resp_raw = s.recv(4096)
-                parsed = json.loads(resp_raw.decode("utf-8"))
+                parsed = recv_json_rpc(s)
                 if method == "getVM":
                     assert parsed["result"]["name"] == "bloodsim-dart", parsed
                 else:
@@ -372,17 +489,29 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--bloodsim", default=os.environ.get("BLOODSIM_BIN", "/tmp/bloodsim"))
     ap.add_argument("--require-d8", action="store_true")
+    ap.add_argument("--egl", default="")
+    ap.add_argument("--gles", default="")
+    ap.add_argument("--real-apk", default="")
+    ap.add_argument("--flutter-apk", default="")
     args = ap.parse_args()
     bloodsim = args.bloodsim
 
     win64 = verify_win64_elf_probe(bloodsim)
     print(f"PASS win64-elf-probe: {json.dumps(win64)}")
 
-    gles = verify_gles_probe(bloodsim)
+    gles = verify_gles_probe(bloodsim, args.egl, args.gles)
     print(f"PASS gles-probe: {json.dumps(gles)}")
 
     wv_p = verify_webview_probe(bloodsim)
     print(f"PASS webview-probe: {json.dumps(wv_p)}")
+
+    if args.real_apk:
+        ax = verify_real_androidx_apk(bloodsim, args.real_apk)
+        print(f"PASS real-androidx-so: {json.dumps(ax)}")
+
+    if args.flutter_apk:
+        fl_real = verify_real_flutter_apk(bloodsim, args.flutter_apk)
+        print(f"PASS real-flutter-apk: {json.dumps(fl_real)}")
 
     d8 = find_d8()
     javac = shutil.which("javac")

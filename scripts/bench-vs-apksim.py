@@ -298,6 +298,7 @@ def main() -> int:
     ap.add_argument("--android-jar", required=True)
     ap.add_argument("--apksim-apk", required=True)
     ap.add_argument("--rn-apk", required=True)
+    ap.add_argument("--flutter-apk", default="")
     ap.add_argument("--runs", type=int, default=5)
     ap.add_argument("--json-out", default="")
     args = ap.parse_args()
@@ -387,10 +388,19 @@ def main() -> int:
     ta_raw = json.loads(subprocess.run([args.bloodsim, "compat", args.apksim_apk, "--json"], capture_output=True, text=True, check=True).stdout)
     gp_entries = [l for l in ta_raw["libs"] if l["path"] == "lib/x86_64/libandroidx.graphics.path.so"]
     assert len(gp_entries) == 1 and len(gp_entries[0]["unresolved_symbols"]) == 0, gp_entries
-    report["compat_benchmarks"] = [
+    compat_list = [
         testapp_bench,
         bench_compat_pair(args.bloodsim, apksim_bin, args.rn_apk, args.runs),
     ]
+    if args.flutter_apk:
+        fl_bench = bench_compat_pair(args.bloodsim, apksim_bin, args.flutter_apk, args.runs)
+        fl_raw = json.loads(subprocess.run([args.bloodsim, "compat", args.flutter_apk, "--json"], capture_output=True, text=True, check=True).stdout)
+        fl_entries = [l for l in fl_raw["libs"] if l["path"] == "lib/x86_64/libflutter.so"]
+        if fl_entries:
+            fl_bench["bloodsim"]["libflutter_unresolved"] = len(fl_entries[0]["unresolved_symbols"])
+            fl_bench["bloodsim"]["libflutter_remaining_gaps"] = sorted(fl_entries[0]["unresolved_symbols"])
+        compat_list.append(fl_bench)
+    report["compat_benchmarks"] = compat_list
 
     # 5. Headless launch benchmark (explicitly labeled tool-specific workloads)
     bs_demo_times, bs_demo_rss = [], []

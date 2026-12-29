@@ -112,6 +112,16 @@ pub fn exec_region_alloc(size: u64) -> ExecRegion needs { PosixExec, WinExec, Da
     }
 }
 
+// Allocates an ELF image region with strict RW->RX transitions (plain MAP_PRIVATE|MAP_ANON on macOS
+// so writable .data/.bss pages do not hit APRR SIGBUS under MAP_JIT).
+pub fn exec_region_alloc_elf(size: u64) -> ExecRegion needs { PosixExec, WinExec, DarwinJit } fails { ExecMemError } {
+    if std.os.target() is .MacOs {
+        exec_region_alloc_rw(size)?
+    } else {
+        exec_region_alloc(size)?
+    }
+}
+
 pub fn exec_region_alloc_rw(size: u64) -> ExecRegion needs { PosixExec, WinExec } fails { ExecMemError } {
     if size == 0u64 {
         fail ExecMemError.AllocFailed
@@ -146,7 +156,7 @@ pub fn exec_region_write_bytes(r: ExecRegion, off: u64, data: [u8]) needs { Posi
         return
     }
     let n = std.ffi.CSize.from_u64(data.len())
-    if std.os.target() is .MacOs {
+    if std.os.target() is .MacOs && r.is_macos_jit {
         DarwinJit.pthread_jit_write_protect_np(0)
         let _ = PosixExec.memcpy_to(r.base + off, data, n)
         DarwinJit.pthread_jit_write_protect_np(1)
@@ -165,7 +175,7 @@ pub fn exec_region_zero(r: ExecRegion, off: u64, len: u64) needs { PosixExec, Wi
         return
     }
     let n = std.ffi.CSize.from_u64(len)
-    if std.os.target() is .MacOs {
+    if std.os.target() is .MacOs && r.is_macos_jit {
         DarwinJit.pthread_jit_write_protect_np(0)
         let _ = PosixExec.memset(r.base + off, 0, n)
         DarwinJit.pthread_jit_write_protect_np(1)
@@ -255,7 +265,7 @@ pub fn exec_region_protect(
     let end = exec_align_up(off + len, pg)
     let span = if end > r.size { r.size - aligned_off } else { end - aligned_off }
     let csz = std.ffi.CSize.from_u64(span)
-    if std.os.target() is .MacOs {
+    if std.os.target() is .MacOs && r.is_macos_jit {
         if executable {
             DarwinJit.pthread_jit_write_protect_np(1)
             DarwinJit.sys_icache_invalidate(r.base + aligned_off, csz)
@@ -283,6 +293,9 @@ pub fn exec_region_protect(
         if executable { prot = prot | PROT_EXEC_E }
         if PosixExec.mprotect(r.base + aligned_off, csz, prot) != 0 {
             fail ExecMemError.ProtectFailed
+        }
+        if std.os.target() is .MacOs && executable {
+            DarwinJit.sys_icache_invalidate(r.base + aligned_off, csz)
         }
     }
 }
@@ -622,6 +635,10 @@ pub fn bionic_shim_slab_new() -> BionicShimSlab needs { PosixExec, WinExec, Darw
         if h_libm != 0u64 { host_libs.push(h_libm) }
         let h_pthread = CApiDynLib.dlopen_lit(c"libpthread.so.0", 1)
         if h_pthread != 0u64 { host_libs.push(h_pthread) }
+        let h_egl = CApiDynLib.dlopen_lit(c"libEGL.so.1", 1)
+        if h_egl != 0u64 { host_libs.push(h_egl) }
+        let h_gles = CApiDynLib.dlopen_lit(c"libGLESv2.so.2", 1)
+        if h_gles != 0u64 { host_libs.push(h_gles) }
         host_libs.push(0u64) // RTLD_DEFAULT on glibc = NULL
     } else if std.os.target() is .Windows {
         let k32_name = sym_c_bytes("kernel32.dll")
@@ -881,7 +898,12 @@ pub fn bionic_shim_slab_new() -> BionicShimSlab needs { PosixExec, WinExec, Darw
             exec_region_write_bytes(code, off_win_ms64_to_sysv_gate, gate)?
 
             // Pre-emit SysV->MS64 wrappers for common ucrtbase symbols (strict W^X, zero runtime RWX).
-            let wrap_names: Vec<str> = ["malloc", "calloc", "realloc", "free", "memcpy", "memmove", "memset", "memcmp", "strlen", "strcmp", "strncmp"]
+            let wrap_names: Vec<str> = [
+                "malloc", "calloc", "realloc", "free",
+                "memcpy", "memmove", "memset", "memcmp",
+                "strlen", "strcmp", "strncmp",
+                "atoi", "strtol", "strtoul", "strtod", "snprintf", "abort",
+            ]
             let w_cursor: u64 = 0x1000u64
             let wi: u64 = 0u64
             while wi < wrap_names.len() {
@@ -1043,7 +1065,7 @@ pub fn bionic_shim_slab_new() -> BionicShimSlab needs { PosixExec, WinExec, Darw
 
         // 5. stub_javavm_getenv(vm=x0, penv=x1, ver=x2)
         let a_env: Vec<u8> = Vec.new()
-        push_u32_le(mut a_env, 0xB40000E1u32) // cbz x1, +28 (7 insns)
+        push_u32_le(mut a_env, 0xB4000101u32) // cbz x1, +32 (8 insns -> .fail)
         emit_arm64_mov_imm64(mut a_env, 9u32, sb + OFF_JNIENV_STRUCT)
         push_u32_le(mut a_env, 0xF9000029u32) // str x9, [x1]
         push_u32_le(mut a_env, 0xD2800000u32) // mov x0, #0
@@ -1323,7 +1345,7 @@ pub fn shim_lookup_stub(slab: BionicShimSlab, sym: str) -> u64 {
         slab.stub_bionic_sf_ptr
     } else if sym == "__strlen_chk" {
         slab.stub_strlen_chk_fp
-    } else if sym == "__cxa_atexit" || sym == "__cxa_finalize" || sym == "__register_atfork" || sym == "android_set_abort_message" {
+    } else if sym == "__cxa_atexit" || sym == "__cxa_finalize" || sym == "__register_atfork" || sym == "android_set_abort_message" || sym == "__stack_chk_fail" {
         slab.stub_zero_fp
     } else {
         0u64

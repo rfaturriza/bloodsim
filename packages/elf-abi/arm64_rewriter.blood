@@ -43,20 +43,21 @@ pub fn arm64_scan_tpidr_el0(code: [u8]) -> Vec<(u64, u8)> {
 }
 
 // Rewrites `mrs xRt, tpidr_el0` into PC-relative `ldr xRt, [pc, #delta]` referencing the guest TLS literal slot.
+// `seg_off` is the byte offset of `code` relative to the image base (where `tls_literal_off` is anchored).
 // Fails safely (skips patch) if delta falls outside the +/-1 MiB literal load range.
-pub fn arm64_rewrite_tpidr_el0_bytes(mut code: Vec<u8>, tls_literal_off: u64) -> Arm64PatchReport {
+pub fn arm64_rewrite_tpidr_el0_segment(mut code: Vec<u8>, seg_off: u64, tls_literal_off: u64) -> Arm64PatchReport {
     let patched: Vec<u64> = Vec.new()
     let i: u64 = 0u64
     while i + 4u64 <= code.len() {
         let insn = a64_rd_u32(code, i)
         if (insn & 0xFFFFFFE0u32) == 0xD53BD040u32 {
             let rt = insn & 0x1Fu32
-            let delta_bytes = tls_literal_off.to_i64() - i.to_i64()
+            let delta_bytes = tls_literal_off.to_i64() - (seg_off + i).to_i64()
             if (delta_bytes % 4i64) == 0i64 && delta_bytes >= -1048576i64 && delta_bytes <= 1048572i64 {
                 let imm19 = ((delta_bytes / 4i64).to_u32() & 0x7FFFFu32) << 5u32
                 let ldr_lit = 0x58000000u32 | imm19 | rt
                 a64_wr_u32(mut code, i, ldr_lit)
-                patched.push(i)
+                patched.push(seg_off + i)
             }
         }
         i += 4u64
@@ -65,6 +66,10 @@ pub fn arm64_rewrite_tpidr_el0_bytes(mut code: Vec<u8>, tls_literal_off: u64) ->
         patched_offsets: patched,
         tls_slot_offset: tls_literal_off,
     }
+}
+
+pub fn arm64_rewrite_tpidr_el0_bytes(mut code: Vec<u8>, tls_literal_off: u64) -> Arm64PatchReport {
+    arm64_rewrite_tpidr_el0_segment(mut code, 0u64, tls_literal_off)
 }
 
 // Emits a generalized AAPCS64 register-to-stack variadic trampoline for macOS Apple Silicon.
