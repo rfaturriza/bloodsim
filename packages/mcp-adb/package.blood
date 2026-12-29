@@ -1,6 +1,7 @@
 Package {
     name: "mcp_adb"
-    caps: [.Clock, .Fs, .Random, .Stdio]
+    caps: [.Clock, .Fs, .Net, .Random, .Stdio]
+    test_caps: [.Scheduler]
     deps: [
         Dep { name: "vm_core", source: .Path { path: "../vm-core" } },
         Dep { name: "render_pipeline", source: .Path { path: "../render-pipeline" } },

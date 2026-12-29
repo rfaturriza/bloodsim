@@ -73,6 +73,12 @@ pub struct SimSession {
     pub focused_node_id: u32,
     pub ui_revision: u64,
     pub vm_mode_b: bool,
+    pub mode_b_reason: str,
+    pub installed_packages: Vec<str>,
+    pub rn_bundle_text: str,
+    pub native_libs_loaded: Vec<str>,
+    pub tier2_execs: u64,
+    pub tier2_cache_hits: u64,
     pub aot_cache_hits: u64,
     pub aot_cache_hit: bool,
     pub aot_verified_methods: u64,
@@ -155,6 +161,12 @@ pub fn open_session(package_name: str, initial_wall_ns: u64) -> SimSession needs
         focused_node_id: 0u32,
         ui_revision: 1u64,
         vm_mode_b: false,
+        mode_b_reason: "",
+        installed_packages: [package_name.clone()],
+        rn_bundle_text: "",
+        native_libs_loaded: Vec.new(),
+        tier2_execs: 0u64,
+        tier2_cache_hits: 0u64,
         aot_cache_hits: 0u64,
         aot_cache_hit: false,
         aot_verified_methods: 0u64,
@@ -175,6 +187,35 @@ pub fn session_load_apk(mut s: SimSession, apk: vm_core.ApkArchive) fails { Arsc
     vm_core.vm_load_apk(mut s.vm, apk, 1u8)
     if apk.arsc_bytes.len() > 0u64 {
         s.arsc = Option.Some(parse_arsc(apk.arsc_bytes)?)
+    }
+}
+
+pub fn session_load_apk_with_assets(
+    mut s: SimSession,
+    apk: vm_core.ApkArchive,
+    raw_apk_bytes: [u8],
+) fails { ArscError, vm_core.ApkError } {
+    session_load_apk(mut s, apk)?
+    match vm_core.apk_read_asset(raw_apk_bytes, "assets/index.android.bundle")? {
+        .Some(b) => {
+            s.rn_bundle_text = std.text.from_utf8_lossy(b)
+        },
+        .None => {},
+    }
+}
+
+pub fn session_escalate_mode_b(mut s: SimSession, reason: str) {
+    if !s.vm_mode_b {
+        s.vm_mode_b = true
+        s.mode_b_reason = reason.clone()
+        let _ = vm_core.vm_escalate_mode_b(mut s.vm, reason)
+        s.cp_meta.clear()
+        s.logs.push(LogEntry {
+            level: "W",
+            tag: "BloodSimVM",
+            message: "Mode A -> Mode B escalated: ${reason}",
+            uptime_ms: s.vm.scheduler.clock.uptime_ns / vm_core.NS_PER_MS,
+        })
     }
 }
 
@@ -722,6 +763,69 @@ fn handle_native_call(
                 k += 1u64
             }
             return vm_core.Val.Int(0)
+        }
+        if method_name == "loadLibrary" && args.len() >= 1u64 {
+            let lib = vm_core.get_string(s.vm.heap, vm_core.val_as_ref(args[0]))
+            s.native_libs_loaded.push(lib.clone())
+            s.logs.push(LogEntry {
+                level: "I",
+                tag: "NativeLoader",
+                message: "loadLibrary(${lib})",
+                uptime_ms: s.vm.scheduler.clock.uptime_ns / vm_core.NS_PER_MS,
+            })
+            return vm_core.Val.Int(0)
+        }
+    }
+
+    // ---------- com.facebook.hermes.reactexecutor.HermesExecutor ----------
+    if class_name == "Lcom/facebook/hermes/reactexecutor/HermesExecutor;" {
+        if method_name == "evalBundle" {
+            let bundle = s.rn_bundle_text.clone()
+            let cur: Vec<u8> = Vec.new()
+            let i: u64 = 0u64
+            let y: i32 = 80
+            while i <= bundle.len() {
+                let is_end = i == bundle.len()
+                let ch = if is_end { 10u8 } else { bundle.byte(i) }
+                if ch == 10u8 || ch == 13u8 || ch == 59u8 {
+                    if cur.len() > 0u64 {
+                        let line = std.text.from_utf8_lossy(cur)
+                        cur = Vec.new()
+                        if line.len() > 12u64 && line.byte(0u64) == 114u8 && line.byte(6u64) == 84u8 { // renderText(...)
+                            let txt_v: Vec<u8> = Vec.new()
+                            let k: u64 = 11u64
+                            while k < line.len() && line.byte(k) != 41u8 {
+                                let b = line.byte(k)
+                                if b != 39u8 && b != 34u8 { txt_v.push(b) }
+                                k += 1u64
+                            }
+                            let wid = top_window_id(s.windows)
+                            let nid = session_add_compose_node_in_window(mut s, wid, "text", std.text.from_utf8_lossy(txt_v), "rn_text", 16, y, 344, y + 36, false)
+                            let vi = s.views.len() - 1u64
+                            if nid > 0u32 { s.views[vi].source = "react_native" }
+                            y += 46
+                        } else if line.len() > 14u64 && line.byte(0u64) == 114u8 && line.byte(6u64) == 66u8 { // renderButton(...)
+                            let txt_v: Vec<u8> = Vec.new()
+                            let k: u64 = 13u64
+                            while k < line.len() && line.byte(k) != 41u8 {
+                                let b = line.byte(k)
+                                if b != 39u8 && b != 34u8 { txt_v.push(b) }
+                                k += 1u64
+                            }
+                            let wid = top_window_id(s.windows)
+                            let nid = session_add_compose_node_in_window(mut s, wid, "button", std.text.from_utf8_lossy(txt_v), "rn_button", 16, y, 344, y + 44, true)
+                            let vi = s.views.len() - 1u64
+                            if nid > 0u32 { s.views[vi].source = "react_native" }
+                            y += 54
+                        }
+                    }
+                } else {
+                    cur.push(ch)
+                }
+                i += 1u64
+            }
+            session_sync_display_list(mut s, Option.None)
+            return vm_core.Val.Int(bundle.len().to_i32())
         }
     }
 

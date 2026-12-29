@@ -1,12 +1,15 @@
 // Snapshotable R8-proof network/socket mock layer (`SimNet`) backing `libcore.io.Linux`.
-// Intercepts below OkHttp/Retrofit at the socket boundary and returns deterministic RTTs
-// so `bridge.blood` advances `VirtualClock` reproducibly in Mode A.
+// Supports Offline, Replay, RecordHar, ReplayHar, Live modes, HAR 1.2 export/load,
+// and deterministic latency/loss fault injection aligned with Mode A CoW checkpoints.
 namespace aosp_bridge
 
 @derive(Eq, Show, Copy)
 pub enum NetMode {
     Offline,
     Replay,
+    RecordHar,
+    ReplayHar,
+    Live,
 }
 
 pub struct NetFixture {
@@ -16,6 +19,17 @@ pub struct NetFixture {
     pub response: str,
     pub rtt_ms: u64,
     pub fail_err: i32,
+}
+
+pub struct HarEntry {
+    pub method: str,
+    pub url: str,
+    pub host: str,
+    pub port: i32,
+    pub req_body: str,
+    pub status: i32,
+    pub resp_body: str,
+    pub rtt_ms: u64,
 }
 
 pub struct NetSocket {
@@ -32,6 +46,9 @@ pub struct SimNetSnapshot {
     pub sockets: Vec<NetSocket>,
     pub next_fd: i32,
     pub req_count: u64,
+    pub extra_latency_ms: u64,
+    pub loss_every_n: u32,
+    pub har_log_len: u64,
 }
 
 pub struct SimNet {
@@ -40,6 +57,9 @@ pub struct SimNet {
     pub sockets: Vec<NetSocket>,
     pub next_fd: i32,
     pub req_count: u64,
+    pub extra_latency_ms: u64,
+    pub loss_every_n: u32,
+    pub har_log: Vec<HarEntry>,
     pub snapshots: Vec<SimNetSnapshot>,
 }
 
@@ -50,6 +70,9 @@ pub fn new_sim_net(mode: NetMode) -> SimNet {
         sockets: Vec.new(),
         next_fd: 100,
         req_count: 0u64,
+        extra_latency_ms: 0u64,
+        loss_every_n: 0u32,
+        har_log: Vec.new(),
         snapshots: Vec.new(),
     }
 }
@@ -104,7 +127,7 @@ pub fn simnet_socket(mut net: SimNet) -> i32 {
 pub fn simnet_connect(mut net: SimNet, fd: i32, host: str, port: i32) -> i32 {
     match net.mode {
         .Offline => return -101, // ENETUNREACH
-        .Replay => {},
+        _ => {},
     }
     let i: u64 = 0u64
     while i < net.sockets.len() {
@@ -123,7 +146,7 @@ pub fn simnet_connect(mut net: SimNet, fd: i32, host: str, port: i32) -> i32 {
 pub fn simnet_send(mut net: SimNet, fd: i32, req: str) -> (i32, u64) {
     match net.mode {
         .Offline => return (-101, 0u64),
-        .Replay => {},
+        _ => {},
     }
     let slot: Option<u64> = Option.None
     let i: u64 = 0u64
@@ -143,16 +166,33 @@ pub fn simnet_send(mut net: SimNet, fd: i32, req: str) -> (i32, u64) {
     while k < net.fixtures.len() {
         let fx = net.fixtures[k]
         if fx.host == host && fx.port == port && str_starts_with(req, fx.req_prefix) {
-            net.req_count += 1u64
+            let next_cnt = net.req_count + 1u64
+            net.req_count = next_cnt
+            let rtt = fx.rtt_ms + net.extra_latency_ms
+            if net.loss_every_n > 0u32 && (next_cnt % net.loss_every_n.to_u64()) == 0u64 {
+                return (-110, rtt) // ETIMEDOUT simulated packet loss
+            }
             if fx.fail_err != 0 {
-                return (fx.fail_err, fx.rtt_ms)
+                return (fx.fail_err, rtt)
             }
             net.sockets[sidx].recv_buf = fx.response.clone()
-            return (req.len().to_i32(), fx.rtt_ms)
+            if net.mode == NetMode.RecordHar {
+                net.har_log.push(HarEntry {
+                    method: "GET",
+                    url: "https://${host}:${port}/",
+                    host: host.clone(),
+                    port: port,
+                    req_body: req.clone(),
+                    status: 200,
+                    resp_body: fx.response.clone(),
+                    rtt_ms: rtt,
+                })
+            }
+            return (req.len().to_i32(), rtt)
         }
         k += 1u64
     }
-    (-111, 0u64) // ECONNREFUSED when no fixture matches
+    (-111, net.extra_latency_ms) // ECONNREFUSED when no fixture matches
 }
 
 pub fn simnet_recv(mut net: SimNet, fd: i32) -> str {
@@ -180,6 +220,83 @@ pub fn simnet_close(mut net: SimNet, fd: i32) -> i32 {
     -9
 }
 
+fn json_escape_into(mut out: std.bytes.Bytes, s: str) {
+    let i: u64 = 0u64
+    while i < s.len() {
+        let ch = s.byte(i)
+        if ch == 34u8 { out.push_str("\\\"") }
+        else if ch == 92u8 { out.push_str("\\\\") }
+        else if ch == 10u8 { out.push_str("\\n") }
+        else if ch == 13u8 { out.push_str("\\r") }
+        else { out.push_byte(ch) }
+        i += 1u64
+    }
+}
+
+pub fn simnet_export_har_json(net: SimNet) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"log\":{\"version\":\"1.2\",\"creator\":{\"name\":\"bloodsim\",\"version\":\"0.3.0\"},\"entries\":[")
+    let i: u64 = 0u64
+    while i < net.har_log.len() {
+        if i > 0u64 { out.push_str(",") }
+        let e = net.har_log[i]
+        out.push_str("{\"host\":\"")
+        json_escape_into(mut out, e.host)
+        out.push_str("\",\"port\":")
+        out.push_i64(e.port.to_i64())
+        out.push_str(",\"req_prefix\":\"")
+        json_escape_into(mut out, e.req_body)
+        out.push_str("\",\"request\":{\"method\":\"")
+        json_escape_into(mut out, e.method)
+        out.push_str("\",\"url\":\"")
+        json_escape_into(mut out, e.url)
+        out.push_str("\"},\"response\":{\"status\":")
+        out.push_i64(e.status.to_i64())
+        out.push_str(",\"content\":{\"text\":\"")
+        json_escape_into(mut out, e.resp_body)
+        out.push_str("\"}},\"time\":")
+        out.push_i64(e.rtt_ms.to_i64())
+        out.push_str("}")
+        i += 1u64
+    }
+    out.push_str("]}}")
+    out.into_str_lossy()
+}
+
+pub fn simnet_load_har_json(mut net: SimNet, raw: str) -> u64 {
+    let loaded: u64 = 0u64
+    try {
+        let root = std.json.Cursor.new(std.bytes.of_str(raw))
+        let log_cur = root.field("log")?
+        let entries_cur = log_cur.field("entries")?
+        let done = false
+        while !done {
+            match entries_cur.next_elem()? {
+                .Some(ec) => {
+                    let host = try { ec.field("host")?.as_str()? } catch { _ => "localhost" }
+                    let port = try { ec.field("port")?.as_i64()?.to_i32() } catch { _ => 443 }
+                    let req_prefix = try { ec.field("req_prefix")?.as_str()? } catch { _ => "GET" }
+                    let rtt_ms = try { ec.field("time")?.as_u64()? } catch { _ => 1u64 }
+                    let resp_body = try {
+                        ec.field("response")?.field("content")?.field("text")?.as_str()?
+                    } catch {
+                        _ => ""
+                    }
+                    simnet_register_fixture(mut net, host, port, req_prefix, resp_body, rtt_ms, 0)
+                    loaded += 1u64
+                },
+                .None => { done = true },
+            }
+        }
+    } catch {
+        _ => {}
+    }
+    if loaded > 0u64 {
+        net.mode = NetMode.ReplayHar
+    }
+    loaded
+}
+
 fn clone_sockets(src: [NetSocket]) -> Vec<NetSocket> {
     let out: Vec<NetSocket> = Vec.with_capacity(src.len())
     let i: u64 = 0u64
@@ -204,6 +321,9 @@ pub fn simnet_checkpoint(mut net: SimNet, cp_id: u32) {
         sockets: copy,
         next_fd: net.next_fd,
         req_count: net.req_count,
+        extra_latency_ms: net.extra_latency_ms,
+        loss_every_n: net.loss_every_n,
+        har_log_len: net.har_log.len(),
     })
 }
 
@@ -214,6 +334,12 @@ pub fn simnet_rewind(mut net: SimNet, cp_id: u32) {
             net.sockets = clone_sockets(net.snapshots[i].sockets)
             net.next_fd = net.snapshots[i].next_fd
             net.req_count = net.snapshots[i].req_count
+            net.extra_latency_ms = net.snapshots[i].extra_latency_ms
+            net.loss_every_n = net.snapshots[i].loss_every_n
+            let hlen = net.snapshots[i].har_log_len
+            while net.har_log.len() > hlen {
+                try { let _ = net.har_log.pop()? } catch { std.NotFound => {} }
+            }
             while net.snapshots.len() > i + 1u64 {
                 try { let _ = net.snapshots.pop()? } catch { std.NotFound => {} }
             }
@@ -241,6 +367,15 @@ pub fn simnet_digest(net: SimNet) -> u64 {
             }
         }
         i += 1u64
+    }
+    if net.extra_latency_ms > 0u64 {
+        hash = (hash ^ net.extra_latency_ms) * prime
+    }
+    if net.loss_every_n > 0u32 {
+        hash = (hash ^ net.loss_every_n.to_u64()) * prime
+    }
+    if net.har_log.len() > 0u64 {
+        hash = (hash ^ net.har_log.len()) * prime
     }
     hash
 }

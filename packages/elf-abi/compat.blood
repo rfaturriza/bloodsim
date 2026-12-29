@@ -1,0 +1,239 @@
+// APK Host-ABI compatibility scanner powering `bloodsim compat <apk> --json` (`packages/elf-abi`).
+// Pure Blood, zero FFI, zero std.Unsafe.
+namespace elf_abi
+
+pub struct NativeLibCompat {
+    pub path: str,
+    pub abi: str,
+    pub machine: u16,
+    pub align_bytes: u64,
+    pub page_16k_ok: bool,
+    pub matches_host_abi: bool,
+    pub dt_needed: Vec<str>,
+    pub unresolved_symbols: Vec<str>,
+    pub imports_pthread_create: bool,
+    pub exports_jni_onload: bool,
+}
+
+pub struct CompatReport {
+    pub apk_path: str,
+    pub host_os: str,
+    pub host_abi: str,
+    pub dex_count: u64,
+    pub has_rn_bundle: bool,
+    pub libs: Vec<NativeLibCompat>,
+    pub predicted_mode: str,
+    pub compatible: bool,
+    pub warnings: Vec<str>,
+}
+
+pub fn host_expected_android_abi() -> str {
+    if std.os.host_cpu() is .Aarch64 { "arm64-v8a" } else { "x86_64" }
+}
+
+pub fn host_os_name() -> str {
+    match std.os.target() {
+        .Linux => "linux",
+        .MacOs => "macos",
+        .Windows => "windows",
+        .Wasm => "wasm",
+    }
+}
+
+fn abi_from_lib_path(path: str) -> str {
+    // "lib/<abi>/<file>.so"
+    let out: Vec<u8> = Vec.new()
+    let i: u64 = 4u64
+    while i < path.len() {
+        let ch = path.byte(i)
+        if ch == 47u8 { break }
+        out.push(ch)
+        i += 1u64
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+fn is_lib_in_list(list: [str], name: str) -> bool {
+    let i: u64 = 0u64
+    while i < list.len() {
+        if list[i] == name { return true }
+        i += 1u64
+    }
+    false
+}
+
+pub fn analyze_apk_compat(apk_path: str, apk_bytes: [u8]) -> CompatReport fails { vm_core.ApkError } {
+    let apk = vm_core.load_apk(apk_bytes)?
+    let raw_libs = vm_core.apk_extract_native_libs(apk_bytes)?
+    let has_rn = vm_core.apk_read_asset(apk_bytes, "assets/index.android.bundle")? is .Some(_)
+    let host_abi = host_expected_android_abi()
+
+    let sonames_in_apk: Vec<str> = Vec.new()
+    let i: u64 = 0u64
+    while i < raw_libs.len() {
+        let p = raw_libs[i].path
+        let last_slash: u64 = 0u64
+        let k: u64 = 0u64
+        while k < p.len() {
+            if p.byte(k) == 47u8 { last_slash = k + 1u64 }
+            k += 1u64
+        }
+        let base_bytes: Vec<u8> = Vec.new()
+        k = last_slash
+        while k < p.len() {
+            base_bytes.push(p.byte(k))
+            k += 1u64
+        }
+        sonames_in_apk.push(std.text.from_utf8_lossy(base_bytes))
+        i += 1u64
+    }
+
+    let libs_out: Vec<NativeLibCompat> = Vec.new()
+    let warnings: Vec<str> = Vec.new()
+    let any_pthread = false
+    let any_host_match = false
+    let any_mismatch_only = raw_libs.len() > 0u64
+
+    i = 0u64
+    while i < raw_libs.len() {
+        let entry = raw_libs[i]
+        let abi = abi_from_lib_path(entry.path)
+        let matches = abi == host_abi
+        if matches {
+            any_host_match = true
+            any_mismatch_only = false
+        }
+        match try { Option.Some(parse_elf64_image(entry.bytes)?) } catch { _ => Option<Elf64Image>.None } {
+            .Some(img) => {
+                let align_ok = img.min_load_align >= 16384u64
+                if !align_ok && std.os.target() is .MacOs && matches {
+                    warnings.push("${entry.path}: 4KB PT_LOAD alignment may fail on Apple Silicon 16KB pages")
+                }
+                let unresolved: Vec<str> = Vec.new()
+                let imports_pt = false
+                let exports_jni = false
+                let s: u64 = 0u64
+                while s < img.symbols.len() {
+                    let sym = img.symbols[s]
+                    let bind = sym.st_info >> 4u8
+                    if sym.st_shndx == SHN_UNDEF && sym.name.len() > 0u64 {
+                        if sym.name == "pthread_create" {
+                            imports_pt = true
+                            any_pthread = true
+                        }
+                        if !is_supported_bionic_symbol(sym.name) && bind != STB_LOCAL {
+                            unresolved.push(sym.name.clone())
+                        }
+                    } else if sym.st_shndx != SHN_UNDEF && sym.name == "JNI_OnLoad" {
+                        exports_jni = true
+                    }
+                    s += 1u64
+                }
+                let d: u64 = 0u64
+                while d < img.dt_needed.len() {
+                    let need = img.dt_needed[d]
+                    if !is_intercepted_ndk_soname(need) && !is_lib_in_list(sonames_in_apk, need) {
+                        warnings.push("${entry.path}: external DT_NEEDED ${need}")
+                    }
+                    d += 1u64
+                }
+                libs_out.push(NativeLibCompat {
+                    path: entry.path.clone(),
+                    abi: abi,
+                    machine: img.header.e_machine,
+                    align_bytes: img.min_load_align,
+                    page_16k_ok: align_ok,
+                    matches_host_abi: matches,
+                    dt_needed: img.dt_needed,
+                    unresolved_symbols: unresolved,
+                    imports_pthread_create: imports_pt,
+                    exports_jni_onload: exports_jni,
+                })
+            },
+            .None => {
+                warnings.push("${entry.path}: non-ELF64 or truncated binary")
+            },
+        }
+        i += 1u64
+    }
+
+    if raw_libs.len() > 0u64 && !any_host_match {
+        warnings.push("No native .so matches host ABI ${host_abi}")
+    }
+    let predicted_mode = if any_pthread { "ModeB_MultiThread" } else { "ModeA_Deterministic" }
+    let compatible = !any_mismatch_only
+    CompatReport {
+        apk_path: apk_path.clone(),
+        host_os: host_os_name(),
+        host_abi: host_abi,
+        dex_count: apk.dex_files.len(),
+        has_rn_bundle: has_rn,
+        libs: libs_out,
+        predicted_mode: predicted_mode,
+        compatible: compatible,
+        warnings: warnings,
+    }
+}
+
+fn push_json_str_vec(mut out: std.bytes.Bytes, items: [str]) {
+    out.push_str("[")
+    let i: u64 = 0u64
+    while i < items.len() {
+        if i > 0u64 { out.push_str(",") }
+        out.push_str("\"")
+        out.push_str(items[i])
+        out.push_str("\"")
+        i += 1u64
+    }
+    out.push_str("]")
+}
+
+pub fn compat_report_json(r: CompatReport) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"apk_path\":\"")
+    out.push_str(r.apk_path)
+    out.push_str("\",\"host_os\":\"")
+    out.push_str(r.host_os)
+    out.push_str("\",\"host_abi\":\"")
+    out.push_str(r.host_abi)
+    out.push_str("\",\"dex_count\":")
+    out.push_i64(r.dex_count.to_i64())
+    out.push_str(",\"has_rn_bundle\":")
+    out.push_str(if r.has_rn_bundle { "true" } else { "false" })
+    out.push_str(",\"predicted_mode\":\"")
+    out.push_str(r.predicted_mode)
+    out.push_str("\",\"compatible\":")
+    out.push_str(if r.compatible { "true" } else { "false" })
+    out.push_str(",\"libs\":[")
+    let i: u64 = 0u64
+    while i < r.libs.len() {
+        if i > 0u64 { out.push_str(",") }
+        let l = r.libs[i]
+        out.push_str("{\"path\":\"")
+        out.push_str(l.path)
+        out.push_str("\",\"abi\":\"")
+        out.push_str(l.abi)
+        out.push_str("\",\"machine\":")
+        out.push_i64(l.machine.to_i64())
+        out.push_str(",\"align_bytes\":")
+        out.push_i64(l.align_bytes.to_i64())
+        out.push_str(",\"page_16k_ok\":")
+        out.push_str(if l.page_16k_ok { "true" } else { "false" })
+        out.push_str(",\"matches_host_abi\":")
+        out.push_str(if l.matches_host_abi { "true" } else { "false" })
+        out.push_str(",\"imports_pthread_create\":")
+        out.push_str(if l.imports_pthread_create { "true" } else { "false" })
+        out.push_str(",\"exports_jni_onload\":")
+        out.push_str(if l.exports_jni_onload { "true" } else { "false" })
+        out.push_str(",\"dt_needed\":")
+        push_json_str_vec(mut out, l.dt_needed)
+        out.push_str(",\"unresolved_symbols\":")
+        push_json_str_vec(mut out, l.unresolved_symbols)
+        out.push_str("}")
+        i += 1u64
+    }
+    out.push_str("],\"warnings\":")
+    push_json_str_vec(mut out, r.warnings)
+    out.push_str("}")
+    out.into_str_lossy()
+}

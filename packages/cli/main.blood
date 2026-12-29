@@ -245,11 +245,13 @@ fn open_controller_for_apk(path: str, cache_dir: str) -> mcp_adb.McpController n
         if cache_dir.len() > 0u64 {
             let _ = aosp_bridge.session_load_cached_framework(mut s, cache_dir)?
         }
-        aosp_bridge.session_load_apk(mut s, apk)?
+        aosp_bridge.session_load_apk_with_assets(mut s, apk, raw)?
         if vm_core.vm_find_class_id(s.vm, "LComposeShopApp;") is .Some(_) {
             let _ = aosp_bridge.session_invoke(mut s, "LComposeShopApp;", "boot", "V", [])?
         } else if vm_core.vm_find_class_id(s.vm, "LComposeUiTestSuite;") is .Some(_) {
             let _ = aosp_bridge.session_invoke(mut s, "LComposeUiTestSuite;", "boot", "V", [])?
+        } else if vm_core.vm_find_class_id(s.vm, "LReactNativeApp;") is .Some(_) {
+            let _ = aosp_bridge.session_invoke(mut s, "LReactNativeApp;", "boot", "V", [])?
         }
         aosp_bridge.session_sync_display_list(mut s, Option.None)
     } catch {
@@ -498,14 +500,465 @@ fn cmd_render_probe() -> u8 needs { std.sys.Env, std.sys.Stdio, ffi_external.CAp
     0u8
 }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError, zip.Error, vm_core.ApkError, vm_core.DexError, vm_core.VmError, aosp_bridge.ArscError, aosp_bridge.SetupError, bsqlite.Error, mcp.Error } {
+fn parse_u64_str(s: str, fallback: u64) -> u64 {
+    if s.len() == 0u64 { return fallback }
+    let acc: u64 = 0u64
+    let i: u64 = 0u64
+    while i < s.len() {
+        let ch = s.byte(i)
+        if ch < 48u8 || ch > 57u8 { return fallback }
+        acc = acc * 10u64 + (ch - 48u8).to_u64()
+        i += 1u64
+    }
+    acc
+}
+
+fn lib_basename(path: str) -> str {
+    let last_slash: u64 = 0u64
+    let k: u64 = 0u64
+    while k < path.len() {
+        if path.byte(k) == 47u8 { last_slash = k + 1u64 }
+        k += 1u64
+    }
+    let out: Vec<u8> = Vec.new()
+    k = last_slash
+    while k < path.len() {
+        out.push(path.byte(k))
+        k += 1u64
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+fn str_in_vec(list: [str], item: str) -> bool {
+    let i: u64 = 0u64
+    while i < list.len() {
+        if list[i] == item { return true }
+        i += 1u64
+    }
+    false
+}
+
+fn load_apk_native_into_session(
+    mut s: aosp_bridge.SimSession,
+    raw_bytes: [u8],
+    run_entry: bool,
+) -> (u64, u64, i32, i64, u64, bool) needs { ffi_external.PosixExec, ffi_external.WinExec, ffi_external.DarwinJit, ffi_external.CApiDynLib } fails { vm_core.ApkError, elf_abi.ElfLoadError } {
+    if std.os.target() is .Windows {
+        return (0u64, 0u64, 0, 0i64, 0u64, false)
+    }
+    let host_abi = elf_abi.host_expected_android_abi()
+    let prefix = "lib/${host_abi}/"
+    let all_libs = vm_core.apk_extract_native_libs(raw_bytes)?
+    let matched: Vec<vm_core.ApkRawEntry> = Vec.new()
+    let i: u64 = 0u64
+    while i < all_libs.len() {
+        let p = all_libs[i].path
+        if p.len() > prefix.len() {
+            let ok = true
+            let k: u64 = 0u64
+            while k < prefix.len() {
+                if p.byte(k) != prefix.byte(k) { ok = false; break }
+                k += 1u64
+            }
+            if ok { matched.push(all_libs[i].clone()) }
+        }
+        i += 1u64
+    }
+    if matched.len() == 0u64 {
+        return (0u64, 0u64, 0, 0i64, 0u64, false)
+    }
+
+    let reg = elf_abi.elf_registry_new()?
+    defer { elf_abi.elf_registry_free(move reg) }
+
+    // Topological DT_NEEDED ordering across APK-bundled .so files
+    let done: Vec<bool> = Vec.with_capacity(matched.len())
+    let names: Vec<str> = Vec.with_capacity(matched.len())
+    i = 0u64
+    while i < matched.len() {
+        done.push(false)
+        names.push(lib_basename(matched[i].path))
+        i += 1u64
+    }
+    let loaded_names: Vec<str> = Vec.new()
+    let jni_ver: i32 = 0
+    let remaining = matched.len()
+    let guard: u64 = 0u64
+    while remaining > 0u64 && guard < matched.len() + 2u64 {
+        let progressed = false
+        i = 0u64
+        while i < matched.len() {
+            if !done[i] {
+                let deps_ok = true
+                match try { Option.Some(elf_abi.parse_elf64_image(matched[i].bytes)?) } catch { _ => Option<elf_abi.Elf64Image>.None } {
+                    .Some(img) => {
+                        let d: u64 = 0u64
+                        while d < img.dt_needed.len() {
+                            let need = img.dt_needed[d]
+                            if str_in_vec(names, need) && !str_in_vec(loaded_names, need) {
+                                deps_ok = false
+                            }
+                            d += 1u64
+                        }
+                    },
+                    .None => {},
+                }
+                if deps_ok || guard == matched.len() + 1u64 {
+                    let lib_idx = elf_abi.elf_registry_load(mut reg, names[i], matched[i].bytes)?
+                    if reg.libs[lib_idx].jni_onload_version != 0 {
+                        jni_ver = reg.libs[lib_idx].jni_onload_version
+                    }
+                    let sname = reg.libs[lib_idx].soname.clone()
+                    loaded_names.push(names[i].clone())
+                    s.native_libs_loaded.push(sname)
+                    done[i] = true
+                    remaining -= 1u64
+                    progressed = true
+                }
+            }
+            i += 1u64
+        }
+        if !progressed { guard += 1u64 } else { guard = 0u64 }
+    }
+
+    let native_res: i64 = 0i64
+    if run_entry {
+        match elf_abi.elf_registry_call_i64_3(mut reg, "nativeMeasurePath", 3i64, 4i64, 0i64) {
+            .Some(v) => { native_res = v },
+            .None => {},
+        }
+        match elf_abi.elf_registry_call_i64_3(mut reg, "nativeEvalBundle", 0i64, 0i64, 0i64) {
+            .Some(v) => { native_res = v },
+            .None => {},
+        }
+    }
+    let pt_cnt = ffi_external.shim_pthread_create_count(reg.shim)
+    let escalated = reg.mode_b_triggered || pt_cnt > 0u64
+    if escalated {
+        aosp_bridge.session_escalate_mode_b(mut s, "native .so called pthread_create")
+    }
+    (reg.libs.len(), reg.total_relocations, jni_ver, native_res, pt_cnt, escalated)
+}
+
+fn cmd_compat(path: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, vm_core.ApkError } {
+    let raw = std.sys.Fs.read_regular_bounded(path, 256u64 * 1024u64 * 1024u64)?.into_vec()
+    let rep = elf_abi.analyze_apk_compat(path, raw)?
+    if has_flag("--json") {
+        std.sys.Stdio.write_out("${elf_abi.compat_report_json(rep)}\n")?
+    } else {
+        std.sys.Stdio.write_out(
+            "compat ${path}: host=${rep.host_os}/${rep.host_abi} dex=${rep.dex_count} libs=${rep.libs.len()} rn_bundle=${if rep.has_rn_bundle { "true" } else { "false" }} predicted_mode=${rep.predicted_mode} compatible=${if rep.compatible { "true" } else { "false" }} warnings=${rep.warnings.len()}\n",
+        )?
+    }
+    0u8
+}
+
+fn cmd_elf_verify(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, ffi_external.PosixExec, ffi_external.WinExec, ffi_external.DarwinJit, ffi_external.CApiDynLib } fails { std.sys.IoError, vm_core.ApkError, vm_core.DexError, vm_core.VmError, aosp_bridge.ArscError, aosp_bridge.SetupError, bsqlite.Error, elf_abi.ElfLoadError } {
+    let raw = std.sys.Fs.read_regular_bounded(path, 256u64 * 1024u64 * 1024u64)?.into_vec()
+    let apk = vm_core.load_apk(raw)?
+    let s = aosp_bridge.open_session(path, 1700000000000000000u64)?
+    defer { aosp_bridge.close_session(move s) }
+    aosp_bridge.session_load_apk_with_assets(mut s, apk, raw)?
+    let (libs_n, relocs, jni_ver, nat_res, pt_cnt, escalated) = load_apk_native_into_session(mut s, raw, true)?
+    let vm_mode = if s.vm_mode_b { "ModeB_MultiThread" } else { "ModeA_Deterministic" }
+    std.sys.Stdio.write_out(
+        "{\"status\":\"ok\",\"libs_loaded\":${libs_n},\"relocations\":${relocs},\"jni_onload_version\":${jni_ver},\"native_result\":${nat_res},\"pthread_create_count\":${pt_cnt},\"escalated\":${if escalated { "true" } else { "false" }},\"vm_mode\":\"${vm_mode}\",\"rn_bundle_bytes\":${s.rn_bundle_text.len()}}\n",
+    )?
+    0u8
+}
+
+fn build_tier2_sum_dex() -> (Vec<u8>, vm_core.DexCodeItem, u32) {
+    let b = vm_core.new_dex_builder()
+    let c_hot = vm_core.db_add_type(mut b, "LHotBench;")
+    let m_sum = vm_core.db_add_method(mut b, "LHotBench;", "II", "sumLoop")
+    let sum_insns: Vec<u16> = [
+        0x0012u16,            // const/4 v0, 0
+        0x1112u16,            // const/4 v1, 1
+        0x3136u16, 0x0006u16, // if-gt v1, v3, +6 (done)
+        0x10B0u16,            // add-int/2addr v0, v1
+        0x01D8u16, 0x0101u16, // add-int/lit8 v1, v1, 1
+        0xFB28u16,            // goto -5
+        0x000Fu16,            // return v0
+    ]
+    let ci = vm_core.DexCodeItem {
+        registers_size: 4u16,
+        ins_size: 1u16,
+        outs_size: 0u16,
+        insns: sum_insns.clone(),
+        tries: Vec.new(),
+        handlers: Vec.new(),
+    }
+    b.classes.push(vm_core.BuildClass {
+        class_idx: c_hot,
+        access_flags: 1u32,
+        superclass_idx: vm_core.NO_INDEX,
+        interfaces: Vec.new(),
+        static_fields: Vec.new(),
+        instance_fields: Vec.new(),
+        direct_methods: [vm_core.BuildEncodedMethod {
+            method_idx: m_sum,
+            access_flags: vm_core.ACC_STATIC,
+            registers_size: 4u16,
+            ins_size: 1u16,
+            outs_size: 0u16,
+            insns: sum_insns,
+            try_start: 0u32,
+            try_count: 0u16,
+            catch_all_addr: Option.None,
+        }],
+        virtual_methods: Vec.new(),
+    })
+    (vm_core.db_build(b), ci, m_sum)
+}
+
+fn cmd_bench_tier2(cache_dir: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, ffi_external.PosixExec, ffi_external.WinExec, ffi_external.DarwinJit } fails { std.sys.IoError, vm_core.DexError, vm_core.VmError, ffi_external.ExecMemError } {
+    let iters = parse_u64_str(find_flag_value("--iters"), 10000u64)
+    let (dex_bytes, code_item, midx) = build_tier2_sum_dex()
+    let dex = vm_core.parse_dex(dex_bytes)?
+    let vm = vm_core.new_vm(1700000000000000000u64)
+    vm_core.vm_load_dex(mut vm, dex)
+
+    let t0_start = std.perf.now_ns()
+    vm_core.vm_prepare_call(mut vm, "LHotBench;", "sumLoop", "II", [vm_core.Val.Int(iters.to_i32())])?
+    let t0_res: i64 = match vm_core.vm_step(mut vm)? {
+        .Returned(v) => vm_core.val_as_int(v).to_i64(),
+        _ => -1i64,
+    }
+    let t0_us = (std.perf.now_ns() - t0_start) / 1000u64
+
+    let arch = vm_core.tier2_host_arch()
+    let dex_sha = aosp_bridge.sha256_hex(dex_bytes)
+    let key = aosp_bridge.tier2_cache_key(dex_sha, midx, arch)
+    let cache_hit = false
+    let code: Vec<u8> = Vec.new()
+    if cache_dir.len() > 0u64 {
+        match aosp_bridge.tier2_cache_load(cache_dir, key) {
+            .Some(raw) => {
+                match vm_core.tier2_decode_artifact(raw, arch, midx) {
+                    .Some(decoded) => {
+                        code = decoded
+                        cache_hit = true
+                    },
+                    .None => {},
+                }
+            },
+            .None => {},
+        }
+    }
+    if !cache_hit {
+        match vm_core.tier2_compile_code_item(code_item, arch) {
+            .Compiled { code: compiled, insn_count: _ } => {
+                code = compiled
+                if cache_dir.len() > 0u64 {
+                    let art = vm_core.tier2_encode_artifact(arch, midx, code)
+                    aosp_bridge.tier2_cache_save(cache_dir, key, art)?
+                }
+            },
+            .DeoptUnsupported { opcode: op, pc: _ } => {
+                std.sys.Stdio.write_out("FAIL bench-tier2: unsupported opcode=${op}\n")?
+                return 1u8
+            },
+        }
+    }
+
+    let r = ffi_external.exec_region_alloc(4096u64)?
+    defer { ffi_external.exec_region_free(move r) }
+    ffi_external.exec_region_write_bytes(r, 0u64, code)?
+    ffi_external.exec_region_protect(r, 0u64, 4096u64, true, false, true)?
+
+    let t2_start = std.perf.now_ns()
+    let t2_res = ffi_external.exec_call_i64_1(r, 0u64, iters.to_i64())?
+    let t2_us = (std.perf.now_ns() - t2_start) / 1000u64
+    assert t2_res == t0_res
+
+    let speedup_x = if t2_us > 0u64 { t0_us / t2_us } else { t0_us }
+    std.sys.Stdio.write_out(
+        "PASS bench-tier2: arch=${vm_core.tier2_arch_name(arch)} iters=${iters} cache_hit=${if cache_hit { "true" } else { "false" }} code_bytes=${code.len()} tier0_us=${t0_us} tier2_us=${t2_us} speedup_x=${speedup_x} result=${t2_res}\n",
+    )?
+    0u8
+}
+
+fn cmd_test_parallel(path: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let is_demo = path.len() == 0u64 || path == "--demo"
+    let apk_bytes: Vec<u8> = if is_demo {
+        Vec.new()
+    } else {
+        std.sys.Fs.read_regular_bounded(path, 256u64 * 1024u64 * 1024u64)?.into_vec()
+    }
+    let test_apk_path = find_flag_value("--test-apk")
+    let test_apk_bytes: Vec<u8> = if test_apk_path.len() > 0u64 {
+        std.sys.Fs.read_regular_bounded(test_apk_path, 256u64 * 1024u64 * 1024u64)?.into_vec()
+    } else {
+        Vec.new()
+    }
+    let har_path = find_flag_value("--har")
+    let har_json = if har_path.len() > 0u64 {
+        std.sys.Fs.read_regular_bounded(har_path, 16u64 * 1024u64 * 1024u64)?.into_str_lossy()
+    } else {
+        ""
+    }
+    let par_str = find_flag_value("--parallel")
+    let workers_req: u64 = if par_str.len() == 0u64 || par_str == "auto" { 0u64 } else { parse_u64_str(par_str, 0u64) }
+    let repeat = parse_u64_str(find_flag_value("--repeat"), 1u64)
+    let tests_flag = find_flag_value("--tests")
+    let tnames: Vec<str> = if tests_flag.len() > 0u64 {
+        let out: Vec<str> = Vec.new()
+        let cur: Vec<u8> = Vec.new()
+        let ti: u64 = 0u64
+        while ti < tests_flag.len() {
+            let ch = tests_flag.byte(ti)
+            if ch == 44u8 { // ','
+                if cur.len() > 0u64 {
+                    out.push(std.text.from_utf8_lossy(cur))
+                    cur = Vec.new()
+                }
+            } else {
+                cur.push(ch)
+            }
+            ti += 1u64
+        }
+        if cur.len() > 0u64 {
+            out.push(std.text.from_utf8_lossy(cur))
+        }
+        out
+    } else {
+        ["smoke_ui_tree"]
+    }
+
+    let summary = mcp_adb.run_parallel_tests(apk_bytes, test_apk_bytes, tnames, repeat, workers_req, har_json)
+    if has_flag("--json") {
+        std.sys.Stdio.write_out(
+            "{\"total\":${summary.total},\"passed\":${summary.passed},\"failed\":${summary.failed},\"workers\":${summary.workers},\"elapsed_us\":${summary.elapsed_us},\"tests_per_sec\":${summary.tests_per_sec},\"digest\":${summary.digest}}\n",
+        )?
+    } else {
+        std.sys.Stdio.write_out(
+            "PASS test: passed=${summary.passed}/${summary.total} failed=${summary.failed} workers=${summary.workers} elapsed_us=${summary.elapsed_us} tests_per_sec=${summary.tests_per_sec} digest=${summary.digest}\n",
+        )?
+    }
+    if summary.failed > 0u64 { 1u8 } else { 0u8 }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError, zip.Error, vm_core.ApkError, vm_core.DexError, vm_core.VmError, aosp_bridge.ArscError, aosp_bridge.SetupError, bsqlite.Error, mcp.Error, elf_abi.ElfLoadError, ffi_external.ExecMemError } {
     let cmd = std.sys.Env.arg(0u64) ?? "--version"
     let cache_dir = find_flag_value("--cache-dir")
     if cmd == "--version" || cmd == "-v" {
-        std.sys.Stdio.write_out("bloodsim 0.2.0-phase2 (blood 0.0.26, ModeA Zero-JVM, API 36, MCP+Shm+UI)\n")?
+        std.sys.Stdio.write_out("bloodsim 0.3.0-phase3 (blood 0.0.26, ModeA/B Zero-JVM, API 36, MCP+ADB+ELF64+Tier2+WebPreview)\n")?
         0u8
     } else if cmd == "bench-snapshot" {
         run_bench_snapshot()?
+    } else if cmd == "bench-tier2" {
+        provide { std.Unsafe } {
+            provide { ffi_external.PosixExec } {
+                provide { ffi_external.WinExec } {
+                    provide { ffi_external.DarwinJit } {
+                        cmd_bench_tier2(cache_dir)?
+                    }
+                }
+            }
+        }
+    } else if cmd == "compat" {
+        let path = std.sys.Env.arg(1u64) ?? ""
+        if path.len() == 0u64 {
+            std.sys.Stdio.write_out("usage: bloodsim compat <app.apk> [--json]\n")?
+            2u8
+        } else {
+            cmd_compat(path)?
+        }
+    } else if cmd == "elf-verify" {
+        let path = std.sys.Env.arg(1u64) ?? ""
+        if path.len() == 0u64 {
+            std.sys.Stdio.write_out("usage: bloodsim elf-verify <app.apk>\n")?
+            2u8
+        } else {
+            provide { std.Unsafe } {
+                provide { ffi_external.PosixExec } {
+                    provide { ffi_external.WinExec } {
+                        provide { ffi_external.DarwinJit } {
+                            provide { ffi_external.CApiDynLib } {
+                                cmd_elf_verify(path)?
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    } else if cmd == "test" {
+        let path = std.sys.Env.arg(1u64) ?? "--demo"
+        provide { std.tasks.PoolTasks } {
+            cmd_test_parallel(path)?
+        }
+    } else if cmd == "adb" {
+        let path = std.sys.Env.arg(1u64) ?? "--demo"
+        let port = parse_u16_str(find_flag_value("--port"), 5037u16)
+        let max_conns = parse_u64_str(find_flag_value("--max-conns"), 0u64)
+        let tapk_path = find_flag_value("--test-apk")
+        let tapk_opt: Option<Vec<u8>> = if tapk_path.len() > 0u64 {
+            Option.Some(std.sys.Fs.read_regular_bounded(tapk_path, 256u64 * 1024u64 * 1024u64)?.into_vec())
+        } else {
+            Option.None
+        }
+        let ctrl = open_controller_for_apk(path, cache_dir)?
+        defer { mcp_adb.close_mcp_controller(move ctrl) }
+        if path.len() > 0u64 && path != "--demo" {
+            let raw = std.sys.Fs.read_regular_bounded(path, 256u64 * 1024u64 * 1024u64)?.into_vec()
+            let _ = provide { std.Unsafe } {
+                provide { ffi_external.PosixExec } {
+                    provide { ffi_external.WinExec } {
+                        provide { ffi_external.DarwinJit } {
+                            provide { ffi_external.CApiDynLib } {
+                                load_apk_native_into_session(mut ctrl.session, raw, true)?
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        mcp_adb.run_adb_server(mut ctrl, port, tapk_opt, max_conns)?
+    } else if cmd == "serve" {
+        let path = std.sys.Env.arg(1u64) ?? "--demo"
+        let http_port = parse_u16_str(find_flag_value("--port"), 8088u16)
+        let prod_port = parse_u16_str(find_flag_value("--producer-port"), 0u16)
+        let max_req = parse_u64_str(find_flag_value("--max-requests"), 0u64)
+        let shm = find_flag_value("--shm")
+        if shm.len() == 0u64 { shm = "/tmp/bloodsim_serve.shm" }
+        let ctrl_opt: Option<mcp_adb.McpController> = if prod_port > 0u16 {
+            Option.None
+        } else {
+            let has_apk = path.len() > 0u64 && path != "--demo"
+            let raw_opt: Option<Vec<u8>> = if has_apk {
+                Option.Some(std.sys.Fs.read_regular_bounded(path, 256u64 * 1024u64 * 1024u64)?.into_vec())
+            } else {
+                Option.None
+            }
+            let ctrl = open_controller_for_apk(path, cache_dir)?
+            match raw_opt {
+                .Some(raw) => {
+                    let load_err = try {
+                        let _ = provide { std.Unsafe } {
+                            provide { ffi_external.PosixExec } {
+                                provide { ffi_external.WinExec } {
+                                    provide { ffi_external.DarwinJit } {
+                                        provide { ffi_external.CApiDynLib } {
+                                            load_apk_native_into_session(mut ctrl.session, raw, true)?
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        0u8
+                    } catch {
+                        e => {
+                            mcp_adb.close_mcp_controller(move ctrl)
+                            fail e
+                        },
+                    }
+                    let _ = load_err
+                },
+                .None => {},
+            }
+            Option.Some(ctrl)
+        }
+        gui_shell.run_web_preview_server(move ctrl_opt, http_port, prod_port, shm, max_req)?
     } else if cmd == "setup" {
         cmd_setup()?
     } else if cmd == "render-probe" {
@@ -540,6 +993,20 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random
         if has_flag("--mcp") {
             let ctrl = open_controller_for_apk(path, cache_dir)?
             defer { mcp_adb.close_mcp_controller(move ctrl) }
+            if path.len() > 0u64 && path != "--demo" {
+                let raw = std.sys.Fs.read_regular_bounded(path, 256u64 * 1024u64 * 1024u64)?.into_vec()
+                let _ = provide { std.Unsafe } {
+                    provide { ffi_external.PosixExec } {
+                        provide { ffi_external.WinExec } {
+                            provide { ffi_external.DarwinJit } {
+                                provide { ffi_external.CApiDynLib } {
+                                    load_apk_native_into_session(mut ctrl.session, raw, true)?
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             mcp_adb.run_stdio_mcp_loop(mut ctrl)?
             0u8
         } else if has_flag("--window") {
@@ -563,6 +1030,20 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random
         if shm.len() == 0u64 { shm = "/tmp/bloodsim_live.shm" }
         let ctrl = open_controller_for_apk(path, cache_dir)?
         defer { mcp_adb.close_mcp_controller(move ctrl) }
+        if path.len() > 0u64 && path != "--demo" {
+            let raw = std.sys.Fs.read_regular_bounded(path, 256u64 * 1024u64 * 1024u64)?.into_vec()
+            let _ = provide { std.Unsafe } {
+                provide { ffi_external.PosixExec } {
+                    provide { ffi_external.WinExec } {
+                        provide { ffi_external.DarwinJit } {
+                            provide { ffi_external.CApiDynLib } {
+                                load_apk_native_into_session(mut ctrl.session, raw, true)?
+                            }
+                        }
+                    }
+                }
+            }
+        }
         gui_shell.run_live_producer(mut ctrl, port, shm)?
     } else if cmd == "attach" {
         let port = parse_u16_str(find_flag_value("--port"), 19881u16)
@@ -593,7 +1074,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random
             0u8
         }
     } else {
-        std.sys.Stdio.write_out("usage: bloodsim [--version | setup | render-probe | bench-snapshot | conformance | info <apk> | exec-dex <dex> <cls> <m> <shorty> | run <apk|--demo> [--cache-dir <dir>] [--headless --mcp | --window] | serve-live <apk|--demo> --port <p> --shm <path> [--cache-dir <dir>] | attach --port <p> --shm <path> [--window | --script <cmds>] | replay <file.simrec> --apk <apk>]\n")?
+        std.sys.Stdio.write_out("usage: bloodsim [--version | setup | render-probe | compat <apk> [--json] | elf-verify <apk> | bench-snapshot | bench-tier2 [--cache-dir <d>] | test <apk|--demo> [--parallel auto|N] [--repeat K] [--har <h>] | adb <apk|--demo> --port <p> | serve <apk|--demo> --port <p> | conformance | info <apk> | exec-dex | run <apk|--demo> [--mcp|--window] | serve-live | attach | replay]\n")?
         2u8
     }
 }
@@ -614,3 +1095,40 @@ test "cli bench-snapshot executes deterministic cycles" {
         assert aosp_bridge.session_state_digest(s) == base_digest
     }
 }
+
+test "cli Tier-2 live native emission matches Tier-0 interpreter on host CPU" {
+    let (dex_bytes, code_item, _midx) = build_tier2_sum_dex()
+    let dex = vm_core.parse_dex(dex_bytes)?
+    let vm = vm_core.new_vm(1700000000000000000u64)
+    vm_core.vm_load_dex(mut vm, dex)
+    vm_core.vm_prepare_call(mut vm, "LHotBench;", "sumLoop", "II", [vm_core.Val.Int(100)])?
+    let t0_val = match vm_core.vm_step(mut vm)? {
+        .Returned(v) => vm_core.val_as_int(v).to_i64(),
+        _ => -1i64,
+    }
+    assert t0_val == 5050i64
+
+    let arch = vm_core.tier2_host_arch()
+    let code: Vec<u8> = match vm_core.tier2_compile_code_item(code_item, arch) {
+        .Compiled { code: c, insn_count: _ } => c,
+        .DeoptUnsupported { opcode: _, pc: _ } => {
+            assert false
+            Vec.new()
+        },
+    }
+    provide { std.Unsafe } {
+        provide { ffi_external.PosixExec } {
+            provide { ffi_external.WinExec } {
+                provide { ffi_external.DarwinJit } {
+                    let r = ffi_external.exec_region_alloc(4096u64)?
+                    defer { ffi_external.exec_region_free(move r) }
+                    ffi_external.exec_region_write_bytes(r, 0u64, code)?
+                    ffi_external.exec_region_protect(r, 0u64, 4096u64, true, false, true)?
+                    let t2_val = ffi_external.exec_call_i64_1(r, 0u64, 100i64)?
+                    assert t2_val == 5050i64
+                }
+            }
+        }
+    }
+}
+

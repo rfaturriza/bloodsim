@@ -12,6 +12,9 @@
 - Binary rewriters for Linux `arm64` `tpidr_el0` reads and Windows `x86_64` `%fs:` TLS / `fs:0x28` stack-canary instructions.
 - Intercepting guest `pthread_create` to trigger clean Mode A → Mode B escalation inside `vm-core`.
 
+- **Status:** **Phase 3 Implemented & Verified on Linux `x86_64`** (pure Blood, zero `ffi` section, zero `extern service`, zero raw pointers; delegates executable pages to `packages/ffi-external`)
+- **Modules:** `elf64_parser.blood`, `elf64_loader.blood`, `bionic_shim.blood`, `arm64_rewriter.blood`, `compat.blood`, `elf_tests.blood`
+
 ## Strict Boundaries
-- Enforces the strict DWARF-vs-SEH exception boundary at every JNI trampoline.
+- Enforces the strict DWARF-vs-SEH exception boundary at every JNI trampoline (Phase 4 adds Windows x86-64 SysV↔MS64 & `%fs:` TLS rewriter).
 - Delegates OS executable page mapping and `mprotect`/`VirtualProtect` calls strictly to [`packages/ffi-external`](../ffi-external/README.md).

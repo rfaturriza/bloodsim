@@ -203,3 +203,45 @@ test "ADR-0006 setup verifies Ed25519 + SHA-256 and rejects zip-slip and tamperi
         assert rejected_slip
     }
 }
+
+test "Phase 3 binary SimFs, HAR 1.2 record/replay, fault injection, and Mode B escalation" {
+    provide { std.sys.MemFs() } {
+        let s = open_session("com.bloodsim.p3", 1700000000000000000u64)?
+        defer { close_session(move s) }
+        let raw_bin: Vec<u8> = [0x00u8, 0x7Fu8, 0x45u8, 0x4Cu8, 0x46u8, 0xFFu8]
+        assert simfs_write_bytes(mut s.sim_fs, "/data/local/tmp/bin", raw_bin) == 6
+        match simfs_read_bytes(s.sim_fs, "/data/local/tmp/bin") {
+            .Some(got) => {
+                assert got.len() == 6u64
+                assert got[0] == 0x00u8 && got[1] == 0x7Fu8 && got[5] == 0xFFu8
+            },
+            .None => assert false,
+        }
+
+        // HAR record -> export -> reload -> replay + fault injection
+        s.sim_net.mode = NetMode.RecordHar
+        simnet_register_fixture(mut s.sim_net, "api.test", 443, "GET /items", "{\"ok\":true}", 10u64, 0)
+        let fd = simnet_socket(mut s.sim_net)
+        assert simnet_connect(mut s.sim_net, fd, "api.test", 443) == 0
+        let (_n, rtt1) = simnet_send(mut s.sim_net, fd, "GET /items HTTP/1.1")
+        assert rtt1 == 10u64
+        assert simnet_recv(mut s.sim_net, fd) == "{\"ok\":true}"
+        let har = simnet_export_har_json(s.sim_net)
+
+        let net2 = new_sim_net(NetMode.Offline)
+        assert simnet_load_har_json(mut net2, har) == 1u64
+        net2.extra_latency_ms = 25u64
+        net2.loss_every_n = 2u32
+        let fd2 = simnet_socket(mut net2)
+        assert simnet_connect(mut net2, fd2, "api.test", 443) == 0
+        let (_n1, r1) = simnet_send(mut net2, fd2, "GET /items HTTP/1.1")
+        assert r1 == 35u64
+        let (n2, _r2) = simnet_send(mut net2, fd2, "GET /items HTTP/1.1")
+        assert n2 == -110
+
+        session_escalate_mode_b(mut s, "pthread_create")
+        assert s.vm_mode_b
+        assert s.vm.mode_b
+    }
+}
+

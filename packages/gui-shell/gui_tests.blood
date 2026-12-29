@@ -97,3 +97,34 @@ test "pkg/ui Desktop GUI Shell layout, button routing, InputArbiter takeover, an
         assert !cont
     }
 }
+
+test "RFC 6455 WebSocket accept key vector and masked frame roundtrip" {
+    assert ws_compute_accept_key("dGhlIHNhbXBsZSBub25jZQ==") == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+
+    let enc = ws_encode_text_frame("TAKEOVER")
+    assert enc[0] == 0x81u8 && enc[1] == 8u8
+
+    // Masked client frame for "TAP"
+    let masked: Vec<u8> = [0x81u8, 0x83u8, 0x11u8, 0x22u8, 0x33u8, 0x44u8, 84u8 ^ 0x11u8, 65u8 ^ 0x22u8, 80u8 ^ 0x33u8]
+    match ws_decode_client_frame(masked) {
+        .Some((op, pay)) => {
+            assert op == 1u8
+            assert std.text.from_utf8_lossy(pay) == "TAP"
+        },
+        .None => assert false,
+    }
+
+    // Large >65535 payload triggers 64-bit length encoding (127)
+    let big: Vec<u8> = Vec.with_capacity(70000u64)
+    let i: u64 = 0u64
+    while i < 70000u64 { big.push(65u8); i += 1u64 }
+    let big_enc = ws_encode_frame(0x1u8, big)
+    assert big_enc[0] == 0x81u8 && big_enc[1] == 127u8
+    match ws_decode_client_frame(big_enc) {
+        .Some((op2, pay2)) => {
+            assert op2 == 1u8 && pay2.len() == 70000u64
+        },
+        .None => assert false,
+    }
+}
+

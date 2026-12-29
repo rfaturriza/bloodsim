@@ -1,0 +1,131 @@
+// Pure-Blood unit tests for ELF64 parser, compat scanner, Bionic shims, and arm64 rewriters.
+namespace elf_abi
+
+fn push_u16_t(mut out: Vec<u8>, v: u16) {
+    out.push((v & 0xFFu16).to_u8())
+    out.push(((v >> 8u16) & 0xFFu16).to_u8())
+}
+
+fn push_u32_t(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xFFu32).to_u8())
+    out.push(((v >> 8u32) & 0xFFu32).to_u8())
+    out.push(((v >> 16u32) & 0xFFu32).to_u8())
+    out.push(((v >> 24u32) & 0xFFu32).to_u8())
+}
+
+fn push_u64_t(mut out: Vec<u8>, v: u64) {
+    let i: u64 = 0u64
+    while i < 8u64 {
+        out.push(((v >> (i * 8u64)) & 0xFFu64).to_u8())
+        i += 1u64
+    }
+}
+
+fn build_synthetic_elf64(machine: u16, p_align: u64) -> Vec<u8> {
+    let b: Vec<u8> = Vec.with_capacity(512u64)
+    // 64-byte Elf64_Ehdr
+    b.push(0x7Fu8); b.push(0x45u8); b.push(0x4Cu8); b.push(0x46u8)
+    b.push(2u8); b.push(1u8); b.push(1u8)
+    while b.len() < 16u64 { b.push(0u8) }
+    push_u16_t(mut b, ET_DYN)
+    push_u16_t(mut b, machine)
+    push_u32_t(mut b, 1u32)
+    push_u64_t(mut b, 0x100u64) // e_entry
+    push_u64_t(mut b, 64u64)    // e_phoff
+    push_u64_t(mut b, 0u64)     // e_shoff
+    push_u32_t(mut b, 0u32)     // e_flags
+    push_u16_t(mut b, 64u16)    // e_ehsize
+    push_u16_t(mut b, 56u16)    // e_phentsize
+    push_u16_t(mut b, 1u16)     // e_phnum
+    push_u16_t(mut b, 64u16)    // e_shentsize
+    push_u16_t(mut b, 0u16)     // e_shnum
+    push_u16_t(mut b, 0u16)     // e_shstrndx
+    // 1 PT_LOAD Phdr covering bytes 0..256
+    push_u32_t(mut b, PT_LOAD)
+    push_u32_t(mut b, PF_R | PF_X)
+    push_u64_t(mut b, 0u64)     // p_offset
+    push_u64_t(mut b, 0u64)     // p_vaddr
+    push_u64_t(mut b, 0u64)     // p_paddr
+    push_u64_t(mut b, 256u64)   // p_filesz
+    push_u64_t(mut b, 256u64)   // p_memsz
+    push_u64_t(mut b, p_align)
+    while b.len() < 256u64 { b.push(0x90u8) }
+    b
+}
+
+test "ELF64 parser validates headers, alignment, and rejects bad magic" {
+    let ok4k = build_synthetic_elf64(EM_X86_64, 4096u64)
+    let img4 = parse_elf64_image(ok4k)?
+    assert img4.header.e_machine == EM_X86_64
+    assert img4.min_load_align == 4096u64
+    assert img4.phdrs.len() == 1u64
+
+    let ok16k = build_synthetic_elf64(EM_AARCH64, 16384u64)
+    let img16 = parse_elf64_image(ok16k)?
+    assert img16.header.e_machine == EM_AARCH64
+    assert img16.min_load_align == 16384u64
+
+    let bad = try {
+        let _ = parse_elf64_image([0u8; 64])?
+        false
+    } catch {
+        _ => true,
+    }
+    assert bad
+}
+
+test "arm64 tpidr_el0 rewriter and macOS variadic trampoline emitter" {
+    // mrs x0, tpidr_el0 (0xD53BD040), mrs x8, tpidr_el0 (0xD53BD048), ret (0xD65F03C0)
+    let code: Vec<u8> = Vec.new()
+    push_u32_t(mut code, 0xD53BD040u32)
+    push_u32_t(mut code, 0xD53BD048u32)
+    push_u32_t(mut code, 0xD65F03C0u32)
+    push_u32_t(mut code, 0u32)
+    push_u32_t(mut code, 0u32)
+
+    let hits = arm64_scan_tpidr_el0(code)
+    assert hits.len() == 2u64
+    let rep = arm64_rewrite_tpidr_el0_bytes(mut code, 12u64)
+    assert rep.patched_offsets.len() == 2u64
+    assert arm64_scan_tpidr_el0(code).len() == 0u64
+
+    let tramp = macos_arm64_emit_variadic_trampoline(2u8, 3u8)
+    assert (tramp.len() % 4u64) == 0u64
+    assert tramp.len() >= 32u64
+}
+
+test "Bionic shims and macOS monotonic condwait relative conversion" {
+    assert is_intercepted_ndk_soname("libc.so")
+    assert is_intercepted_ndk_soname("liblog.so")
+    assert is_intercepted_ndk_soname("libvulkan.so")
+    assert !is_intercepted_ndk_soname("libhermes.so")
+    assert is_supported_bionic_symbol("pthread_create")
+
+    let (sec, nsec) = macos_monotonic_to_relative_ns(2500000000u64, 1200000000u64)
+    assert sec == 1i64 && nsec == 300000000i64
+    let (zs, zn) = macos_monotonic_to_relative_ns(1000u64, 2000u64)
+    assert zs == 0i64 && zn == 0i64
+}
+
+test "APK compat scanner builds valid JSON report" {
+    let db = vm_core.new_dex_builder()
+    let c = vm_core.db_add_type(mut db, "LCompat/App;")
+    db.classes.push(vm_core.BuildClass {
+        class_idx: c, access_flags: 1u32, superclass_idx: vm_core.NO_INDEX,
+        interfaces: Vec.new(), static_fields: Vec.new(), instance_fields: Vec.new(),
+        direct_methods: Vec.new(), virtual_methods: Vec.new(),
+    })
+    let dex = vm_core.db_build(db)
+    let arch = zip.Archive.new()
+    arch.put("classes.dex", dex, zip.Method.Deflated)?
+    arch.put("assets/index.android.bundle", std.bytes.of_str("renderText('RN')"), zip.Method.Stored)?
+    let abi = host_expected_android_abi()
+    arch.put("lib/${abi}/libdemo.so", build_synthetic_elf64(expected_machine(), 16384u64), zip.Method.Stored)?
+    let rep = analyze_apk_compat("demo.apk", arch.to_bytes())?
+    assert rep.has_rn_bundle
+    assert rep.compatible
+    assert rep.libs.len() == 1u64
+    assert rep.libs[0].page_16k_ok
+    let js = compat_report_json(rep)
+    assert js.len() > 40u64
+}

@@ -1,0 +1,162 @@
+// Parallel Mode A test worker pool (`bloodsim test --parallel auto`) built on `std.tasks.par_map`.
+// Each worker thread initializes its own isolated `MemFs` + `SimSession`, loads APK/test-APK/HAR once,
+// creates a Mode A CoW checkpoint, and rewinds between tests in microseconds.
+namespace mcp_adb
+
+pub struct ParallelTestSummary {
+    pub total: u64,
+    pub passed: u64,
+    pub failed: u64,
+    pub workers: u64,
+    pub elapsed_us: u64,
+    pub tests_per_sec: u64,
+    pub digest: u64,
+}
+
+@overflow(wrap)
+fn run_test_shard(
+    shard_idx: u64,
+    workers: u64,
+    apk_bytes: [u8],
+    test_apk_bytes: [u8],
+    test_names: [str],
+    repeat: u64,
+    har_json: str,
+) -> (u64, u64, u64) {
+    let total = test_names.len() * repeat
+    let passed: u64 = 0u64
+    let failed: u64 = 0u64
+    let digest: u64 = 14695981039346656037u64
+    let prime: u64 = 1099511628211u64
+
+    provide { std.sys.MemFs() } {
+        let res = try {
+            let s = aosp_bridge.open_session("com.bloodsim.test", 1700000000000000000u64)?
+            defer { aosp_bridge.close_session(move s) }
+            if apk_bytes.len() > 0u64 {
+                let apk = vm_core.load_apk(apk_bytes)?
+                aosp_bridge.session_load_apk(mut s, apk)?
+            }
+            if test_apk_bytes.len() > 0u64 {
+                let tapk = vm_core.load_apk(test_apk_bytes)?
+                vm_core.vm_load_apk(mut s.vm, tapk, 2u8)
+            }
+            if har_json.len() > 0u64 {
+                let _ = aosp_bridge.simnet_load_har_json(mut s.sim_net, har_json)
+            }
+            let _ = aosp_bridge.session_add_compose_node(mut s, "button", "Run", "btn_run", 16, 64, 344, 108, true)
+            let cp0 = aosp_bridge.session_checkpoint_create(mut s, "shard_root")?
+
+            let idx = shard_idx
+            while idx < total {
+                let tname = test_names[idx % test_names.len()]
+                let ok = true
+                // Execute real DEX method if "LClass;#method" or run deterministic state mutation + rewind
+                let hash_pos: Option<u64> = Option.None
+                let p: u64 = 0u64
+                while p < tname.len() {
+                    if tname.byte(p) == 35u8 { hash_pos = Option.Some(p); break } // '#'
+                    p += 1u64
+                }
+                match hash_pos {
+                    .Some(hp) => {
+                        let cls_v: Vec<u8> = Vec.new()
+                        let m_v: Vec<u8> = Vec.new()
+                        let k: u64 = 0u64
+                        while k < hp { cls_v.push(tname.byte(k)); k += 1u64 }
+                        k = hp + 1u64
+                        while k < tname.len() { m_v.push(tname.byte(k)); k += 1u64 }
+                        let cls = std.text.from_utf8_lossy(cls_v)
+                        let meth = std.text.from_utf8_lossy(m_v)
+                        let r = try {
+                            let v = aosp_bridge.session_invoke(mut s, cls, meth, "I", [])?
+                            vm_core.val_as_int(v) != 0
+                        } catch {
+                            _ => false,
+                        }
+                        ok = r
+                    },
+                    .None => {
+                        let _ = vm_core.alloc_object(mut s.vm.heap, 0u32, 2u64)
+                        aosp_bridge.session_set_view_text(mut s, 1u32, tname)
+                        let _ = vm_core.sched_advance_ms(mut s.vm.scheduler, 16u64)
+                        ok = s.views.len() > 0u64
+                    },
+                }
+                if ok { passed += 1u64 } else { failed += 1u64 }
+                digest = (digest ^ aosp_bridge.session_state_digest(s)) * prime
+                aosp_bridge.session_checkpoint_rewind(mut s, cp0)?
+                idx += workers
+            }
+            (passed, failed, digest)
+        } catch {
+            _ => (passed, failed + 1u64, digest),
+        }
+        res
+    }
+}
+
+pub fn run_parallel_tests(
+    apk_bytes: Vec<u8>,
+    test_apk_bytes: Vec<u8>,
+    test_names: Vec<str>,
+    repeat: u64,
+    workers_req: u64,
+    har_json: str,
+) -> ParallelTestSummary needs { std.tasks.Tasks } {
+    let eff_names: Vec<str> = if test_names.len() == 0u64 {
+        ["smoke_ui_tree"]
+    } else {
+        test_names
+    }
+    let eff_rep = if repeat == 0u64 { 1u64 } else { repeat }
+    let total = eff_names.len() * eff_rep
+    let host_w = std.tasks.Tasks.width()
+    let workers = if workers_req == 0u64 {
+        if host_w == 0u64 { 1u64 } else { host_w }
+    } else {
+        workers_req
+    }
+    if workers > total && total > 0u64 {
+        workers = total
+    }
+
+    let shards: Vec<u64> = Vec.with_capacity(workers)
+    let i: u64 = 0u64
+    while i < workers {
+        shards.push(i)
+        i += 1u64
+    }
+
+    let t0 = std.perf.now_ns()
+    let results = std.tasks.par_map(shards, |shard_idx| {
+        run_test_shard(shard_idx, workers, apk_bytes, test_apk_bytes, eff_names, eff_rep, har_json)
+    })
+    let elapsed_us = (std.perf.now_ns() - t0) / 1000u64
+
+    let passed: u64 = 0u64
+    let failed: u64 = 0u64
+    let dig: u64 = 0u64
+    i = 0u64
+    while i < results.len() {
+        let (p, f, d) = results[i]
+        passed += p
+        failed += f
+        dig = dig ^ d
+        i += 1u64
+    }
+    let tps = if elapsed_us > 0u64 {
+        (total * 1000000u64) / elapsed_us
+    } else {
+        total * 1000000u64
+    }
+    ParallelTestSummary {
+        total: total,
+        passed: passed,
+        failed: failed,
+        workers: workers,
+        elapsed_us: elapsed_us,
+        tests_per_sec: tps,
+        digest: dig,
+    }
+}

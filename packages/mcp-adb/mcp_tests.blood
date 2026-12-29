@@ -96,3 +96,28 @@ test "MCP 2026-07-28 discovery, 17 tools, InputArbiter takeover, Mode B error, a
         }
     }
 }
+
+test "Phase 3 ADB framing, forward parsing, and PoolTasks parallel test runner" {
+    assert adb_hex4(0x0029u64) == "0029"
+    assert adb_hex4(4u64) == "0004"
+    match adb_parse_hex4(std.bytes.of_str("0029")) {
+        .Some(v) => assert v == 0x29u64,
+        .None => assert false,
+    }
+    match adb_parse_forward_rule("host-serial:bloodsim:5555:forward:tcp:9100;tcp:8081") {
+        .Some(r) => {
+            assert r.local == "tcp:9100"
+            assert r.remote == "tcp:8081"
+        },
+        .None => assert false,
+    }
+
+    provide { std.tasks.PoolTasks } {
+        let summary = run_parallel_tests([], [], ["t1", "t2"], 10u64, 2u64, "")
+        assert summary.total == 20u64
+        assert summary.passed == 20u64
+        assert summary.failed == 0u64
+        assert summary.workers == 2u64
+    }
+}
+

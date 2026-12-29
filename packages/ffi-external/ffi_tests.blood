@@ -89,3 +89,49 @@ test "Dynamic C-API 2D rasterizer (libcairo & fail-closed skia-c probe)" {
         }
     }
 }
+
+test "ExecRegion RW->RX native execution, W^X guard, and BionicShimSlab" {
+    provide { std.Unsafe } {
+        provide { PosixExec } {
+            provide { WinExec } {
+                provide { DarwinJit } {
+                    provide { CApiDynLib } {
+                        let pg = exec_page_size()
+                        let r = exec_region_alloc(pg)?
+                        let wx_blocked = try {
+                            exec_region_protect(r, 0u64, pg, true, true, true)?
+                            false
+                        } catch {
+                            ExecMemError.WxViolation => true,
+                            _ => false,
+                        }
+                        assert wx_blocked
+
+                        if std.os.target() is .Windows {
+                            // MS x64: add rax, rcx, rdx; ret
+                            exec_region_write_bytes(r, 0u64, [0x48u8, 0x8Du8, 0x04u8, 0x11u8, 0xC3u8])?
+                        } else if std.os.host_cpu() is .Aarch64 {
+                            // AAPCS64: add x0, x0, x1; ret
+                            exec_region_write_bytes(r, 0u64, [0x00u8, 0x00u8, 0x01u8, 0x8Bu8, 0xC0u8, 0x03u8, 0x5Fu8, 0xD6u8])?
+                        } else {
+                            // SysV x86_64: lea rax, [rdi + rsi]; ret
+                            exec_region_write_bytes(r, 0u64, [0x48u8, 0x8Du8, 0x04u8, 0x37u8, 0xC3u8])?
+                        }
+                        exec_region_protect(r, 0u64, pg, true, false, true)?
+                        let res = exec_call_i64_2(r, 0u64, 19i64, 23i64)?
+                        assert res == 42i64
+                        exec_region_free(move r)
+
+                        let slab = bionic_shim_slab_new()?
+                        assert shim_java_vm_ptr(slab) != 0u64
+                        assert shim_jni_env_ptr(slab) != 0u64
+                        assert shim_pthread_create_count(slab) == 0u64
+                        assert shim_lookup_stub(slab, "pthread_create") != 0u64
+                        shim_slab_free(move slab)
+                    }
+                }
+            }
+        }
+    }
+}
+

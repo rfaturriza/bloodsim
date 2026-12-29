@@ -1,0 +1,113 @@
+// Bionic-to-host ABI shims, NDK SONAME interception, and macOS monotonic wait fix (`packages/elf-abi`).
+// Pure Blood, zero FFI, zero std.Unsafe.
+namespace elf_abi
+
+pub fn is_intercepted_ndk_soname(soname: str) -> bool {
+    soname == "libc.so"
+        || soname == "libm.so"
+        || soname == "libdl.so"
+        || soname == "liblog.so"
+        || soname == "libandroid.so"
+        || soname == "libjnigraphics.so"
+        || soname == "libEGL.so"
+        || soname == "libGLESv2.so"
+        || soname == "libGLESv3.so"
+        || soname == "libvulkan.so"
+        || soname == "libz.so"
+        || soname == "libOpenSLES.so"
+        || soname == "libstdc++.so"
+        || soname == "libc++_shared.so"
+        || soname == "libc.so.6"
+        || soname == "libm.so.6"
+        || soname == "libpthread.so.0"
+}
+
+pub fn is_supported_bionic_symbol(sym: str) -> bool {
+    sym == "malloc" || sym == "free" || sym == "calloc" || sym == "realloc"
+        || sym == "memcpy" || sym == "memmove" || sym == "memset" || sym == "memcmp"
+        || sym == "strlen" || sym == "strcmp" || sym == "strncmp" || sym == "strcpy" || sym == "strncpy"
+        || sym == "snprintf" || sym == "vsnprintf" || sym == "printf" || sym == "fprintf"
+        || sym == "sqrt" || sym == "sqrtf" || sym == "sin" || sym == "cos" || sym == "pow" || sym == "floor" || sym == "ceil"
+        || sym == "pthread_create" || sym == "pthread_join" || sym == "pthread_detach"
+        || sym == "pthread_mutex_init" || sym == "pthread_mutex_lock" || sym == "pthread_mutex_unlock" || sym == "pthread_mutex_destroy"
+        || sym == "pthread_cond_init" || sym == "pthread_cond_wait" || sym == "pthread_cond_timedwait" || sym == "pthread_cond_signal" || sym == "pthread_cond_destroy"
+        || sym == "pthread_key_create" || sym == "pthread_getspecific" || sym == "pthread_setspecific"
+        || sym == "mmap" || sym == "munmap" || sym == "mprotect" || sym == "clock_gettime"
+        || sym == "open" || sym == "close" || sym == "read" || sym == "write" || sym == "lseek"
+        || sym == "dlopen" || sym == "dlsym" || sym == "dlclose"
+        || sym == "__android_log_print" || sym == "__android_log_write" || sym == "__android_log_vprint"
+        || sym == "__errno" || sym == "__errno_location"
+        || sym == "__cxa_atexit" || sym == "__cxa_finalize" || sym == "__register_atfork"
+        || sym == "__stack_chk_fail" || sym == "__gmon_start__"
+        || sym == "_Jv_RegisterClasses" || sym == "_ITM_registerTMCloneTable" || sym == "_ITM_deregisterTMCloneTable"
+        || sym == "JNI_OnLoad" || sym == "JNI_OnUnload"
+}
+
+// Translates Linux/Bionic errno numbers to host OS errno values.
+pub fn bionic_errno_to_host(e: i32) -> i32 {
+    if std.os.target() is .MacOs {
+        if e == 11 { 35 }       // EAGAIN
+        else if e == 110 { 60 } // ETIMEDOUT
+        else if e == 111 { 61 } // ECONNREFUSED
+        else if e == 101 { 51 } // ENETUNREACH
+        else if e == 107 { 57 } // ENOTCONN
+        else if e == 38 { 78 }  // ENOSYS
+        else { e }
+    } else if std.os.target() is .Windows {
+        if e == 110 { 10060 }      // WSAETIMEDOUT
+        else if e == 111 { 10061 } // WSAECONNREFUSED
+        else if e == 101 { 10051 } // WSAENETUNREACH
+        else if e == 107 { 10057 } // WSAENOTCONN
+        else { e }
+    } else {
+        e
+    }
+}
+
+pub fn bionic_oflags_to_host(f: i32) -> i32 {
+    let O_CREAT_BIONIC = 0x40
+    let O_TRUNC_BIONIC = 0x200
+    let O_APPEND_BIONIC = 0x400
+    let out = f & 0x3 // O_RDONLY/O_WRONLY/O_RDWR
+    if std.os.target() is .MacOs {
+        if (f & O_CREAT_BIONIC) != 0 { out = out | 0x200 }
+        if (f & O_TRUNC_BIONIC) != 0 { out = out | 0x400 }
+        if (f & O_APPEND_BIONIC) != 0 { out = out | 0x008 }
+        out
+    } else {
+        f
+    }
+}
+
+pub fn bionic_mmap_flags_to_host(f: i32) -> i32 {
+    if std.os.target() is .MacOs {
+        let out = f & 0x3 // MAP_SHARED/MAP_PRIVATE
+        if (f & 0x20) != 0 { out = out | 0x1000 } // MAP_ANONYMOUS
+        if (f & 0x10) != 0 { out = out | 0x0010 } // MAP_FIXED
+        out
+    } else {
+        f
+    }
+}
+
+pub fn bionic_clock_id_to_host(clock_id: i32) -> i32 {
+    if std.os.target() is .MacOs {
+        if clock_id == 1 { 6 }      // CLOCK_MONOTONIC on Darwin
+        else if clock_id == 0 { 0 } // CLOCK_REALTIME
+        else { clock_id }
+    } else {
+        clock_id
+    }
+}
+
+// Fixes macOS pthread_cond_timedwait monotonic spin bug by converting an absolute
+// CLOCK_MONOTONIC deadline (ns) to a relative (tv_sec, tv_nsec) for pthread_cond_timedwait_relative_np.
+pub fn macos_monotonic_to_relative_ns(deadline_ns: u64, now_monotonic_ns: u64) -> (i64, i64) {
+    if deadline_ns <= now_monotonic_ns {
+        return (0i64, 0i64)
+    }
+    let delta = deadline_ns - now_monotonic_ns
+    let secs = (delta / 1000000000u64).to_i64()
+    let nsecs = (delta % 1000000000u64).to_i64()
+    (secs, nsecs)
+}

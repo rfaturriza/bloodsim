@@ -54,6 +54,8 @@ pub struct MethodSlot {
     pub verified: Option<VerifiedMethod>,
     pub call_ics: Vec<CallSiteIc>,
     pub field_ics: Vec<FieldIc>,
+    pub invocation_count: u64,
+    pub backedge_count: u64,
 }
 
 pub struct ClassMeta {
@@ -112,6 +114,15 @@ pub struct Vm {
     pub ic_hits: u64,
     pub ic_misses: u64,
     pub superop_hits: u64,
+    pub mode_b: bool,
+    pub mode_b_reason: str,
+    pub jni_handles: JniHandleTable,
+    pub safepoint: SafepointCoordinator,
+    pub tier2_threshold_calls: u64,
+    pub tier2_threshold_backedges: u64,
+    pub tier2_compilations: u64,
+    pub tier2_hits: u64,
+    pub tier2_deopts: u64,
 }
 
 // ---------- Wrapping Dalvik arithmetic helpers ----------
@@ -225,6 +236,15 @@ pub fn new_vm(initial_wall_ns: u64) -> Vm {
         ic_hits: 0u64,
         ic_misses: 0u64,
         superop_hits: 0u64,
+        mode_b: false,
+        mode_b_reason: "",
+        jni_handles: new_jni_handle_table(),
+        safepoint: new_safepoint_coordinator(),
+        tier2_threshold_calls: 750u64,
+        tier2_threshold_backedges: 50u64,
+        tier2_compilations: 0u64,
+        tier2_hits: 0u64,
+        tier2_deopts: 0u64,
     }
 }
 
@@ -548,6 +568,8 @@ pub fn vm_load_dex_with_tier(mut vm: Vm, dex: DexFile, loader_tier: u8) {
                 verified: Option.None,
                 call_ics: Vec.new(),
                 field_ics: Vec.new(),
+                invocation_count: 0u64,
+                backedge_count: 0u64,
             })
             i += 1u64
         }
@@ -569,6 +591,8 @@ pub fn vm_load_dex_with_tier(mut vm: Vm, dex: DexFile, loader_tier: u8) {
                 verified: Option.None,
                 call_ics: Vec.new(),
                 field_ics: Vec.new(),
+                invocation_count: 0u64,
+                backedge_count: 0u64,
             })
             i += 1u64
         }
@@ -793,6 +817,7 @@ fn push_call_frame(mut vm: Vm, cid: u32, mslot: u32, args: [Val], fused_ret_dst:
         regs[ins_start + a] = args[a]
         a += 1u64
     }
+    vm.classes[cidx].methods[midx].invocation_count += 1u64
     vm.frames.push(CallFrame {
         class_id: cid,
         method_slot: mslot,
@@ -803,6 +828,16 @@ fn push_call_frame(mut vm: Vm, cid: u32, mslot: u32, args: [Val], fused_ret_dst:
         awaiting_native_dst: false,
         fused_ret_dst: fused_ret_dst,
     })
+}
+
+pub fn vm_is_method_hot(vm: Vm, cid: u32, mslot: u32) -> bool {
+    let cidx = cid.to_u64()
+    let midx = mslot.to_u64()
+    if cidx >= vm.classes.len() || midx >= vm.classes[cidx].methods.len() {
+        return false
+    }
+    let m = vm.classes[cidx].methods[midx]
+    m.invocation_count >= vm.tier2_threshold_calls || m.backedge_count >= vm.tier2_threshold_backedges
 }
 
 fn maybe_trigger_clinit(mut vm: Vm, target_cid: u32) -> bool fails { VmError } {
@@ -1260,13 +1295,19 @@ pub fn vm_step(mut vm: Vm) -> StepOutcome fails { VmError } {
             }
         } else if op == 0x28u16 { // goto
             let off = (u0 >> 8u16).to_u8().to_i8().to_i64()
-            vm.frames[fi].pc = (pc.to_i64() + off).to_u64()
+            let tgt = (pc.to_i64() + off).to_u64()
+            if tgt < pc { vm.classes[cid].methods[mslot].backedge_count += 1u64 }
+            vm.frames[fi].pc = tgt
         } else if op == 0x29u16 { // goto/16
             let off = insn_at(vm, cid, mslot, pc + 1u64).to_i16().to_i64()
-            vm.frames[fi].pc = (pc.to_i64() + off).to_u64()
+            let tgt = (pc.to_i64() + off).to_u64()
+            if tgt < pc { vm.classes[cid].methods[mslot].backedge_count += 1u64 }
+            vm.frames[fi].pc = tgt
         } else if op == 0x2Au16 { // goto/32
             let off = read_s32_pair(vm, cid, mslot, pc + 1u64).to_i64()
-            vm.frames[fi].pc = (pc.to_i64() + off).to_u64()
+            let tgt = (pc.to_i64() + off).to_u64()
+            if tgt < pc { vm.classes[cid].methods[mslot].backedge_count += 1u64 }
+            vm.frames[fi].pc = tgt
         } else if op == 0x2Bu16 { // packed-switch
             let reg = ((u0 >> 8u16) & 0xFFu16).to_u64()
             let key = val_as_int(vm.frames[fi].regs[reg])
@@ -1333,7 +1374,13 @@ pub fn vm_step(mut vm: Vm) -> StepOutcome fails { VmError } {
                 0x36u16 => a > b,
                 _ => a <= b,
             }
-            vm.frames[fi].pc = if take { (pc.to_i64() + off).to_u64() } else { pc + width }
+            if take {
+                let tgt = (pc.to_i64() + off).to_u64()
+                if tgt < pc { vm.classes[cid].methods[mslot].backedge_count += 1u64 }
+                vm.frames[fi].pc = tgt
+            } else {
+                vm.frames[fi].pc = pc + width
+            }
         } else if op >= 0x38u16 && op <= 0x3Du16 { // if-*z
             let ra = ((u0 >> 8u16) & 0xFFu16).to_u64()
             let off = insn_at(vm, cid, mslot, pc + 1u64).to_i16().to_i64()
@@ -1346,7 +1393,13 @@ pub fn vm_step(mut vm: Vm) -> StepOutcome fails { VmError } {
                 0x3Cu16 => a > 0,
                 _ => a <= 0,
             }
-            vm.frames[fi].pc = if take { (pc.to_i64() + off).to_u64() } else { pc + width }
+            if take {
+                let tgt = (pc.to_i64() + off).to_u64()
+                if tgt < pc { vm.classes[cid].methods[mslot].backedge_count += 1u64 }
+                vm.frames[fi].pc = tgt
+            } else {
+                vm.frames[fi].pc = pc + width
+            }
         } else if op >= 0x44u16 && op <= 0x4Au16 { // aget*
             let dst = ((u0 >> 8u16) & 0xFFu16).to_u64()
             let u1 = insn_at(vm, cid, mslot, pc + 1u64)
@@ -1878,11 +1931,15 @@ pub fn vm_step(mut vm: Vm) -> StepOutcome fails { VmError } {
                 if op == 0xD8u16 && next_op == 0x28u16 {
                     vm.superop_hits += 1u64
                     let off = (next_u0 >> 8u16).to_u8().to_i8().to_i64()
-                    vm.frames[fi].pc = ((pc + 2u64).to_i64() + off).to_u64()
+                    let tgt = ((pc + 2u64).to_i64() + off).to_u64()
+                    if tgt < pc { vm.classes[cid].methods[mslot].backedge_count += 1u64 }
+                    vm.frames[fi].pc = tgt
                 } else if op == 0xD8u16 && next_op == 0x29u16 {
                     vm.superop_hits += 1u64
                     let off = insn_at(vm, cid, mslot, pc + 3u64).to_i16().to_i64()
-                    vm.frames[fi].pc = ((pc + 2u64).to_i64() + off).to_u64()
+                    let tgt = ((pc + 2u64).to_i64() + off).to_u64()
+                    if tgt < pc { vm.classes[cid].methods[mslot].backedge_count += 1u64 }
+                    vm.frames[fi].pc = tgt
                 } else {
                     vm.frames[fi].pc = pc + width
                 }

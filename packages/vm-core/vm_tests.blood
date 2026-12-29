@@ -341,3 +341,78 @@ test "100 consecutive CoW checkpoint/mutate/rewind cycles stay bit-identical" {
         i += 1u64
     }
 }
+
+test "Mode B escalation, JniHandleTable, and STW GC weak-ref sweep" {
+    let vm = new_vm(1700000000000000000u64)
+    let kept = alloc_object(mut vm.heap, 0u32, 2u64)
+    let local_only = alloc_object(mut vm.heap, 0u32, 2u64)
+    let weak_dead = alloc_object(mut vm.heap, 0u32, 2u64)
+
+    jni_push_local_frame(mut vm.jni_handles)
+    let h_local = jni_new_local_ref(mut vm.jni_handles, local_only)
+    let h_global = jni_new_global_ref(mut vm.jni_handles, kept)
+    let h_weak = jni_new_weak_global_ref(mut vm.jni_handles, weak_dead)
+    assert jni_resolve_handle(vm.jni_handles, h_local) is .Some(_)
+    assert jni_resolve_handle(vm.jni_handles, h_global) is .Some(_)
+    assert jni_resolve_handle(vm.jni_handles, h_weak) is .Some(_)
+
+    let popped = jni_pop_local_frame(mut vm.jni_handles)
+    assert popped == 1u64
+    assert jni_resolve_handle(vm.jni_handles, h_local) is .None
+
+    let _reclaimed = vm_run_stw_gc(mut vm)
+    assert jni_resolve_handle(vm.jni_handles, h_global) is .Some(_)
+    assert jni_resolve_handle(vm.jni_handles, h_weak) is .None
+    assert vm.safepoint.stw_epoch.load(std.sync.Ordering.Acquire) == 1u64
+
+    let _cp = vm_checkpoint_create(mut vm, "before_mode_b")
+    assert vm_escalate_mode_b(mut vm, "pthread_create")
+    assert vm.mode_b
+    assert vm.heap.snapshots.len() == 0u64
+    assert !vm_escalate_mode_b(mut vm, "second")
+}
+
+test "Tier-2 native emitter supports 3 ABIs, deopts cleanly, and BSIMT201 roundtrips" {
+    let sum_insns: Vec<u16> = [
+        0x0012u16,          // const/4 v0, 0
+        0x1112u16,          // const/4 v1, 1
+        0x3136u16, 0x0006u16, // if-gt v1, v3, +6 (done at pc=8)
+        0x10B0u16,          // add-int/2addr v0, v1
+        0x01D8u16, 0x0101u16, // add-int/lit8 v1, v1, 1
+        0xFB28u16,          // goto -5 (pc=2)
+        0x000Fu16,          // return v0
+    ]
+    let code = DexCodeItem {
+        registers_size: 4u16,
+        ins_size: 1u16,
+        outs_size: 0u16,
+        insns: sum_insns,
+        tries: Vec.new(),
+        handlers: Vec.new(),
+    }
+    match tier2_compile_code_item(code, Tier2Arch.LinuxX64) {
+        .Compiled { code: c, insn_count: n } => {
+            assert c.len() > 20u64 && n == 7u64
+            let art = tier2_encode_artifact(Tier2Arch.LinuxX64, 7u32, c)
+            match tier2_decode_artifact(art, Tier2Arch.LinuxX64, 7u32) {
+                .Some(dec) => assert dec.len() == c.len(),
+                .None => assert false,
+            }
+            assert tier2_decode_artifact(art, Tier2Arch.Aarch64, 7u32) is .None
+        },
+        .DeoptUnsupported { opcode: _, pc: _ } => assert false,
+    }
+    assert tier2_compile_code_item(code, Tier2Arch.WindowsX64) is .Compiled { code: _, insn_count: _ }
+    assert tier2_compile_code_item(code, Tier2Arch.Aarch64) is .Compiled { code: _, insn_count: _ }
+
+    let unsupported = DexCodeItem {
+        registers_size: 2u16,
+        ins_size: 0u16,
+        outs_size: 0u16,
+        insns: [0x0071u16, 0x0000u16, 0x0000u16, 0x000Eu16], // invoke-static
+        tries: Vec.new(),
+        handlers: Vec.new(),
+    }
+    assert tier2_compile_code_item(unsupported, Tier2Arch.LinuxX64) is .DeoptUnsupported { opcode: _, pc: _ }
+}
+

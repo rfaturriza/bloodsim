@@ -204,13 +204,14 @@ pub fn controller_exec_tool(
         let up_ms = ctrl.session.vm.scheduler.clock.uptime_ns / vm_core.NS_PER_MS
         let dig = aosp_bridge.session_state_digest(ctrl.session)
         let aot_hit_str = if ctrl.session.aot_cache_hit { "true" } else { "false" }
-        return (true, 0, "{\"package\":\"${ctrl.session.package_name}\",\"vm_mode\":\"${vm_mode}\",\"render_state\":\"${rstate}\",\"input_lease\":\"${lname}\",\"uptime_ms\":${up_ms},\"ui_revision\":${ctrl.session.ui_revision},\"rasterize_count\":${ctrl.session.render.rasterize_count},\"rehydration_count\":${ctrl.session.render.rehydration_count},\"aot_cache_hit\":${aot_hit_str},\"aot_verified_methods\":${ctrl.session.aot_verified_methods},\"windows\":${ctrl.session.windows.len()},\"choreographer_frames\":${ctrl.session.choreographer_frames},\"state_digest\":${dig}}")
+        return (true, 0, "{\"package\":\"${ctrl.session.package_name}\",\"vm_mode\":\"${vm_mode}\",\"mode_b_reason\":\"${ctrl.session.mode_b_reason}\",\"render_state\":\"${rstate}\",\"input_lease\":\"${lname}\",\"uptime_ms\":${up_ms},\"ui_revision\":${ctrl.session.ui_revision},\"rasterize_count\":${ctrl.session.render.rasterize_count},\"rehydration_count\":${ctrl.session.render.rehydration_count},\"aot_cache_hit\":${aot_hit_str},\"aot_verified_methods\":${ctrl.session.aot_verified_methods},\"native_libs_loaded\":${ctrl.session.native_libs_loaded.len()},\"tier2_compilations\":${ctrl.session.vm.tier2_compilations},\"tier2_cache_hits\":${ctrl.session.tier2_cache_hits},\"tier2_execs\":${ctrl.session.tier2_execs},\"windows\":${ctrl.session.windows.len()},\"choreographer_frames\":${ctrl.session.choreographer_frames},\"state_digest\":${dig}}")
     }
 
     if name == "compat_check" {
         let dex_cnt = ctrl.session.vm.dex_files.len()
         let cls_cnt = ctrl.session.vm.classes.len()
-        return (true, 0, "{\"apk_path\":\"${ctrl.apk_path}\",\"dex_files\":${dex_cnt},\"classes\":${cls_cnt},\"mode\":\"${vm_mode}\",\"compatible\":true}")
+        let rn_str = if ctrl.session.rn_bundle_text.len() > 0u64 { "true" } else { "false" }
+        return (true, 0, "{\"apk_path\":\"${ctrl.apk_path}\",\"dex_files\":${dex_cnt},\"classes\":${cls_cnt},\"mode\":\"${vm_mode}\",\"native_libs_loaded\":${ctrl.session.native_libs_loaded.len()},\"rn_bundle_loaded\":${rn_str},\"compatible\":true}")
     }
 
     if name == "ui_tree" {
@@ -356,8 +357,38 @@ pub fn controller_exec_tool(
 
     if name == "network_mode" {
         let mode = args.get_cloned_str("mode") ?? "replay"
-        ctrl.session.sim_net.mode = if mode == "offline" { aosp_bridge.NetMode.Offline } else { aosp_bridge.NetMode.Replay }
-        return (true, 0, "{\"status\":\"ok\",\"network_mode\":\"${mode}\"}")
+        if mode == "offline" {
+            ctrl.session.sim_net.mode = aosp_bridge.NetMode.Offline
+        } else if mode == "record_har" {
+            ctrl.session.sim_net.mode = aosp_bridge.NetMode.RecordHar
+        } else if mode == "replay_har" {
+            ctrl.session.sim_net.mode = aosp_bridge.NetMode.ReplayHar
+        } else if mode == "live" {
+            ctrl.session.sim_net.mode = aosp_bridge.NetMode.Live
+        } else {
+            ctrl.session.sim_net.mode = aosp_bridge.NetMode.Replay
+        }
+        match args.get_cloned_str("latency_ms") {
+            .Some(ls) => { ctrl.session.sim_net.extra_latency_ms = parse_i32_str(ls, 0).to_u64() },
+            .None => {},
+        }
+        match args.get_cloned_str("loss_every_n") {
+            .Some(ln) => { ctrl.session.sim_net.loss_every_n = parse_i32_str(ln, 0).to_u32() },
+            .None => {},
+        }
+        let har_entries: u64 = 0u64
+        let har_path = args.get_cloned_str("har_path") ?? ""
+        if har_path.len() > 0u64 {
+            if mode == "record_har" {
+                let har_txt = aosp_bridge.simnet_export_har_json(ctrl.session.sim_net)
+                std.sys.Fs.write_atomic(har_path, std.bytes.of_str(har_txt))?
+                har_entries = ctrl.session.sim_net.har_log.len()
+            } else if mode == "replay_har" {
+                let raw = std.sys.Fs.read_regular_bounded(har_path, 16u64 * 1024u64 * 1024u64)?
+                har_entries = aosp_bridge.simnet_load_har_json(mut ctrl.session.sim_net, raw.into_str_lossy())
+            }
+        }
+        return (true, 0, "{\"status\":\"ok\",\"network_mode\":\"${mode}\",\"latency_ms\":${ctrl.session.sim_net.extra_latency_ms},\"loss_every_n\":${ctrl.session.sim_net.loss_every_n},\"har_entries\":${har_entries}}")
     }
 
     if name == "config_set" {

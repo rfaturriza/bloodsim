@@ -1,0 +1,9 @@
+Package {
+    name: "elf_abi"
+    caps: []
+    deps: [
+        Dep { name: "ffi_external", source: .Path { path: "../ffi-external" }, allow_ffi: true },
+        Dep { name: "vm_core", source: .Path { path: "../vm-core" } },
+        Dep { name: "zip", source: .Blood },
+    ]
+}

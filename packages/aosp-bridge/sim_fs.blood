@@ -353,3 +353,45 @@ pub fn simfs_digest(fs: SimFs) -> u64 {
     }
     hash
 }
+
+pub fn simfs_write_bytes(mut fs: SimFs, raw_path: str, data: [u8]) -> i32 {
+    let p = normalize_sim_path(raw_path)
+    let copy: Vec<u8> = Vec.with_capacity(data.len())
+    let k: u64 = 0u64
+    while k < data.len() {
+        copy.push(data[k])
+        k += 1u64
+    }
+    match simfs_find_file(fs, p) {
+        .Some(idx) => {
+            fs.files[idx].data = copy
+            fs.files[idx].exists = true
+        },
+        .None => {
+            fs.files.push(SimFsFile {
+                path: p,
+                data: copy,
+                exists: true,
+            })
+        },
+    }
+    data.len().to_i32()
+}
+
+pub fn simfs_read_bytes(fs: SimFs, raw_path: str) -> Option<Vec<u8>> {
+    let p = normalize_sim_path(raw_path)
+    match simfs_find_file(fs, p) {
+        .Some(idx) => {
+            let src = fs.files[idx].data
+            let out: Vec<u8> = Vec.with_capacity(src.len())
+            let k: u64 = 0u64
+            while k < src.len() {
+                out.push(src[k])
+                k += 1u64
+            }
+            Option.Some(out)
+        },
+        .None => Option.None,
+    }
+}
+

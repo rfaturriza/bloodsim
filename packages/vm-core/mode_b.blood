@@ -1,0 +1,223 @@
+// Mode B native multi-thread escalation, Safepoint STW GC coordinator, and JNI HandleTable (`packages/vm-core`).
+// Pure Blood, caps: [], zero std.Unsafe.
+namespace vm_core
+
+@derive(Eq, Show, Copy)
+pub enum JniRefKind {
+    Local,
+    Global,
+    WeakGlobal,
+}
+
+@derive(Copy)
+pub struct JniHandleEntry {
+    pub handle: u64,
+    pub obj_ref: u32,
+    pub kind: JniRefKind,
+    pub frame_depth: u32,
+    pub alive: bool,
+}
+
+pub struct JniHandleTable {
+    pub entries: Vec<JniHandleEntry>,
+    pub next_handle: u64,
+    pub frame_depth: u32,
+}
+
+pub fn new_jni_handle_table() -> JniHandleTable {
+    JniHandleTable {
+        entries: Vec.new(),
+        next_handle: 1u64,
+        frame_depth: 0u32,
+    }
+}
+
+pub fn jni_push_local_frame(mut t: JniHandleTable) {
+    t.frame_depth += 1u32
+}
+
+pub fn jni_pop_local_frame(mut t: JniHandleTable) -> u64 {
+    let freed: u64 = 0u64
+    let cur = t.frame_depth
+    let i: u64 = 0u64
+    while i < t.entries.len() {
+        if t.entries[i].alive && t.entries[i].kind == JniRefKind.Local && t.entries[i].frame_depth == cur {
+            t.entries[i].alive = false
+            freed += 1u64
+        }
+        i += 1u64
+    }
+    if t.frame_depth > 0u32 {
+        t.frame_depth -= 1u32
+    }
+    freed
+}
+
+fn jni_alloc_handle(mut t: JniHandleTable, obj_ref: u32, kind: JniRefKind) -> u64 {
+    if obj_ref == NULL_REF {
+        return 0u64
+    }
+    let h = t.next_handle
+    t.next_handle += 1u64
+    t.entries.push(JniHandleEntry {
+        handle: h,
+        obj_ref: obj_ref,
+        kind: kind,
+        frame_depth: t.frame_depth,
+        alive: true,
+    })
+    h
+}
+
+pub fn jni_new_local_ref(mut t: JniHandleTable, obj_ref: u32) -> u64 {
+    jni_alloc_handle(mut t, obj_ref, JniRefKind.Local)
+}
+
+pub fn jni_new_global_ref(mut t: JniHandleTable, obj_ref: u32) -> u64 {
+    jni_alloc_handle(mut t, obj_ref, JniRefKind.Global)
+}
+
+pub fn jni_new_weak_global_ref(mut t: JniHandleTable, obj_ref: u32) -> u64 {
+    jni_alloc_handle(mut t, obj_ref, JniRefKind.WeakGlobal)
+}
+
+pub fn jni_delete_global_ref(mut t: JniHandleTable, handle: u64) -> bool {
+    let i: u64 = 0u64
+    while i < t.entries.len() {
+        if t.entries[i].alive && t.entries[i].handle == handle && t.entries[i].kind == JniRefKind.Global {
+            t.entries[i].alive = false
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+pub fn jni_delete_weak_global_ref(mut t: JniHandleTable, handle: u64) -> bool {
+    let i: u64 = 0u64
+    while i < t.entries.len() {
+        if t.entries[i].alive && t.entries[i].handle == handle && t.entries[i].kind == JniRefKind.WeakGlobal {
+            t.entries[i].alive = false
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+pub fn jni_resolve_handle(t: JniHandleTable, handle: u64) -> Option<u32> {
+    if handle == 0u64 {
+        return Option.None
+    }
+    let i: u64 = 0u64
+    while i < t.entries.len() {
+        if t.entries[i].alive && t.entries[i].handle == handle {
+            return Option.Some(t.entries[i].obj_ref)
+        }
+        i += 1u64
+    }
+    Option.None
+}
+
+// Strong GC roots only (Local + Global). WeakGlobal refs do not keep objects alive.
+pub fn jni_collect_gc_roots(t: JniHandleTable) -> Vec<u32> {
+    let out: Vec<u32> = Vec.new()
+    let i: u64 = 0u64
+    while i < t.entries.len() {
+        if t.entries[i].alive && t.entries[i].kind != JniRefKind.WeakGlobal {
+            out.push(t.entries[i].obj_ref)
+        }
+        i += 1u64
+    }
+    out
+}
+
+pub fn jni_sweep_weak_refs(mut t: JniHandleTable, live_refs: [u32]) -> u64 {
+    let cleared: u64 = 0u64
+    let i: u64 = 0u64
+    while i < t.entries.len() {
+        if t.entries[i].alive && t.entries[i].kind == JniRefKind.WeakGlobal {
+            let target = t.entries[i].obj_ref
+            let found = false
+            let k: u64 = 0u64
+            while k < live_refs.len() {
+                if live_refs[k] == target {
+                    found = true
+                    break
+                }
+                k += 1u64
+            }
+            if !found {
+                t.entries[i].alive = false
+                t.entries[i].obj_ref = NULL_REF
+                cleared += 1u64
+            }
+        }
+        i += 1u64
+    }
+    cleared
+}
+
+pub struct SafepointCoordinator {
+    pub requested: std.sync.Atomic<u32>,
+    pub active_threads: std.sync.Atomic<u32>,
+    pub parked_threads: std.sync.Atomic<u32>,
+    pub stw_epoch: std.sync.Atomic<u64>,
+}
+
+pub fn new_safepoint_coordinator() -> SafepointCoordinator {
+    SafepointCoordinator {
+        requested: std.sync.Atomic.new(0u32),
+        active_threads: std.sync.Atomic.new(1u32),
+        parked_threads: std.sync.Atomic.new(0u32),
+        stw_epoch: std.sync.Atomic.new(0u64),
+    }
+}
+
+pub fn safepoint_request_stw(sc: SafepointCoordinator) {
+    sc.requested.store(1u32, std.sync.Ordering.Release)
+}
+
+pub fn safepoint_poll_and_park(sc: SafepointCoordinator) -> bool {
+    if sc.requested.load(std.sync.Ordering.Acquire) == 0u32 {
+        return false
+    }
+    let _ = sc.parked_threads.fetch_add(1u32, std.sync.Ordering.AcqRel)
+    true
+}
+
+pub fn safepoint_finish_stw(sc: SafepointCoordinator) -> u64 {
+    sc.parked_threads.store(0u32, std.sync.Ordering.Release)
+    sc.requested.store(0u32, std.sync.Ordering.Release)
+    sc.stw_epoch.fetch_add(1u64, std.sync.Ordering.AcqRel) + 1u64
+}
+
+pub fn vm_escalate_mode_b(mut vm: Vm, reason: str) -> bool {
+    if vm.mode_b {
+        return false
+    }
+    vm.mode_b = true
+    vm.mode_b_reason = reason.clone()
+    vm.heap.snapshots.clear()
+    vm.clinit_snapshots.clear()
+    vm.heap.active_cp_id = Option.None
+    true
+}
+
+pub fn vm_run_stw_gc(mut vm: Vm) -> u64 {
+    safepoint_request_stw(vm.safepoint)
+    let _ = safepoint_poll_and_park(vm.safepoint)
+    let jni_roots = jni_collect_gc_roots(vm.jni_handles)
+    let reclaimed = vm_collect_garbage(mut vm, jni_roots)
+    let live_refs: Vec<u32> = Vec.new()
+    let i: u64 = 0u64
+    while i < vm.heap.objects.len() {
+        if vm.heap.objects[i].alive {
+            live_refs.push(vm.heap.objects[i].addr)
+        }
+        i += 1u64
+    }
+    let _cleared = jni_sweep_weak_refs(mut vm.jni_handles, live_refs)
+    let _ep = safepoint_finish_stw(vm.safepoint)
+    reclaimed
+}

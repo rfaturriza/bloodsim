@@ -190,3 +190,57 @@ pub fn load_apk_splits(archives: [Vec<u8>]) -> ApkArchive fails { ApkError } {
         native_libs: native_libs,
     }
 }
+
+pub struct ApkRawEntry {
+    pub path: str,
+    pub bytes: Vec<u8>,
+}
+
+pub fn apk_extract_native_libs(bytes: [u8]) -> Vec<ApkRawEntry> fails { ApkError } {
+    let opts = zip.Options {}
+    let archive = try {
+        zip.Archive.from_bytes_with(bytes, opts)?
+    } catch {
+        e => fail ApkError.Zip(e)
+    }
+    let out: Vec<ApkRawEntry> = Vec.new()
+    let entries = archive.entries()
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let name = entries[i].path
+        if extract_abi_segment(name) is .Some(_) {
+            let raw = try {
+                archive.bytes_at(i, opts)?
+            } catch {
+                e => fail ApkError.Zip(e)
+            }
+            out.push(ApkRawEntry { path: name.clone(), bytes: raw })
+        }
+        i += 1u64
+    }
+    out
+}
+
+pub fn apk_read_asset(bytes: [u8], asset_path: str) -> Option<Vec<u8>> fails { ApkError } {
+    let opts = zip.Options {}
+    let archive = try {
+        zip.Archive.from_bytes_with(bytes, opts)?
+    } catch {
+        e => fail ApkError.Zip(e)
+    }
+    let entries = archive.entries()
+    let i: u64 = 0u64
+    while i < entries.len() {
+        if entries[i].path == asset_path {
+            let raw = try {
+                archive.bytes_at(i, opts)?
+            } catch {
+                e => fail ApkError.Zip(e)
+            }
+            return Option.Some(raw)
+        }
+        i += 1u64
+    }
+    Option.None
+}
+

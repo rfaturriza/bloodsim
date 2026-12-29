@@ -1,0 +1,346 @@
+// Browser Live Preview (`bloodsim serve`) — HTTP + RFC 6455 WebSocket streaming off BSIMFB01 Shm Ring.
+// Zero FFI, zero std.Unsafe. Uses Blood std.crypto.sha1 + render_pipeline.base64_encode.
+namespace gui_shell
+
+pub fn ws_compute_accept_key(client_key: str) -> str {
+    let combined = "${client_key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+    let digest = std.crypto.sha1(std.bytes.of_str(combined))
+    let dvec: Vec<u8> = Vec.with_capacity(20u64)
+    let i: u64 = 0u64
+    while i < 20u64 {
+        dvec.push(digest[i])
+        i += 1u64
+    }
+    render_pipeline.base64_encode(dvec)
+}
+
+pub fn ws_encode_frame(opcode: u8, payload: [u8]) -> Vec<u8> {
+    let plen = payload.len()
+    let out: Vec<u8> = Vec.with_capacity(plen + 10u64)
+    out.push(0x80u8 | (opcode & 0x0Fu8))
+    if plen < 126u64 {
+        out.push(plen.to_u8())
+    } else if plen <= 65535u64 {
+        out.push(126u8)
+        out.push(((plen >> 8u64) & 0xFFu64).to_u8())
+        out.push((plen & 0xFFu64).to_u8())
+    } else {
+        out.push(127u8)
+        let s: u64 = 56u64
+        while true {
+            out.push(((plen >> s) & 0xFFu64).to_u8())
+            if s == 0u64 { break }
+            s -= 8u64
+        }
+    }
+    let i: u64 = 0u64
+    while i < plen {
+        out.push(payload[i])
+        i += 1u64
+    }
+    out
+}
+
+pub fn ws_encode_text_frame(payload: str) -> Vec<u8> {
+    ws_encode_frame(0x1u8, std.bytes.of_str(payload))
+}
+
+pub fn ws_decode_client_frame(raw: [u8]) -> Option<(u8, Vec<u8>)> {
+    if raw.len() < 2u64 { return Option.None }
+    let opcode = raw[0] & 0x0Fu8
+    let masked = (raw[1] & 0x80u8) != 0u8
+    let len_code = (raw[1] & 0x7Fu8).to_u64()
+    let pos: u64 = 2u64
+    let plen: u64 = len_code
+    if len_code == 126u64 {
+        if raw.len() < 4u64 { return Option.None }
+        plen = (raw[2].to_u64() << 8u64) | raw[3].to_u64()
+        pos = 4u64
+    } else if len_code == 127u64 {
+        if raw.len() < 10u64 { return Option.None }
+        plen = 0u64
+        let i: u64 = 0u64
+        while i < 8u64 {
+            plen = (plen << 8u64) | raw[2u64 + i].to_u64()
+            i += 1u64
+        }
+        pos = 10u64
+    }
+    let mask: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+    if masked {
+        if raw.len() < pos + 4u64 { return Option.None }
+        mask = [raw[pos], raw[pos + 1u64], raw[pos + 2u64], raw[pos + 3u64]]
+        pos += 4u64
+    }
+    if raw.len() < pos + plen { return Option.None }
+    let out: Vec<u8> = Vec.with_capacity(plen)
+    let i: u64 = 0u64
+    while i < plen {
+        let b = if masked { raw[pos + i] ^ mask[i & 3u64] } else { raw[pos + i] }
+        out.push(b)
+        i += 1u64
+    }
+    Option.Some((opcode, out))
+}
+
+fn wp_trim_ascii(s: str) -> str {
+    let start: u64 = 0u64
+    let end = s.len()
+    while start < end && (s.byte(start) == 32u8 || s.byte(start) == 9u8) { start += 1u64 }
+    while end > start && (s.byte(end - 1u64) == 32u8 || s.byte(end - 1u64) == 9u8 || s.byte(end - 1u64) == 13u8 || s.byte(end - 1u64) == 10u8) {
+        end -= 1u64
+    }
+    let out: Vec<u8> = Vec.with_capacity(end - start)
+    let i = start
+    while i < end { out.push(s.byte(i)); i += 1u64 }
+    std.text.from_utf8_lossy(out)
+}
+
+fn wp_ascii_lower(ch: u8) -> u8 {
+    if ch >= 65u8 && ch <= 90u8 { ch + 32u8 } else { ch }
+}
+
+fn wp_header_value(req: str, target_lower: str) -> Option<str> {
+    let cur: Vec<u8> = Vec.new()
+    let i: u64 = 0u64
+    while i <= req.len() {
+        let is_end = i == req.len()
+        let ch = if is_end { 10u8 } else { req.byte(i) }
+        if ch == 10u8 {
+            let line = wp_trim_ascii(std.text.from_utf8_lossy(cur))
+            cur = Vec.new()
+            if line.len() > target_lower.len() + 1u64 && line.byte(target_lower.len()) == 58u8 {
+                let matched = true
+                let k: u64 = 0u64
+                while k < target_lower.len() {
+                    if wp_ascii_lower(line.byte(k)) != target_lower.byte(k) {
+                        matched = false
+                        break
+                    }
+                    k += 1u64
+                }
+                if matched {
+                    let v: Vec<u8> = Vec.new()
+                    k = target_lower.len() + 1u64
+                    while k < line.len() { v.push(line.byte(k)); k += 1u64 }
+                    return Option.Some(wp_trim_ascii(std.text.from_utf8_lossy(v)))
+                }
+            }
+        } else if ch != 13u8 {
+            cur.push(ch)
+        }
+        i += 1u64
+    }
+    Option.None
+}
+
+fn wp_first_line(req: str) -> str {
+    let out: Vec<u8> = Vec.new()
+    let i: u64 = 0u64
+    while i < req.len() {
+        let ch = req.byte(i)
+        if ch == 10u8 || ch == 13u8 { break }
+        out.push(ch)
+        i += 1u64
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+fn wp_lease_label(code: u32) -> str {
+    if code == 1u32 { "HumanPaused" }
+    else if code == 2u32 { "HumanTakeover" }
+    else { "AgentOwned" }
+}
+
+fn wp_build_frame_json(shm_path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let (hdr, rgba) = fs_shm_read_active_frame(shm_path)?
+    let p_dig = render_pipeline.pixels_fnv1a_digest(rgba)
+    let png = render_pipeline.png_encode_rgba(hdr.width, hdr.height, rgba)
+    let b64 = render_pipeline.base64_encode(png)
+    "{\"type\":\"frame\",\"magic\":\"BSIMFB01\",\"width\":${hdr.width},\"height\":${hdr.height},\"seq\":${hdr.write_seq},\"render_state\":${hdr.render_state},\"lease\":\"${wp_lease_label(hdr.input_lease)}\",\"pixels_digest\":${p_dig},\"png_bytes\":${png.len()},\"png_base64\":\"${b64}\"}"
+}
+
+fn wp_html_page() -> str {
+    "<!doctype html><html><head><meta charset=\"utf-8\"><title>BloodSim Live Preview</title><style>body{background:#111;color:#eee;font-family:sans-serif;text-align:center;margin:20px}canvas{border:1px solid #444;cursor:crosshair}button{margin:4px;padding:6px 12px}</style></head><body><h2>BloodSim Live Preview (BSIMFB01)</h2><div id=\"meta\">connecting...</div><div><button onclick=\"send('PAUSE')\">Pause</button><button onclick=\"send('TAKEOVER')\">Take Over</button><button onclick=\"send('HANDBACK')\">Hand Back</button><button onclick=\"send('KEY BACK')\">Back</button></div><br><canvas id=\"fb\" width=\"360\" height=\"640\"></canvas><script>const cv=document.getElementById('fb'),ctx=cv.getContext('2d'),meta=document.getElementById('meta');const ws=new WebSocket('ws://'+location.host+'/ws');function send(c){ws.send(c);}ws.onmessage=(e)=>{const m=JSON.parse(e.data);if(m.type==='frame'){meta.textContent='seq='+m.seq+' lease='+m.lease+' '+m.width+'x'+m.height;const img=new Image();img.onload=()=>{cv.width=m.width;cv.height=m.height;ctx.drawImage(img,0,0);};img.src='data:image/png;base64,'+m.png_base64;}};cv.onclick=(e)=>{const r=cv.getBoundingClientRect();send('TAP '+Math.round(e.clientX-r.left)+' '+Math.round(e.clientY-r.top));};</script></body></html>"
+}
+
+fn wp_send_http_bytes(fd: std.os.Fd, status: str, ctype: str, body: [u8]) needs { std.sys.Net } fails { std.sys.IoError } {
+    let hdr = "HTTP/1.1 ${status}\r\nContent-Type: ${ctype}\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n"
+    std.sys.Net.send(fd, std.bytes.of_str(hdr))?
+    std.sys.Net.send(fd, body)?
+}
+
+fn wp_dispatch_cmd(
+    mut ctrl_opt: Option<mcp_adb.McpController>,
+    producer_port: u16,
+    shm_path: str,
+    mut write_seq: u64,
+    cmd: str,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Random } fails { std.sys.IoError } {
+    match move ctrl_opt {
+        .Some(ctrl) => {
+            let err_opt = try {
+                if cmd == "TAKEOVER" {
+                    let _ = mcp_adb.arbiter_set_lease(mut ctrl.arbiter, mcp_adb.InputLease.HumanTakeover)
+                    update_header_state(ctrl, shm_path, write_seq)?
+                } else if cmd == "PAUSE" {
+                    let _ = mcp_adb.arbiter_set_lease(mut ctrl.arbiter, mcp_adb.InputLease.HumanPaused)
+                    update_header_state(ctrl, shm_path, write_seq)?
+                } else if cmd == "HANDBACK" || cmd == "RESUME" {
+                    let _ = mcp_adb.arbiter_set_lease(mut ctrl.arbiter, mcp_adb.InputLease.AgentOwned)
+                    ctrl.session.ui_revision += 1u64
+                    update_header_state(ctrl, shm_path, write_seq)?
+                } else if str_starts(cmd, "TAP ") {
+                    let toks = split_space_tokens(cmd)
+                    if toks.len() >= 3u64 {
+                        let _ = try {
+                            let _ = mcp_adb.controller_exec_tool(mut ctrl, "tap", "{\"x\":${toks[1]},\"y\":${toks[2]}}", "human")?
+                        } catch { _ => {} }
+                        publish_if_live(mut ctrl, shm_path, mut write_seq)?
+                    }
+                } else if str_starts(cmd, "KEY ") {
+                    let key = substr_from(cmd, 4u64)
+                    let _ = try {
+                        let _ = mcp_adb.controller_exec_tool(mut ctrl, "press_key", "{\"key\":\"${key}\"}", "human")?
+                    } catch { _ => {} }
+                    publish_if_live(mut ctrl, shm_path, mut write_seq)?
+                }
+                Option<std.sys.IoError>.None
+            } catch {
+                e => Option.Some(e),
+            }
+            ctrl_opt = Option.Some(ctrl)
+            match err_opt {
+                .Some(e) => fail e,
+                .None => {},
+            }
+        },
+        .None => {
+            ctrl_opt = Option.None
+            if producer_port > 0u16 && cmd != "FRAME" {
+                let _ = try { send_line(producer_port, cmd)? } catch { _ => "" }
+            }
+        },
+    }
+}
+
+pub fn run_web_preview_server(
+    move ctrl_opt: Option<mcp_adb.McpController>,
+    http_port: u16,
+    producer_port: u16,
+    shm_path: str,
+    max_requests: u64,
+) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError } {
+    let write_seq: u64 = 0u64
+    let run_err = try {
+        match move ctrl_opt {
+            .Some(ctrl) => {
+                let err_opt = try {
+                    aosp_bridge.session_sync_display_list(mut ctrl.session, Option.None)
+                    fs_shm_init(shm_path, ctrl.session.display_cfg.width_px, ctrl.session.display_cfg.height_px)?
+                    let _rgba = render_pipeline.rp_attach_viewer(mut ctrl.session.render, Option.None)
+                    publish_if_live(mut ctrl, shm_path, mut write_seq)?
+                    Option<std.sys.IoError>.None
+                } catch {
+                    e => Option.Some(e),
+                }
+                ctrl_opt = Option.Some(ctrl)
+                match err_opt {
+                    .Some(e) => fail e,
+                    .None => {},
+                }
+            },
+            .None => {
+                ctrl_opt = Option.None
+            },
+        }
+
+        let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: http_port }
+        let opts = std.sys.ListenOptions { reuse_addr: true, backlog: 16 }
+        let listener = std.sys.Net.listen(addr, opts)?
+        defer { std.sys.Net.close_quiet(move listener) }
+        std.sys.Stdio.write_out("SERVE_READY http://127.0.0.1:${http_port} ws://127.0.0.1:${http_port}/ws shm=${shm_path}\n")?
+
+        let handled: u64 = 0u64
+        let running = true
+        while running && (max_requests == 0u64 || handled < max_requests) {
+            let conn = std.sys.Net.accept(listener)?
+            defer { std.sys.Net.close_quiet(move conn) }
+            handled += 1u64
+            let req_buf = std.bytes.Bytes.new()
+            let n = std.sys.Net.recv_upto(conn, mut req_buf, 16384u64)?
+            if n == 0u64 { continue }
+            let req = req_buf.into_str_lossy()
+            let req_line = wp_first_line(req)
+
+            if str_starts(req_line, "GET /ws") {
+                match wp_header_value(req, "sec-websocket-key") {
+                    .Some(key) => {
+                        let accept = ws_compute_accept_key(key)
+                        let hs = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n"
+                        std.sys.Net.send(conn, std.bytes.of_str(hs))?
+                        let init_json = wp_build_frame_json(shm_path)?
+                        std.sys.Net.send(conn, ws_encode_text_frame(init_json))?
+
+                        let ws_open = true
+                        while ws_open {
+                            let fbuf = std.bytes.Bytes.new()
+                            let fn_read = try {
+                                std.sys.Net.recv_upto(conn, mut fbuf, 65536u64)?
+                            } catch {
+                                _ => 0u64,
+                            }
+                            if fn_read == 0u64 { break }
+                            match ws_decode_client_frame(fbuf.into_vec()) {
+                                .Some((op, payload)) => {
+                                    if op == 0x8u8 {
+                                        let _ = try { std.sys.Net.send(conn, ws_encode_frame(0x8u8, []))? } catch { _ => {} }
+                                        ws_open = false
+                                    } else if op == 0x9u8 {
+                                        std.sys.Net.send(conn, ws_encode_frame(0xAu8, payload))?
+                                    } else if op == 0x1u8 {
+                                        let cmd = strip_crlf(std.text.from_utf8_lossy(payload))
+                                        wp_dispatch_cmd(mut ctrl_opt, producer_port, shm_path, mut write_seq, cmd)?
+                                        let fj = wp_build_frame_json(shm_path)?
+                                        std.sys.Net.send(conn, ws_encode_text_frame(fj))?
+                                    }
+                                },
+                                .None => {
+                                    ws_open = false
+                                },
+                            }
+                        }
+                    },
+                    .None => {
+                        wp_send_http_bytes(conn, "400 Bad Request", "text/plain", std.bytes.of_str("missing Sec-WebSocket-Key"))?
+                    },
+                }
+            } else if str_starts(req_line, "GET /status") {
+                let (hdr, rgba) = fs_shm_read_active_frame(shm_path)?
+                let p_dig = render_pipeline.pixels_fnv1a_digest(rgba)
+                let body = "{\"magic\":\"BSIMFB01\",\"width\":${hdr.width},\"height\":${hdr.height},\"write_seq\":${hdr.write_seq},\"render_state\":${hdr.render_state},\"input_lease\":\"${wp_lease_label(hdr.input_lease)}\",\"pixels_digest\":${p_dig}}"
+                wp_send_http_bytes(conn, "200 OK", "application/json", std.bytes.of_str(body))?
+            } else if str_starts(req_line, "GET /frame.png") {
+                let (hdr, rgba) = fs_shm_read_active_frame(shm_path)?
+                let png = render_pipeline.png_encode_rgba(hdr.width, hdr.height, rgba)
+                wp_send_http_bytes(conn, "200 OK", "image/png", png)?
+            } else if str_starts(req_line, "POST /shutdown") {
+                wp_send_http_bytes(conn, "200 OK", "application/json", std.bytes.of_str("{\"status\":\"stopping\"}"))?
+                running = false
+            } else {
+                wp_send_http_bytes(conn, "200 OK", "text/html; charset=utf-8", std.bytes.of_str(wp_html_page()))?
+            }
+        }
+        Option<std.sys.IoError>.None
+    } catch {
+        e => Option.Some(e),
+    }
+    match move ctrl_opt {
+        .Some(ctrl) => mcp_adb.close_mcp_controller(move ctrl),
+        .None => {},
+    }
+    match run_err {
+        .Some(e) => fail e,
+        .None => 0u8,
+    }
+}

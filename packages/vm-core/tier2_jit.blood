@@ -1,0 +1,470 @@
+// Tier-2 Content-Addressed Hot-Method Native Code Emitter (`packages/vm-core`).
+// Emits pure-Blood machine code for verified Dalvik integer/loop/branch bytecode
+// targeting Linux x86_64 (SysV), Windows x86_64 (MS64), and AArch64 (AAPCS64).
+// Zero std.Unsafe, zero FFI; execution delegates to `packages/ffi-external`.
+namespace vm_core
+
+@derive(Eq, Show, Copy)
+pub enum Tier2Arch {
+    LinuxX64,
+    WindowsX64,
+    Aarch64,
+}
+
+pub fn tier2_host_arch() -> Tier2Arch {
+    if std.os.host_cpu() is .Aarch64 {
+        Tier2Arch.Aarch64
+    } else if std.os.target() is .Windows {
+        Tier2Arch.WindowsX64
+    } else {
+        Tier2Arch.LinuxX64
+    }
+}
+
+pub fn tier2_arch_tag(arch: Tier2Arch) -> u8 {
+    match arch {
+        .LinuxX64 => 1u8,
+        .WindowsX64 => 2u8,
+        .Aarch64 => 3u8,
+    }
+}
+
+pub fn tier2_arch_name(arch: Tier2Arch) -> str {
+    match arch {
+        .LinuxX64 => "linux-x86_64",
+        .WindowsX64 => "windows-x86_64",
+        .Aarch64 => "aarch64",
+    }
+}
+
+pub enum Tier2CompileResult {
+    Compiled { code: Vec<u8>, insn_count: u64 },
+    DeoptUnsupported { opcode: u8, pc: u64 },
+}
+
+struct PatchFixup {
+    emit_off: u64,
+    target_pc: u64,
+    cond_code: u8,
+    is_uncond: bool,
+}
+
+fn t2_push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xFFu32).to_u8())
+    out.push(((v >> 8u32) & 0xFFu32).to_u8())
+    out.push(((v >> 16u32) & 0xFFu32).to_u8())
+    out.push(((v >> 24u32) & 0xFFu32).to_u8())
+}
+
+fn t2_write_u32_le(mut out: Vec<u8>, at: u64, v: u32) {
+    out[at] = (v & 0xFFu32).to_u8()
+    out[at + 1u64] = ((v >> 8u32) & 0xFFu32).to_u8()
+    out[at + 2u64] = ((v >> 16u32) & 0xFFu32).to_u8()
+    out[at + 3u64] = ((v >> 24u32) & 0xFFu32).to_u8()
+}
+
+fn t2_push_u64_le(mut out: Vec<u8>, v: u64) {
+    let i: u64 = 0u64
+    while i < 8u64 {
+        out.push(((v >> (i * 8u64)) & 0xFFu64).to_u8())
+        i += 1u64
+    }
+}
+
+fn t2_read_u32_le(b: [u8], at: u64) -> u32 {
+    b[at].to_u32()
+        | (b[at + 1u64].to_u32() << 8u32)
+        | (b[at + 2u64].to_u32() << 16u32)
+        | (b[at + 3u64].to_u32() << 24u32)
+}
+
+fn t2_read_u64_le(b: [u8], at: u64) -> u64 {
+    let acc: u64 = 0u64
+    let i: u64 = 0u64
+    while i < 8u64 {
+        acc = acc | (b[at + i].to_u64() << (i * 8u64))
+        i += 1u64
+    }
+    acc
+}
+
+fn x64_load_eax(mut out: Vec<u8>, reg: u64) {
+    out.push(0x8Bu8); out.push(0x44u8); out.push(0x24u8); out.push((reg * 4u64).to_u8())
+}
+
+fn x64_load_r9d(mut out: Vec<u8>, reg: u64) {
+    out.push(0x44u8); out.push(0x8Bu8); out.push(0x4Cu8); out.push(0x24u8); out.push((reg * 4u64).to_u8())
+}
+
+fn x64_store_eax(mut out: Vec<u8>, reg: u64) {
+    out.push(0x89u8); out.push(0x44u8); out.push(0x24u8); out.push((reg * 4u64).to_u8())
+}
+
+fn x64_mov_eax_imm(mut out: Vec<u8>, imm: i32) {
+    out.push(0xB8u8)
+    t2_push_u32_le(mut out, imm.to_u32())
+}
+
+fn x64_jcc_opcode(dalvik_if_op: u16) -> u8 {
+    // 0x32/0x38 eq -> 0x84, 0x33/0x39 ne -> 0x85, 0x34/0x3A lt -> 0x8C,
+    // 0x35/0x3B ge -> 0x8D, 0x36/0x3C gt -> 0x8F, 0x37/0x3D le -> 0x8E
+    let idx = if dalvik_if_op >= 0x38u16 { dalvik_if_op - 0x38u16 } else { dalvik_if_op - 0x32u16 }
+    if idx == 0u16 { 0x84u8 }
+    else if idx == 1u16 { 0x85u8 }
+    else if idx == 2u16 { 0x8Cu8 }
+    else if idx == 3u16 { 0x8Du8 }
+    else if idx == 4u16 { 0x8Fu8 }
+    else { 0x8Eu8 }
+}
+
+fn a64_cond_code(dalvik_if_op: u16) -> u8 {
+    // EQ=0, NE=1, LT=11, GE=10, GT=12, LE=13
+    let idx = if dalvik_if_op >= 0x38u16 { dalvik_if_op - 0x38u16 } else { dalvik_if_op - 0x32u16 }
+    if idx == 0u16 { 0u8 }
+    else if idx == 1u16 { 1u8 }
+    else if idx == 2u16 { 11u8 }
+    else if idx == 3u16 { 10u8 }
+    else if idx == 4u16 { 12u8 }
+    else { 13u8 }
+}
+
+fn a64_mov_w9_imm(mut out: Vec<u8>, imm: i32) {
+    let bits = imm.to_u32()
+    let lo = bits & 0xFFFFu32
+    let hi = (bits >> 16u32) & 0xFFFFu32
+    t2_push_u32_le(mut out, 0x52800009u32 | (lo << 5u32))
+    if hi != 0u32 {
+        t2_push_u32_le(mut out, 0x72A00009u32 | (hi << 5u32))
+    }
+}
+
+fn sign_ext_4(nibble: u16) -> i32 {
+    let v = (nibble & 0xFu16).to_i32()
+    if v >= 8 { v - 16 } else { v }
+}
+
+pub fn tier2_compile_code_item(code: DexCodeItem, arch: Tier2Arch) -> Tier2CompileResult {
+    let rcount = code.registers_size.to_u64()
+    let ins_sz = code.ins_size.to_u64()
+    if rcount > 8u64 || ins_sz > 3u64 || ins_sz > rcount || code.tries.len() > 0u64 {
+        let first_op = if code.insns.len() > 0u64 { (code.insns[0] & 0xFFu16).to_u8() } else { 0u8 }
+        return Tier2CompileResult.DeoptUnsupported { opcode: first_op, pc: 0u64 }
+    }
+
+    let out: Vec<u8> = Vec.new()
+    let pc_to_off: Vec<u64> = Vec.with_capacity(code.insns.len() + 1u64)
+    let k: u64 = 0u64
+    while k <= code.insns.len() {
+        pc_to_off.push(0u64)
+        k += 1u64
+    }
+    let fixups: Vec<PatchFixup> = Vec.new()
+    let ins_start = rcount - ins_sz
+    let is_a64 = arch == Tier2Arch.Aarch64
+
+    // Prologue: reserve 64-byte frame for up to 8 x 32-bit virtual registers (v0..v7)
+    if is_a64 {
+        t2_push_u32_le(mut out, 0xD10103FFu32) // sub sp, sp, #64
+        let ai: u64 = 0u64
+        while ai < ins_sz {
+            let vreg = (ins_start + ai).to_u32()
+            t2_push_u32_le(mut out, 0xB90003E0u32 | (vreg << 10u32) | ai.to_u32()) // str w0..w2, [sp, #vreg*4]
+            ai += 1u64
+        }
+    } else {
+        // sub rsp, 64
+        out.push(0x48u8); out.push(0x83u8); out.push(0xECu8); out.push(0x40u8)
+        let ai: u64 = 0u64
+        while ai < ins_sz {
+            let disp = ((ins_start + ai) * 4u64).to_u8()
+            if arch == Tier2Arch.WindowsX64 {
+                if ai == 0u64 {
+                    out.push(0x89u8); out.push(0x4Cu8); out.push(0x24u8); out.push(disp) // ecx
+                } else if ai == 1u64 {
+                    out.push(0x89u8); out.push(0x54u8); out.push(0x24u8); out.push(disp) // edx
+                } else {
+                    out.push(0x44u8); out.push(0x89u8); out.push(0x44u8); out.push(0x24u8); out.push(disp) // r8d
+                }
+            } else {
+                if ai == 0u64 {
+                    out.push(0x89u8); out.push(0x7Cu8); out.push(0x24u8); out.push(disp) // edi
+                } else if ai == 1u64 {
+                    out.push(0x89u8); out.push(0x74u8); out.push(0x24u8); out.push(disp) // esi
+                } else {
+                    out.push(0x89u8); out.push(0x54u8); out.push(0x24u8); out.push(disp) // edx
+                }
+            }
+            ai += 1u64
+        }
+    }
+
+    let pc: u64 = 0u64
+    let insn_count: u64 = 0u64
+    while pc < code.insns.len() {
+        pc_to_off[pc] = out.len()
+        let u0 = code.insns[pc]
+        let op = u0 & 0x00FFu16
+        let width = opcode_width(u0)
+        if pc + width > code.insns.len() {
+            return Tier2CompileResult.DeoptUnsupported { opcode: op.to_u8(), pc: pc }
+        }
+        insn_count += 1u64
+
+        if op == 0x00u16 {
+            // nop
+        } else if op == 0x01u16 { // move vA, vB
+            let va = ((u0 >> 8u16) & 0xFu16).to_u64()
+            let vb = ((u0 >> 12u16) & 0xFu16).to_u64()
+            if is_a64 {
+                t2_push_u32_le(mut out, 0xB94003E9u32 | (vb.to_u32() << 10u32))
+                t2_push_u32_le(mut out, 0xB90003E9u32 | (va.to_u32() << 10u32))
+            } else {
+                x64_load_eax(mut out, vb)
+                x64_store_eax(mut out, va)
+            }
+        } else if op == 0x0Fu16 { // return vA
+            let va = ((u0 >> 8u16) & 0xFFu16).to_u64()
+            if is_a64 {
+                t2_push_u32_le(mut out, 0xB94003E0u32 | (va.to_u32() << 10u32)) // ldr w0, [sp, #va*4]
+                t2_push_u32_le(mut out, 0x910103FFu32) // add sp, sp, #64
+                t2_push_u32_le(mut out, 0xD65F03C0u32) // ret
+            } else {
+                x64_load_eax(mut out, va)
+                out.push(0x48u8); out.push(0x83u8); out.push(0xC4u8); out.push(0x40u8)
+                out.push(0xC3u8)
+            }
+        } else if op == 0x12u16 { // const/4 vA, #+B
+            let va = ((u0 >> 8u16) & 0xFu16).to_u64()
+            let imm = sign_ext_4(u0 >> 12u16)
+            if is_a64 {
+                a64_mov_w9_imm(mut out, imm)
+                t2_push_u32_le(mut out, 0xB90003E9u32 | (va.to_u32() << 10u32))
+            } else {
+                x64_mov_eax_imm(mut out, imm)
+                x64_store_eax(mut out, va)
+            }
+        } else if op == 0x13u16 { // const/16 vA, #+BBBB
+            let va = ((u0 >> 8u16) & 0xFFu16).to_u64()
+            let imm = code.insns[pc + 1u64].to_i16().to_i32()
+            if is_a64 {
+                a64_mov_w9_imm(mut out, imm)
+                t2_push_u32_le(mut out, 0xB90003E9u32 | (va.to_u32() << 10u32))
+            } else {
+                x64_mov_eax_imm(mut out, imm)
+                x64_store_eax(mut out, va)
+            }
+        } else if op == 0x14u16 { // const vA, #+BBBBBBBB
+            let va = ((u0 >> 8u16) & 0xFFu16).to_u64()
+            let lo = code.insns[pc + 1u64].to_u32()
+            let hi = code.insns[pc + 2u64].to_u32()
+            let imm = (lo | (hi << 16u32)).to_i32()
+            if is_a64 {
+                a64_mov_w9_imm(mut out, imm)
+                t2_push_u32_le(mut out, 0xB90003E9u32 | (va.to_u32() << 10u32))
+            } else {
+                x64_mov_eax_imm(mut out, imm)
+                x64_store_eax(mut out, va)
+            }
+        } else if op == 0x28u16 || op == 0x29u16 { // goto / goto/16
+            let off = if op == 0x28u16 {
+                (u0 >> 8u16).to_u8().to_i8().to_i64()
+            } else {
+                code.insns[pc + 1u64].to_i16().to_i64()
+            }
+            let target_pc = (pc.to_i64() + off).to_u64()
+            fixups.push(PatchFixup { emit_off: out.len(), target_pc: target_pc, cond_code: 0u8, is_uncond: true })
+            if is_a64 {
+                t2_push_u32_le(mut out, 0x14000000u32)
+            } else {
+                out.push(0xE9u8); t2_push_u32_le(mut out, 0u32)
+            }
+        } else if op >= 0x32u16 && op <= 0x37u16 { // if-test vA, vB, +CCCC
+            let va = ((u0 >> 8u16) & 0xFu16).to_u64()
+            let vb = ((u0 >> 12u16) & 0xFu16).to_u64()
+            let target_pc = (pc.to_i64() + code.insns[pc + 1u64].to_i16().to_i64()).to_u64()
+            if is_a64 {
+                t2_push_u32_le(mut out, 0xB94003E9u32 | (va.to_u32() << 10u32))
+                t2_push_u32_le(mut out, 0xB94003EAu32 | (vb.to_u32() << 10u32))
+                t2_push_u32_le(mut out, 0x6B0A013Fu32) // cmp w9, w10
+                fixups.push(PatchFixup { emit_off: out.len(), target_pc: target_pc, cond_code: a64_cond_code(op), is_uncond: false })
+                t2_push_u32_le(mut out, 0x54000000u32 | a64_cond_code(op).to_u32())
+            } else {
+                x64_load_eax(mut out, va)
+                x64_load_r9d(mut out, vb)
+                out.push(0x44u8); out.push(0x39u8); out.push(0xC8u8) // cmp eax, r9d
+                fixups.push(PatchFixup { emit_off: out.len(), target_pc: target_pc, cond_code: x64_jcc_opcode(op), is_uncond: false })
+                out.push(0x0Fu8); out.push(x64_jcc_opcode(op)); t2_push_u32_le(mut out, 0u32)
+            }
+        } else if op >= 0x38u16 && op <= 0x3Du16 { // if-testz vA, +BBBB
+            let va = ((u0 >> 8u16) & 0xFFu16).to_u64()
+            let target_pc = (pc.to_i64() + code.insns[pc + 1u64].to_i16().to_i64()).to_u64()
+            if is_a64 {
+                t2_push_u32_le(mut out, 0xB94003E9u32 | (va.to_u32() << 10u32))
+                t2_push_u32_le(mut out, 0x7100013Fu32) // cmp w9, #0
+                fixups.push(PatchFixup { emit_off: out.len(), target_pc: target_pc, cond_code: a64_cond_code(op), is_uncond: false })
+                t2_push_u32_le(mut out, 0x54000000u32 | a64_cond_code(op).to_u32())
+            } else {
+                x64_load_eax(mut out, va)
+                out.push(0x85u8); out.push(0xC0u8) // test eax, eax
+                fixups.push(PatchFixup { emit_off: out.len(), target_pc: target_pc, cond_code: x64_jcc_opcode(op), is_uncond: false })
+                out.push(0x0Fu8); out.push(x64_jcc_opcode(op)); t2_push_u32_le(mut out, 0u32)
+            }
+        } else if op >= 0x90u16 && op <= 0x92u16 { // add/sub/mul-int vA, vB, vC
+            let va = ((u0 >> 8u16) & 0xFFu16).to_u64()
+            let u1 = code.insns[pc + 1u64]
+            let vb = (u1 & 0xFFu16).to_u64()
+            let vc = ((u1 >> 8u16) & 0xFFu16).to_u64()
+            if is_a64 {
+                t2_push_u32_le(mut out, 0xB94003E9u32 | (vb.to_u32() << 10u32))
+                t2_push_u32_le(mut out, 0xB94003EAu32 | (vc.to_u32() << 10u32))
+                if op == 0x90u16 { t2_push_u32_le(mut out, 0x0B0A0129u32) }
+                else if op == 0x91u16 { t2_push_u32_le(mut out, 0x4B0A0129u32) }
+                else { t2_push_u32_le(mut out, 0x1B0A7D29u32) }
+                t2_push_u32_le(mut out, 0xB90003E9u32 | (va.to_u32() << 10u32))
+            } else {
+                x64_load_eax(mut out, vb)
+                x64_load_r9d(mut out, vc)
+                if op == 0x90u16 { out.push(0x44u8); out.push(0x01u8); out.push(0xC8u8) }
+                else if op == 0x91u16 { out.push(0x44u8); out.push(0x29u8); out.push(0xC8u8) }
+                else { out.push(0x41u8); out.push(0x0Fu8); out.push(0xAFu8); out.push(0xC1u8) }
+                x64_store_eax(mut out, va)
+            }
+        } else if op >= 0xB0u16 && op <= 0xB2u16 { // add/sub/mul-int/2addr vA, vB
+            let va = ((u0 >> 8u16) & 0xFu16).to_u64()
+            let vb = ((u0 >> 12u16) & 0xFu16).to_u64()
+            if is_a64 {
+                t2_push_u32_le(mut out, 0xB94003E9u32 | (va.to_u32() << 10u32))
+                t2_push_u32_le(mut out, 0xB94003EAu32 | (vb.to_u32() << 10u32))
+                if op == 0xB0u16 { t2_push_u32_le(mut out, 0x0B0A0129u32) }
+                else if op == 0xB1u16 { t2_push_u32_le(mut out, 0x4B0A0129u32) }
+                else { t2_push_u32_le(mut out, 0x1B0A7D29u32) }
+                t2_push_u32_le(mut out, 0xB90003E9u32 | (va.to_u32() << 10u32))
+            } else {
+                x64_load_eax(mut out, va)
+                x64_load_r9d(mut out, vb)
+                if op == 0xB0u16 { out.push(0x44u8); out.push(0x01u8); out.push(0xC8u8) }
+                else if op == 0xB1u16 { out.push(0x44u8); out.push(0x29u8); out.push(0xC8u8) }
+                else { out.push(0x41u8); out.push(0x0Fu8); out.push(0xAFu8); out.push(0xC1u8) }
+                x64_store_eax(mut out, va)
+            }
+        } else if (op >= 0xD0u16 && op <= 0xD2u16) || (op >= 0xD8u16 && op <= 0xDAu16) {
+            // *-int/lit16 (22s) and *-int/lit8 (22b)
+            let is_lit8 = op >= 0xD8u16
+            let u1 = code.insns[pc + 1u64]
+            let va = if is_lit8 { ((u0 >> 8u16) & 0xFFu16).to_u64() } else { ((u0 >> 8u16) & 0xFu16).to_u64() }
+            let vb = if is_lit8 { (u1 & 0xFFu16).to_u64() } else { ((u0 >> 12u16) & 0xFu16).to_u64() }
+            let imm = if is_lit8 { (u1 >> 8u16).to_u8().to_i8().to_i32() } else { u1.to_i16().to_i32() }
+            let kind = if is_lit8 { op - 0xD8u16 } else { op - 0xD0u16 } // 0=add, 1=rsub, 2=mul
+            if is_a64 {
+                a64_mov_w9_imm(mut out, imm)
+                t2_push_u32_le(mut out, 0xB94003EAu32 | (vb.to_u32() << 10u32))
+                if kind == 0u16 { t2_push_u32_le(mut out, 0x0B0A0129u32) }
+                else if kind == 1u16 { t2_push_u32_le(mut out, 0x4B0A0129u32) } // imm - vb
+                else { t2_push_u32_le(mut out, 0x1B0A7D29u32) }
+                t2_push_u32_le(mut out, 0xB90003E9u32 | (va.to_u32() << 10u32))
+            } else {
+                x64_mov_eax_imm(mut out, imm)
+                x64_load_r9d(mut out, vb)
+                if kind == 0u16 { out.push(0x44u8); out.push(0x01u8); out.push(0xC8u8) }
+                else if kind == 1u16 { out.push(0x44u8); out.push(0x29u8); out.push(0xC8u8) } // imm - vb
+                else { out.push(0x41u8); out.push(0x0Fu8); out.push(0xAFu8); out.push(0xC1u8) }
+                x64_store_eax(mut out, va)
+            }
+        } else {
+            return Tier2CompileResult.DeoptUnsupported { opcode: op.to_u8(), pc: pc }
+        }
+        pc += width
+    }
+    pc_to_off[code.insns.len()] = out.len()
+
+    // Patch all relative branches
+    let f: u64 = 0u64
+    while f < fixups.len() {
+        let fx = fixups[f]
+        if fx.target_pc > code.insns.len() {
+            return Tier2CompileResult.DeoptUnsupported { opcode: 0x28u8, pc: fx.target_pc }
+        }
+        let target_off = pc_to_off[fx.target_pc]
+        if is_a64 {
+            let delta_insns = (target_off.to_i64() - fx.emit_off.to_i64()) / 4i64
+            if fx.is_uncond {
+                t2_write_u32_le(mut out, fx.emit_off, 0x14000000u32 | (delta_insns.to_u32() & 0x03FFFFFFu32))
+            } else {
+                let imm19 = (delta_insns.to_u32() & 0x7FFFFu32) << 5u32
+                t2_write_u32_le(mut out, fx.emit_off, 0x54000000u32 | imm19 | fx.cond_code.to_u32())
+            }
+        } else {
+            let disp_pos = if fx.is_uncond { fx.emit_off + 1u64 } else { fx.emit_off + 2u64 }
+            let next_rip = disp_pos + 4u64
+            let rel = (target_off.to_i64() - next_rip.to_i64()).to_i32()
+            t2_write_u32_le(mut out, disp_pos, rel.to_u32())
+        }
+        f += 1u64
+    }
+
+    Tier2CompileResult.Compiled { code: out, insn_count: insn_count }
+}
+
+// ---------- Content-Addressed BSIMT201 Artifact Codec ----------
+
+@overflow(wrap)
+fn t2_fnv1a(bytes: [u8]) -> u64 {
+    let h: u64 = 14695981039346656037u64
+    let prime: u64 = 1099511628211u64
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        h = (h ^ bytes[i].to_u64()) * prime
+        i += 1u64
+    }
+    h
+}
+
+pub fn tier2_encode_artifact(arch: Tier2Arch, method_idx: u32, code: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = [
+        66u8, 83u8, 73u8, 77u8, 84u8, 50u8, 48u8, 49u8, // "BSIMT201"
+        tier2_arch_tag(arch),
+        0u8, 0u8, 0u8,
+    ]
+    t2_push_u32_le(mut out, method_idx)
+    t2_push_u32_le(mut out, code.len().to_u32())
+    t2_push_u64_le(mut out, t2_fnv1a(code))
+    let i: u64 = 0u64
+    while i < code.len() {
+        out.push(code[i])
+        i += 1u64
+    }
+    out
+}
+
+pub fn tier2_decode_artifact(bytes: [u8], expected_arch: Tier2Arch, expected_method_idx: u32) -> Option<Vec<u8>> {
+    if bytes.len() < 28u64 {
+        return Option.None
+    }
+    if bytes[0] != 66u8 || bytes[1] != 83u8 || bytes[2] != 73u8 || bytes[3] != 77u8
+        || bytes[4] != 84u8 || bytes[5] != 50u8 || bytes[6] != 48u8 || bytes[7] != 49u8
+    {
+        return Option.None
+    }
+    if bytes[8] != tier2_arch_tag(expected_arch) {
+        return Option.None
+    }
+    let midx = t2_read_u32_le(bytes, 12u64)
+    if midx != expected_method_idx {
+        return Option.None
+    }
+    let clen = t2_read_u32_le(bytes, 16u64).to_u64()
+    if 28u64 + clen != bytes.len() {
+        return Option.None
+    }
+    let digest = t2_read_u64_le(bytes, 20u64)
+    let code: Vec<u8> = Vec.with_capacity(clen)
+    let i: u64 = 0u64
+    while i < clen {
+        code.push(bytes[28u64 + i])
+        i += 1u64
+    }
+    if t2_fnv1a(code) != digest {
+        return Option.None
+    }
+    Option.Some(code)
+}

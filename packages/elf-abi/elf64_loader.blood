@@ -1,0 +1,414 @@
+// Pure-Blood ELF64 shared-object loader, relocator, DT_NEEDED registry, and JNI_OnLoad runner (`packages/elf-abi`).
+// Delegates executable page mapping and indirect calls strictly to `packages/ffi-external` (ADR-0005).
+// Zero FFI declarations, zero std.Unsafe.
+namespace elf_abi
+
+@derive(Eq, Show)
+pub enum ElfLoadError {
+    Parse(ElfParseError),
+    Exec(ffi_external.ExecMemError),
+    WrongMachine(u16),
+    EmptySpan,
+    RelocOutOfBounds(u64),
+    UnsupportedPlatform,
+}
+
+pub struct RegisteredNative {
+    pub class_handle: u64,
+    pub method_name: str,
+    pub signature: str,
+    pub fn_ptr: u64,
+}
+
+pub struct LoadedElf {
+    pub soname: str,
+    pub exec_region: ffi_external.ExecRegion,
+    pub load_bias: u64,
+    pub min_vaddr: u64,
+    pub exports: Vec<(str, u64)>,
+    pub registered_natives: Vec<RegisteredNative>,
+    pub relocations_applied: u64,
+    pub arm64_tpidr_patches: u64,
+    pub jni_onload_version: i32,
+    pub pthread_escalated: bool,
+    pub ref_count: u32,
+}
+
+pub struct ElfRegistry {
+    pub libs: Vec<LoadedElf>,
+    pub shim: ffi_external.BionicShimSlab,
+    pub mode_b_triggered: bool,
+    pub total_relocations: u64,
+}
+
+fn expected_machine() -> u16 {
+    if std.os.host_cpu() is .Aarch64 { EM_AARCH64 } else { EM_X86_64 }
+}
+
+pub fn elf_registry_new() -> ElfRegistry needs { ffi_external.PosixExec, ffi_external.WinExec, ffi_external.DarwinJit, ffi_external.CApiDynLib } fails { ElfLoadError } {
+    let shim = try {
+        ffi_external.bionic_shim_slab_new()?
+    } catch {
+        e => fail ElfLoadError.Exec(e)
+    }
+    ElfRegistry {
+        libs: Vec.new(),
+        shim: shim,
+        mode_b_triggered: false,
+        total_relocations: 0u64,
+    }
+}
+
+fn lookup_loaded_export(libs: [LoadedElf], sym: str) -> u64 {
+    let i: u64 = 0u64
+    while i < libs.len() {
+        let exps = libs[i].exports
+        let k: u64 = 0u64
+        while k < exps.len() {
+            let (name, addr) = exps[k]
+            if name == sym {
+                return addr
+            }
+            k += 1u64
+        }
+        i += 1u64
+    }
+    0u64
+}
+
+fn lookup_local_export(exps: [(str, u64)], sym: str) -> u64 {
+    let k: u64 = 0u64
+    while k < exps.len() {
+        let (name, addr) = exps[k]
+        if name == sym {
+            return addr
+        }
+        k += 1u64
+    }
+    0u64
+}
+
+@overflow(wrap)
+fn add_i64_to_u64(base: u64, addend: i64) -> u64 {
+    (base.to_i64() + addend).to_u64()
+}
+
+pub fn elf_registry_load(
+    mut reg: ElfRegistry,
+    fallback_soname: str,
+    bytes: [u8],
+) -> u64 needs { ffi_external.PosixExec, ffi_external.WinExec, ffi_external.DarwinJit, ffi_external.CApiDynLib } fails { ElfLoadError } {
+    if std.os.target() is .Windows {
+        fail ElfLoadError.UnsupportedPlatform
+    }
+    let img = try {
+        parse_elf64_image(bytes)?
+    } catch {
+        e => fail ElfLoadError.Parse(e)
+    }
+    let want_mach = expected_machine()
+    if img.header.e_machine != want_mach {
+        fail ElfLoadError.WrongMachine(img.header.e_machine)
+    }
+
+    let pg = ffi_external.exec_page_size()
+    let min_va = ffi_external.exec_align_down(img.min_vaddr, pg)
+    let max_va = ffi_external.exec_align_up(img.max_vaddr, pg)
+    if max_va <= min_va {
+        fail ElfLoadError.EmptySpan
+    }
+    let span = max_va - min_va
+
+    // Allocate one contiguous RX-capable (staged RW) exec_reg so PC-relative addressing stays intact.
+    let exec_reg = try {
+        ffi_external.exec_region_alloc(span)?
+    } catch {
+        e => fail ElfLoadError.Exec(e)
+    }
+    let base = ffi_external.exec_region_base(exec_reg)
+    let load_bias = base - min_va
+    try {
+        ffi_external.exec_region_zero(exec_reg, 0u64, span)?
+    } catch {
+        e => {
+            ffi_external.exec_region_free(move exec_reg)
+            fail ElfLoadError.Exec(e)
+        }
+    }
+
+    // Copy PT_LOAD segments and optionally rewrite arm64 `mrs xN, tpidr_el0`
+    let tpidr_patches: u64 = 0u64
+    let pi: u64 = 0u64
+    while pi < img.phdrs.len() {
+        let p = img.phdrs[pi]
+        if p.p_type == PT_LOAD && p.p_filesz > 0u64 {
+            let dst_off = p.p_vaddr - min_va
+            let seg: Vec<u8> = Vec.with_capacity(p.p_filesz)
+            let k: u64 = 0u64
+            while k < p.p_filesz {
+                seg.push(bytes[p.p_offset + k])
+                k += 1u64
+            }
+            if img.header.e_machine == EM_AARCH64 && (p.p_flags & PF_X) != 0u32 && p.p_filesz >= 8u64 {
+                let rep = arm64_rewrite_tpidr_el0_bytes(mut seg, span - 8u64)
+                tpidr_patches += rep.patched_offsets.len()
+            }
+            try {
+                ffi_external.exec_region_write_bytes(exec_reg, dst_off, seg)?
+            } catch {
+                e => {
+                    ffi_external.exec_region_free(move exec_reg)
+                    fail ElfLoadError.Exec(e)
+                }
+            }
+        }
+        pi += 1u64
+    }
+
+    // Collect local exports before relocation so self-referencing GOT/PLT slots resolve cleanly.
+    let exports: Vec<(str, u64)> = Vec.new()
+    let si: u64 = 0u64
+    while si < img.symbols.len() {
+        let s = img.symbols[si]
+        let bind = s.st_info >> 4u8
+        if bind != STB_LOCAL && s.st_shndx != SHN_UNDEF && s.name.len() > 0u64 {
+            exports.push((s.name.clone(), add_i64_to_u64(load_bias, s.st_value.to_i64())))
+        }
+        si += 1u64
+    }
+
+    // Apply DT_RELA and DT_JMPREL relocations
+    let reloc_applied: u64 = 0u64
+    let irel_offs: Vec<(u64, u64)> = Vec.new()
+    let ri: u64 = 0u64
+    while ri < img.relas.len() {
+        let r = img.relas[ri]
+        let target_off = if r.r_offset >= min_va && r.r_offset + 8u64 <= max_va {
+            r.r_offset - min_va
+        } else {
+            ffi_external.exec_region_free(move exec_reg)
+            fail ElfLoadError.RelocOutOfBounds(r.r_offset)
+        }
+        let rt = r.r_type
+        if rt == R_X86_64_NONE || rt == R_AARCH64_NONE {
+            ri += 1u64
+            continue
+        }
+        if rt == R_X86_64_RELATIVE || rt == R_AARCH64_RELATIVE {
+            let val = add_i64_to_u64(load_bias, r.r_addend)
+            try { ffi_external.exec_region_write_u64(exec_reg, target_off, val)? } catch { e => { ffi_external.exec_region_free(move exec_reg); fail ElfLoadError.Exec(e) } }
+            reloc_applied += 1u64
+        } else if rt == R_X86_64_IRELATIVE || rt == R_AARCH64_IRELATIVE {
+            let resolver_va = add_i64_to_u64(load_bias, r.r_addend)
+            irel_offs.push((target_off, resolver_va - base))
+        } else if rt == R_X86_64_64 || rt == R_X86_64_GLOB_DAT || rt == R_X86_64_JUMP_SLOT
+            || rt == R_AARCH64_ABS64 || rt == R_AARCH64_GLOB_DAT || rt == R_AARCH64_JUMP_SLOT
+        {
+            let sym_idx = r.r_sym.to_u64()
+            let sym_addr: u64 = 0u64
+            if sym_idx < img.symbols.len() {
+                let sym = img.symbols[sym_idx]
+                if sym.st_shndx != SHN_UNDEF {
+                    sym_addr = load_bias + sym.st_value
+                } else if sym.name.len() > 0u64 {
+                    sym_addr = lookup_local_export(exports, sym.name)
+                    if sym_addr == 0u64 {
+                        sym_addr = lookup_loaded_export(reg.libs, sym.name)
+                    }
+                    if sym_addr == 0u64 {
+                        sym_addr = ffi_external.shim_lookup_stub(reg.shim, sym.name)
+                    }
+                    if sym_addr == 0u64 {
+                        sym_addr = ffi_external.bionic_resolve_host_symbol(reg.shim, sym.name)
+                    }
+                }
+            }
+            let final_val = add_i64_to_u64(sym_addr, r.r_addend)
+            try { ffi_external.exec_region_write_u64(exec_reg, target_off, final_val)? } catch { e => { ffi_external.exec_region_free(move exec_reg); fail ElfLoadError.Exec(e) } }
+            reloc_applied += 1u64
+        }
+        ri += 1u64
+    }
+
+    // Apply PT_GNU_RELRO read-only hardening (when not on macOS MAP_JIT single-page exec_reg)
+    let rpi: u64 = 0u64
+    while rpi < img.phdrs.len() {
+        let p = img.phdrs[rpi]
+        if p.p_type == PT_GNU_RELRO && p.p_memsz > 0u64 && !(std.os.target() is .MacOs) {
+            let relro_start = ffi_external.exec_align_down(p.p_vaddr - min_va, pg)
+            let relro_end = ffi_external.exec_align_down((p.p_vaddr - min_va) + p.p_memsz, pg)
+            if relro_end > relro_start {
+                let _ = try { ffi_external.exec_region_protect(exec_reg, relro_start, relro_end - relro_start, true, false, false)? } catch { _ => {} }
+            }
+        }
+        rpi += 1u64
+    }
+
+    // Flip executable PT_LOAD segments RW -> RX (strict W^X)
+    pi = 0u64
+    while pi < img.phdrs.len() {
+        let p = img.phdrs[pi]
+        if p.p_type == PT_LOAD && (p.p_flags & PF_X) != 0u32 && p.p_memsz > 0u64 {
+            let seg_off = p.p_vaddr - min_va
+            try {
+                ffi_external.exec_region_protect(exec_reg, seg_off, p.p_memsz, true, false, true)?
+            } catch {
+                e => {
+                    ffi_external.exec_region_free(move exec_reg)
+                    fail ElfLoadError.Exec(e)
+                }
+            }
+        }
+        pi += 1u64
+    }
+
+    // Resolve any IRELATIVE entries after executable segment is flipped RX
+    let iri: u64 = 0u64
+    while iri < irel_offs.len() {
+        let (t_off, r_off) = irel_offs[iri]
+        let resolved = try {
+            ffi_external.exec_call_i64_0(exec_reg, r_off)?.to_u64()
+        } catch {
+            _ => 0u64
+        }
+        let _ = try {
+            ffi_external.exec_region_write_u64(exec_reg, t_off, resolved)?
+        } catch {
+            _ => {}
+        }
+        reloc_applied += 1u64
+        iri += 1u64
+    }
+
+    // Run DT_INIT / DT_INIT_ARRAY constructors
+    if img.init_vaddr != 0u64 && img.init_vaddr >= min_va && img.init_vaddr < max_va {
+        let _ = try { ffi_external.exec_call_void_0(exec_reg, img.init_vaddr - min_va)? } catch { _ => {} }
+    }
+    if img.init_array_vaddr != 0u64 && img.init_array_sz >= 8u64 && img.init_array_vaddr >= min_va {
+        let ia_cnt = img.init_array_sz / 8u64
+        let ia_i: u64 = 0u64
+        while ia_i < ia_cnt {
+            let slot_off = (img.init_array_vaddr - min_va) + ia_i * 8u64
+            let fn_addr = try { ffi_external.exec_region_read_u64(exec_reg, slot_off)? } catch { _ => 0u64 }
+            if fn_addr >= base && fn_addr < base + span {
+                let _ = try { ffi_external.exec_call_void_0(exec_reg, fn_addr - base)? } catch { _ => {} }
+            }
+            ia_i += 1u64
+        }
+    }
+
+    // Invoke JNI_OnLoad(JavaVM*, NULL) if exported
+    let jni_ver: i32 = 0
+    let jni_onload_addr = lookup_local_export(exports, "JNI_OnLoad")
+    if jni_onload_addr >= base && jni_onload_addr < base + span {
+        let vm_ptr = ffi_external.shim_java_vm_ptr(reg.shim)
+        jni_ver = try {
+            ffi_external.exec_call_jni_onload(exec_reg, jni_onload_addr - base, vm_ptr)?
+        } catch {
+            _ => -1
+        }
+    }
+
+    // Capture any RegisterNatives entries recorded during JNI_OnLoad
+    let reg_raw = ffi_external.shim_read_registered_natives(reg.shim)
+    let reg_natives: Vec<RegisteredNative> = Vec.with_capacity(reg_raw.len())
+    let rni: u64 = 0u64
+    while rni < reg_raw.len() {
+        let (ch, mname, msig, fptr) = reg_raw[rni]
+        reg_natives.push(RegisteredNative {
+            class_handle: ch,
+            method_name: mname.clone(),
+            signature: msig.clone(),
+            fn_ptr: fptr,
+        })
+        rni += 1u64
+    }
+
+    let pt_cnt = ffi_external.shim_pthread_create_count(reg.shim)
+    let escalated = pt_cnt > 0u64
+    if escalated {
+        reg.mode_b_triggered = true
+    }
+    reg.total_relocations += reloc_applied
+
+    let soname = if img.soname.len() > 0u64 { img.soname.clone() } else { fallback_soname.clone() }
+    let idx = reg.libs.len()
+    reg.libs.push(LoadedElf {
+        soname: soname,
+        exec_region: exec_reg,
+        load_bias: load_bias,
+        min_vaddr: min_va,
+        exports: exports,
+        registered_natives: reg_natives,
+        relocations_applied: reloc_applied,
+        arm64_tpidr_patches: tpidr_patches,
+        jni_onload_version: jni_ver,
+        pthread_escalated: escalated,
+        ref_count: 1u32,
+    })
+    idx
+}
+
+pub fn elf_registry_dlsym(reg: ElfRegistry, sym: str) -> Option<(u64, u64)> {
+    let i: u64 = 0u64
+    while i < reg.libs.len() {
+        let lib = reg.libs[i]
+        let base = ffi_external.exec_region_base(lib.exec_region)
+        let sz = ffi_external.exec_region_size(lib.exec_region)
+        let k: u64 = 0u64
+        while k < lib.exports.len() {
+            let (name, addr) = lib.exports[k]
+            if name == sym && addr >= base && addr < base + sz {
+                return Option.Some((i, addr - base))
+            }
+            k += 1u64
+        }
+        let r: u64 = 0u64
+        while r < lib.registered_natives.len() {
+            let rn = lib.registered_natives[r]
+            if rn.method_name == sym && rn.fn_ptr >= base && rn.fn_ptr < base + sz {
+                return Option.Some((i, rn.fn_ptr - base))
+            }
+            r += 1u64
+        }
+        i += 1u64
+    }
+    Option.None
+}
+
+pub fn elf_registry_call_i64_3(
+    mut reg: ElfRegistry,
+    sym: str,
+    a0: i64,
+    a1: i64,
+    a2: i64,
+) -> Option<i64> needs { ffi_external.PosixExec, ffi_external.WinExec } {
+    let (lib_idx, off) = match elf_registry_dlsym(reg, sym) {
+        .Some(p) => p,
+        .None => return Option.None,
+    }
+    let res = try {
+        ffi_external.exec_call_i64_3(reg.libs[lib_idx].exec_region, off, a0, a1, a2)?
+    } catch {
+        _ => return Option.None,
+    }
+    let pt_cnt = ffi_external.shim_pthread_create_count(reg.shim)
+    if pt_cnt > 0u64 {
+        reg.mode_b_triggered = true
+        reg.libs[lib_idx].pthread_escalated = true
+    }
+    Option.Some(res)
+}
+
+pub fn elf_registry_free(move reg: ElfRegistry) needs { ffi_external.PosixExec, ffi_external.WinExec } {
+    let libs = reg.libs
+    while libs.len() > 0u64 {
+        try {
+            let lib = libs.pop()?
+            ffi_external.exec_region_free(move lib.exec_region)
+        } catch {
+            std.NotFound => {},
+        }
+    }
+    ffi_external.shim_slab_free(move reg.shim)
+}

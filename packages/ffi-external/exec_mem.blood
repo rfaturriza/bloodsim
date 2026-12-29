@@ -1,0 +1,803 @@
+// Safe bounds-checked executable memory regions, indirect native invocation,
+// and Bionic/JNI host shim slab (`packages/ffi-external`).
+// This is the SOLE workspace package declaring `extern service` (ADR-0005).
+// Public functions require ZERO `std.Unsafe` in their signatures by using `@ptr [u8]` memcpy/memset.
+namespace ffi_external
+
+pub extern service PosixExec {
+    fn mmap(addr: u64, len: std.ffi.CSize, prot: i32, flags: i32, fd: i32, offset: i64) -> u64 = "mmap"
+    fn mprotect(addr: u64, len: std.ffi.CSize, prot: i32) -> i32 = "mprotect"
+    fn munmap(addr: u64, len: std.ffi.CSize) -> i32 = "munmap"
+    fn memcpy_to(dst: u64, @ptr src: [u8], n: std.ffi.CSize) -> u64 = "memcpy"
+    fn memcpy_from(@ptr mut dst: [u8], src: u64, n: std.ffi.CSize) -> u64 = "memcpy"
+    fn memset(dst: u64, val: i32, n: std.ffi.CSize) -> u64 = "memset"
+
+    @indirect fn call_void_0(fp: u64)
+    @indirect fn call_i64_0(fp: u64) -> i64
+    @indirect fn call_i64_1(fp: u64, a0: i64) -> i64
+    @indirect fn call_i64_2(fp: u64, a0: i64, a1: i64) -> i64
+    @indirect fn call_i64_3(fp: u64, a0: i64, a1: i64, a2: i64) -> i64
+    @indirect fn call_i64_4(fp: u64, a0: i64, a1: i64, a2: i64, a3: i64) -> i64
+    @indirect fn call_jni_onload(fp: u64, vm: u64, reserved: u64) -> i32
+}
+
+pub extern service WinExec {
+    fn virtual_alloc(addr: u64, size: std.ffi.CSize, alloc_type: u32, protect: u32) -> u64 = "VirtualAlloc"
+    fn virtual_protect(addr: u64, size: std.ffi.CSize, new_protect: u32, mut old_protect: u32) -> i32 = "VirtualProtect"
+    fn virtual_free(addr: u64, size: std.ffi.CSize, free_type: u32) -> i32 = "VirtualFree"
+    fn memcpy_to(dst: u64, @ptr src: [u8], n: std.ffi.CSize) -> u64 = "memcpy"
+    fn memcpy_from(@ptr mut dst: [u8], src: u64, n: std.ffi.CSize) -> u64 = "memcpy"
+    fn memset(dst: u64, val: i32, n: std.ffi.CSize) -> u64 = "memset"
+
+    @indirect fn call_void_0(fp: u64)
+    @indirect fn call_i64_0(fp: u64) -> i64
+    @indirect fn call_i64_1(fp: u64, a0: i64) -> i64
+    @indirect fn call_i64_2(fp: u64, a0: i64, a1: i64) -> i64
+    @indirect fn call_i64_3(fp: u64, a0: i64, a1: i64, a2: i64) -> i64
+    @indirect fn call_i64_4(fp: u64, a0: i64, a1: i64, a2: i64, a3: i64) -> i64
+    @indirect fn call_jni_onload(fp: u64, vm: u64, reserved: u64) -> i32
+}
+
+const PROT_NONE: i32 = 0
+const PROT_READ_E: i32 = 1
+const PROT_WRITE_E: i32 = 2
+const PROT_EXEC_E: i32 = 4
+const MAP_PRIVATE_E: i32 = 2
+const MAP_ANON_LINUX: i32 = 0x20
+const MAP_JIT_ANON_MAC: i32 = 0x1802 // MAP_PRIVATE | MAP_JIT | MAP_ANON
+const MAP_FAILED_E: u64 = 18446744073709551615u64
+const WIN_MEM_COMMIT_RESERVE: u32 = 0x3000u32
+const WIN_MEM_RELEASE: u32 = 0x8000u32
+const WIN_PAGE_NOACCESS: u32 = 0x01u32
+const WIN_PAGE_READONLY: u32 = 0x02u32
+const WIN_PAGE_READWRITE: u32 = 0x04u32
+const WIN_PAGE_EXECUTE_READ: u32 = 0x20u32
+const RTLD_DEFAULT_DARWIN: u64 = 18446744073709551614u64 // (void*)-2
+
+@derive(Eq, Show, Copy)
+pub enum ExecMemError {
+    AllocFailed,
+    ProtectFailed,
+    OutOfBounds,
+    WxViolation,
+    UnsupportedPlatform,
+}
+
+pub struct ExecRegion {
+    priv base: u64,
+    priv size: u64,
+    priv is_windows: bool,
+    priv is_macos_jit: bool,
+}
+
+pub fn exec_page_size() -> u64 {
+    if std.os.target() is .MacOs { 16384u64 } else { 4096u64 }
+}
+
+pub fn exec_align_up(n: u64, align: u64) -> u64 {
+    if align <= 1u64 { return n }
+    ((n + align - 1u64) / align) * align
+}
+
+pub fn exec_align_down(n: u64, align: u64) -> u64 {
+    if align <= 1u64 { return n }
+    (n / align) * align
+}
+
+pub fn exec_region_alloc(size: u64) -> ExecRegion needs { PosixExec, WinExec, DarwinJit } fails { ExecMemError } {
+    if size == 0u64 {
+        fail ExecMemError.AllocFailed
+    }
+    let pg = exec_page_size()
+    let alloc_sz = exec_align_up(size, pg)
+    let csz = std.ffi.CSize.from_u64(alloc_sz)
+    if std.os.target() is .Windows {
+        let base = WinExec.virtual_alloc(0u64, csz, WIN_MEM_COMMIT_RESERVE, WIN_PAGE_READWRITE)
+        if base == 0u64 {
+            fail ExecMemError.AllocFailed
+        }
+        ExecRegion { base: base, size: alloc_sz, is_windows: true, is_macos_jit: false }
+    } else if std.os.target() is .MacOs {
+        let base = PosixExec.mmap(0u64, csz, PROT_READ_E | PROT_WRITE_E | PROT_EXEC_E, MAP_JIT_ANON_MAC, -1, 0i64)
+        if base == 0u64 || base == MAP_FAILED_E {
+            fail ExecMemError.AllocFailed
+        }
+        ExecRegion { base: base, size: alloc_sz, is_windows: false, is_macos_jit: true }
+    } else {
+        let base = PosixExec.mmap(0u64, csz, PROT_READ_E | PROT_WRITE_E, MAP_PRIVATE_E | MAP_ANON_LINUX, -1, 0i64)
+        if base == 0u64 || base == MAP_FAILED_E {
+            fail ExecMemError.AllocFailed
+        }
+        ExecRegion { base: base, size: alloc_sz, is_windows: false, is_macos_jit: false }
+    }
+}
+
+pub fn exec_region_alloc_rw(size: u64) -> ExecRegion needs { PosixExec, WinExec } fails { ExecMemError } {
+    if size == 0u64 {
+        fail ExecMemError.AllocFailed
+    }
+    let pg = exec_page_size()
+    let alloc_sz = exec_align_up(size, pg)
+    let csz = std.ffi.CSize.from_u64(alloc_sz)
+    if std.os.target() is .Windows {
+        let base = WinExec.virtual_alloc(0u64, csz, WIN_MEM_COMMIT_RESERVE, WIN_PAGE_READWRITE)
+        if base == 0u64 {
+            fail ExecMemError.AllocFailed
+        }
+        ExecRegion { base: base, size: alloc_sz, is_windows: true, is_macos_jit: false }
+    } else {
+        let flags = if std.os.target() is .MacOs { 0x1002 } else { MAP_PRIVATE_E | MAP_ANON_LINUX }
+        let base = PosixExec.mmap(0u64, csz, PROT_READ_E | PROT_WRITE_E, flags, -1, 0i64)
+        if base == 0u64 || base == MAP_FAILED_E {
+            fail ExecMemError.AllocFailed
+        }
+        ExecRegion { base: base, size: alloc_sz, is_windows: false, is_macos_jit: false }
+    }
+}
+
+pub fn exec_region_base(r: ExecRegion) -> u64 { r.base }
+pub fn exec_region_size(r: ExecRegion) -> u64 { r.size }
+
+pub fn exec_region_write_bytes(r: ExecRegion, off: u64, data: [u8]) needs { PosixExec, WinExec, DarwinJit } fails { ExecMemError } {
+    if off > r.size || data.len() > r.size - off {
+        fail ExecMemError.OutOfBounds
+    }
+    if data.len() == 0u64 {
+        return
+    }
+    let n = std.ffi.CSize.from_u64(data.len())
+    if std.os.target() is .MacOs {
+        DarwinJit.pthread_jit_write_protect_np(0)
+        let _ = PosixExec.memcpy_to(r.base + off, data, n)
+        DarwinJit.pthread_jit_write_protect_np(1)
+    } else if std.os.target() is .Windows {
+        let _ = WinExec.memcpy_to(r.base + off, data, n)
+    } else {
+        let _ = PosixExec.memcpy_to(r.base + off, data, n)
+    }
+}
+
+pub fn exec_region_zero(r: ExecRegion, off: u64, len: u64) needs { PosixExec, WinExec, DarwinJit } fails { ExecMemError } {
+    if off > r.size || len > r.size - off {
+        fail ExecMemError.OutOfBounds
+    }
+    if len == 0u64 {
+        return
+    }
+    let n = std.ffi.CSize.from_u64(len)
+    if std.os.target() is .MacOs {
+        DarwinJit.pthread_jit_write_protect_np(0)
+        let _ = PosixExec.memset(r.base + off, 0, n)
+        DarwinJit.pthread_jit_write_protect_np(1)
+    } else if std.os.target() is .Windows {
+        let _ = WinExec.memset(r.base + off, 0, n)
+    } else {
+        let _ = PosixExec.memset(r.base + off, 0, n)
+    }
+}
+
+pub fn exec_region_write_u32(r: ExecRegion, off: u64, v: u32) needs { PosixExec, WinExec, DarwinJit } fails { ExecMemError } {
+    let buf: [u8; 4] = [
+        (v & 0xFFu32).to_u8(),
+        ((v >> 8u32) & 0xFFu32).to_u8(),
+        ((v >> 16u32) & 0xFFu32).to_u8(),
+        ((v >> 24u32) & 0xFFu32).to_u8(),
+    ]
+    exec_region_write_bytes(r, off, buf)?
+}
+
+pub fn exec_region_write_u64(r: ExecRegion, off: u64, v: u64) needs { PosixExec, WinExec, DarwinJit } fails { ExecMemError } {
+    let buf: [u8; 8] = [
+        (v & 0xFFu64).to_u8(),
+        ((v >> 8u64) & 0xFFu64).to_u8(),
+        ((v >> 16u64) & 0xFFu64).to_u8(),
+        ((v >> 24u64) & 0xFFu64).to_u8(),
+        ((v >> 32u64) & 0xFFu64).to_u8(),
+        ((v >> 40u64) & 0xFFu64).to_u8(),
+        ((v >> 48u64) & 0xFFu64).to_u8(),
+        ((v >> 56u64) & 0xFFu64).to_u8(),
+    ]
+    exec_region_write_bytes(r, off, buf)?
+}
+
+pub fn exec_region_read_bytes(r: ExecRegion, off: u64, len: u64) -> Vec<u8> needs { PosixExec, WinExec } fails { ExecMemError } {
+    if off > r.size || len > r.size - off {
+        fail ExecMemError.OutOfBounds
+    }
+    let out: Vec<u8> = Vec.with_capacity(len)
+    let i: u64 = 0u64
+    while i < len {
+        out.push(0u8)
+        i += 1u64
+    }
+    if len == 0u64 {
+        return out
+    }
+    let n = std.ffi.CSize.from_u64(len)
+    if std.os.target() is .Windows {
+        let _ = WinExec.memcpy_from(mut out, r.base + off, n)
+    } else {
+        let _ = PosixExec.memcpy_from(mut out, r.base + off, n)
+    }
+    out
+}
+
+pub fn exec_region_read_u64(r: ExecRegion, off: u64) -> u64 needs { PosixExec, WinExec } fails { ExecMemError } {
+    let b = exec_region_read_bytes(r, off, 8u64)?
+    let acc: u64 = 0u64
+    let i: u64 = 0u64
+    while i < 8u64 {
+        acc = acc | (b[i].to_u64() << (i * 8u64))
+        i += 1u64
+    }
+    acc
+}
+
+pub fn exec_region_protect(
+    r: ExecRegion,
+    off: u64,
+    len: u64,
+    readable: bool,
+    writable: bool,
+    executable: bool,
+) needs { PosixExec, WinExec, DarwinJit } fails { ExecMemError } {
+    if writable && executable {
+        fail ExecMemError.WxViolation
+    }
+    if off > r.size || len > r.size - off {
+        fail ExecMemError.OutOfBounds
+    }
+    if len == 0u64 {
+        return
+    }
+    let pg = exec_page_size()
+    let aligned_off = exec_align_down(off, pg)
+    let end = exec_align_up(off + len, pg)
+    let span = if end > r.size { r.size - aligned_off } else { end - aligned_off }
+    let csz = std.ffi.CSize.from_u64(span)
+    if std.os.target() is .MacOs {
+        if executable {
+            DarwinJit.pthread_jit_write_protect_np(1)
+            DarwinJit.sys_icache_invalidate(r.base + aligned_off, csz)
+        }
+        return
+    }
+    if std.os.target() is .Windows {
+        let prot: u32 = if executable {
+            WIN_PAGE_EXECUTE_READ
+        } else if writable {
+            WIN_PAGE_READWRITE
+        } else if readable {
+            WIN_PAGE_READONLY
+        } else {
+            WIN_PAGE_NOACCESS
+        }
+        let old_prot: u32 = 0u32
+        if WinExec.virtual_protect(r.base + aligned_off, csz, prot, mut old_prot) == 0 {
+            fail ExecMemError.ProtectFailed
+        }
+    } else {
+        let prot = PROT_NONE
+        if readable { prot = prot | PROT_READ_E }
+        if writable { prot = prot | PROT_WRITE_E }
+        if executable { prot = prot | PROT_EXEC_E }
+        if PosixExec.mprotect(r.base + aligned_off, csz, prot) != 0 {
+            fail ExecMemError.ProtectFailed
+        }
+    }
+}
+
+pub fn exec_region_free(move r: ExecRegion) needs { PosixExec, WinExec } {
+    if r.base == 0u64 {
+        return
+    }
+    if std.os.target() is .Windows {
+        let _ = WinExec.virtual_free(r.base, std.ffi.CSize.from_u64(0u64), WIN_MEM_RELEASE)
+    } else {
+        let _ = PosixExec.munmap(r.base, std.ffi.CSize.from_u64(r.size))
+    }
+}
+
+pub fn exec_call_void_0(r: ExecRegion, entry_off: u64) needs { PosixExec, WinExec } fails { ExecMemError } {
+    if entry_off >= r.size { fail ExecMemError.OutOfBounds }
+    if std.os.target() is .Windows {
+        WinExec.call_void_0(r.base + entry_off)
+    } else {
+        PosixExec.call_void_0(r.base + entry_off)
+    }
+}
+
+pub fn exec_call_i64_0(r: ExecRegion, entry_off: u64) -> i64 needs { PosixExec, WinExec } fails { ExecMemError } {
+    if entry_off >= r.size { fail ExecMemError.OutOfBounds }
+    if std.os.target() is .Windows {
+        WinExec.call_i64_0(r.base + entry_off)
+    } else {
+        PosixExec.call_i64_0(r.base + entry_off)
+    }
+}
+
+pub fn exec_call_i64_1(r: ExecRegion, entry_off: u64, a0: i64) -> i64 needs { PosixExec, WinExec } fails { ExecMemError } {
+    if entry_off >= r.size { fail ExecMemError.OutOfBounds }
+    if std.os.target() is .Windows {
+        WinExec.call_i64_1(r.base + entry_off, a0)
+    } else {
+        PosixExec.call_i64_1(r.base + entry_off, a0)
+    }
+}
+
+pub fn exec_call_i64_2(r: ExecRegion, entry_off: u64, a0: i64, a1: i64) -> i64 needs { PosixExec, WinExec } fails { ExecMemError } {
+    if entry_off >= r.size { fail ExecMemError.OutOfBounds }
+    if std.os.target() is .Windows {
+        WinExec.call_i64_2(r.base + entry_off, a0, a1)
+    } else {
+        PosixExec.call_i64_2(r.base + entry_off, a0, a1)
+    }
+}
+
+pub fn exec_call_i64_3(r: ExecRegion, entry_off: u64, a0: i64, a1: i64, a2: i64) -> i64 needs { PosixExec, WinExec } fails { ExecMemError } {
+    if entry_off >= r.size { fail ExecMemError.OutOfBounds }
+    if std.os.target() is .Windows {
+        WinExec.call_i64_3(r.base + entry_off, a0, a1, a2)
+    } else {
+        PosixExec.call_i64_3(r.base + entry_off, a0, a1, a2)
+    }
+}
+
+pub fn exec_call_i64_4(r: ExecRegion, entry_off: u64, a0: i64, a1: i64, a2: i64, a3: i64) -> i64 needs { PosixExec, WinExec } fails { ExecMemError } {
+    if entry_off >= r.size { fail ExecMemError.OutOfBounds }
+    if std.os.target() is .Windows {
+        WinExec.call_i64_4(r.base + entry_off, a0, a1, a2, a3)
+    } else {
+        PosixExec.call_i64_4(r.base + entry_off, a0, a1, a2, a3)
+    }
+}
+
+pub fn exec_call_jni_onload(r: ExecRegion, entry_off: u64, vm_ptr: u64) -> i32 needs { PosixExec, WinExec } fails { ExecMemError } {
+    if entry_off >= r.size { fail ExecMemError.OutOfBounds }
+    if std.os.target() is .Windows {
+        WinExec.call_jni_onload(r.base + entry_off, vm_ptr, 0u64)
+    } else {
+        PosixExec.call_jni_onload(r.base + entry_off, vm_ptr, 0u64)
+    }
+}
+
+pub fn exec_read_u64_from_addr(addr: u64) -> u64 needs { PosixExec, WinExec } {
+    if addr == 0u64 {
+        return 0u64
+    }
+    let buf: Vec<u8> = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    let n = std.ffi.CSize.from_u64(8u64)
+    if std.os.target() is .Windows {
+        let _ = WinExec.memcpy_from(mut buf, addr, n)
+    } else {
+        let _ = PosixExec.memcpy_from(mut buf, addr, n)
+    }
+    let acc: u64 = 0u64
+    let i: u64 = 0u64
+    while i < 8u64 {
+        acc = acc | (buf[i].to_u64() << (i * 8u64))
+        i += 1u64
+    }
+    acc
+}
+
+pub fn exec_read_cstr_from_addr(addr: u64, max_len: u64) -> str needs { PosixExec, WinExec } {
+    if addr == 0u64 || max_len == 0u64 {
+        return ""
+    }
+    let out: Vec<u8> = Vec.new()
+    let one: Vec<u8> = [0u8]
+    let n = std.ffi.CSize.from_u64(1u64)
+    let i: u64 = 0u64
+    while i < max_len {
+        if std.os.target() is .Windows {
+            let _ = WinExec.memcpy_from(mut one, addr + i, n)
+        } else {
+            let _ = PosixExec.memcpy_from(mut one, addr + i, n)
+        }
+        if one[0] == 0u8 {
+            break
+        }
+        out.push(one[0])
+        i += 1u64
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+// ---------- Bionic & JNI Host Shim Slab ----------
+
+const OFF_ERRNO: u64 = 0x00u64
+const OFF_LOG_COUNT: u64 = 0x08u64
+const OFF_PTHREAD_COUNT: u64 = 0x10u64
+const OFF_HOST_PTHREAD_FP: u64 = 0x18u64
+const OFF_FIND_CLASS_CNT: u64 = 0x20u64
+const OFF_REG_NATIVES_CNT: u64 = 0x28u64
+const OFF_JAVAVM_PTR: u64 = 0x30u64
+const OFF_JNIENV_PTR: u64 = 0x38u64
+const OFF_JAVAVM_STRUCT: u64 = 0x100u64
+const OFF_JNIENV_STRUCT: u64 = 0x180u64
+const OFF_JAVAVM_VTABLE: u64 = 0x200u64
+const OFF_JNIENV_VTABLE: u64 = 0x400u64
+const OFF_REG_RING: u64 = 0x1000u64
+
+fn push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xFFu32).to_u8())
+    out.push(((v >> 8u32) & 0xFFu32).to_u8())
+    out.push(((v >> 16u32) & 0xFFu32).to_u8())
+    out.push(((v >> 24u32) & 0xFFu32).to_u8())
+}
+
+fn push_u64_le(mut out: Vec<u8>, v: u64) {
+    let i: u64 = 0u64
+    while i < 8u64 {
+        out.push(((v >> (i * 8u64)) & 0xFFu64).to_u8())
+        i += 1u64
+    }
+}
+
+fn emit_arm64_mov_imm64(mut out: Vec<u8>, rd: u32, val: u64) {
+    // movz xRd, #(val[15:0]), lsl #0
+    let w0 = 0xD2800000u32 | (((val & 0xFFFFu64).to_u32()) << 5u32) | (rd & 31u32)
+    push_u32_le(mut out, w0)
+    // movk xRd, #(val[31:16]), lsl #16
+    let w1 = 0xF2A00000u32 | ((((val >> 16u64) & 0xFFFFu64).to_u32()) << 5u32) | (rd & 31u32)
+    push_u32_le(mut out, w1)
+    // movk xRd, #(val[47:32]), lsl #32
+    let w2 = 0xF2C00000u32 | ((((val >> 32u64) & 0xFFFFu64).to_u32()) << 5u32) | (rd & 31u32)
+    push_u32_le(mut out, w2)
+    // movk xRd, #(val[63:48]), lsl #48
+    let w3 = 0xF2E00000u32 | ((((val >> 48u64) & 0xFFFFu64).to_u32()) << 5u32) | (rd & 31u32)
+    push_u32_le(mut out, w3)
+}
+
+fn sym_c_bytes(name: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(name.len() + 1u64)
+    let i: u64 = 0u64
+    while i < name.len() {
+        out.push(name.byte(i))
+        i += 1u64
+    }
+    out.push(0u8)
+    out
+}
+
+priv fn keep_shim_bytes(_v: Vec<u8>) {}
+
+pub struct BionicShimSlab {
+    priv state: ExecRegion,
+    priv code: ExecRegion,
+    priv host_libs: Vec<u64>,
+    pub stub_zero_fp: u64,
+    pub stub_errno_fp: u64,
+    pub stub_log_fp: u64,
+    pub stub_pthread_create_fp: u64,
+    pub stub_getenv_fp: u64,
+    pub stub_get_version_fp: u64,
+    pub stub_find_class_fp: u64,
+    pub stub_reg_natives_fp: u64,
+}
+
+fn lookup_host_sym_in_libs(libs: [u64], sym: str) -> u64 needs { CApiDynLib } {
+    if std.os.target() is .Windows {
+        return 0u64
+    }
+    let buf = sym_c_bytes(sym)
+    defer keep_shim_bytes(buf)
+    let i: u64 = 0u64
+    while i < libs.len() {
+        let fp = CApiDynLib.dlsym_bytes(libs[i], buf)
+        if fp != 0u64 {
+            return fp
+        }
+        i += 1u64
+    }
+    0u64
+}
+
+pub fn bionic_resolve_host_symbol(slab: BionicShimSlab, name: str) -> u64 needs { CApiDynLib } {
+    lookup_host_sym_in_libs(slab.host_libs, name)
+}
+
+pub fn bionic_shim_slab_new() -> BionicShimSlab needs { PosixExec, WinExec, DarwinJit, CApiDynLib } fails { ExecMemError } {
+    let state = exec_region_alloc_rw(16384u64)?
+    exec_region_zero(state, 0u64, 16384u64)?
+    let code = exec_region_alloc(16384u64)?
+    let sb = exec_region_base(state)
+    let cb = exec_region_base(code)
+
+    let host_libs: Vec<u64> = Vec.new()
+    if std.os.target() is .MacOs {
+        host_libs.push(RTLD_DEFAULT_DARWIN)
+    } else if std.os.target() is .Linux {
+        let h_libc = CApiDynLib.dlopen_lit(c"libc.so.6", 1)
+        if h_libc != 0u64 { host_libs.push(h_libc) }
+        let h_libm = CApiDynLib.dlopen_lit(c"libm.so.6", 1)
+        if h_libm != 0u64 { host_libs.push(h_libm) }
+        let h_pthread = CApiDynLib.dlopen_lit(c"libpthread.so.0", 1)
+        if h_pthread != 0u64 { host_libs.push(h_pthread) }
+        host_libs.push(0u64) // RTLD_DEFAULT on glibc = NULL
+    }
+
+    let host_pthread_create = lookup_host_sym_in_libs(host_libs, "pthread_create")
+    exec_region_write_u64(state, OFF_HOST_PTHREAD_FP, host_pthread_create)?
+
+    let off_zero: u64 = 0x000u64
+    let off_errno: u64 = 0x040u64
+    let off_log: u64 = 0x080u64
+    let off_pthread: u64 = 0x0C0u64
+    let off_getenv: u64 = 0x140u64
+    let off_getver: u64 = 0x1C0u64
+    let off_findcls: u64 = 0x200u64
+    let off_regnat: u64 = 0x280u64
+
+    if std.os.target() is .Linux && std.os.host_cpu() is .X86_64 {
+        // 1. stub_zero: xor eax, eax; ret
+        exec_region_write_bytes(code, off_zero, [0x31u8, 0xC0u8, 0xC3u8])?
+
+        // 2. stub_errno: movabs rax, state+OFF_ERRNO; ret
+        let s_errno: Vec<u8> = [0x48u8, 0xB8u8]
+        push_u64_le(mut s_errno, sb + OFF_ERRNO)
+        s_errno.push(0xC3u8)
+        exec_region_write_bytes(code, off_errno, s_errno)?
+
+        // 3. stub_android_log: lock inc [state+OFF_LOG_COUNT]; xor eax, eax; ret
+        let s_log: Vec<u8> = [0x48u8, 0xB8u8]
+        push_u64_le(mut s_log, sb + OFF_LOG_COUNT)
+        s_log.push(0xF0u8); s_log.push(0x48u8); s_log.push(0xFFu8); s_log.push(0x00u8)
+        s_log.push(0x31u8); s_log.push(0xC0u8); s_log.push(0xC3u8)
+        exec_region_write_bytes(code, off_log, s_log)?
+
+        // 4. stub_pthread_create_intercept: lock inc [state+OFF_PTHREAD_COUNT]; tail-jmp [state+OFF_HOST_PTHREAD_FP]
+        let s_pt: Vec<u8> = [0x48u8, 0xB8u8]
+        push_u64_le(mut s_pt, sb + OFF_PTHREAD_COUNT)
+        s_pt.push(0xF0u8); s_pt.push(0x48u8); s_pt.push(0xFFu8); s_pt.push(0x00u8)
+        s_pt.push(0x48u8); s_pt.push(0xB8u8)
+        push_u64_le(mut s_pt, sb + OFF_HOST_PTHREAD_FP)
+        s_pt.push(0x48u8); s_pt.push(0x8Bu8); s_pt.push(0x00u8) // mov rax, [rax]
+        s_pt.push(0x48u8); s_pt.push(0x85u8); s_pt.push(0xC0u8) // test rax, rax
+        s_pt.push(0x74u8); s_pt.push(0x02u8)                   // je +2
+        s_pt.push(0xFFu8); s_pt.push(0xE0u8)                   // jmp rax
+        s_pt.push(0xB8u8); push_u32_le(mut s_pt, 0xFFFFFFFFu32) // mov eax, -1
+        s_pt.push(0xC3u8)
+        exec_region_write_bytes(code, off_pthread, s_pt)?
+
+        // 5. stub_javavm_getenv(vm=rdi, penv=rsi, ver=rdx)
+        let s_env: Vec<u8> = [0x48u8, 0x85u8, 0xF6u8, 0x74u8, 0x10u8, 0x48u8, 0xB8u8]
+        push_u64_le(mut s_env, sb + OFF_JNIENV_STRUCT)
+        s_env.push(0x48u8); s_env.push(0x89u8); s_env.push(0x06u8) // mov [rsi], rax
+        s_env.push(0x31u8); s_env.push(0xC0u8); s_env.push(0xC3u8) // xor eax, eax; ret
+        s_env.push(0xB8u8); push_u32_le(mut s_env, 0xFFFFFFFFu32)
+        s_env.push(0xC3u8)
+        exec_region_write_bytes(code, off_getenv, s_env)?
+
+        // 6. stub_jni_get_version -> JNI_VERSION_1_6 (0x00010006)
+        let s_ver: Vec<u8> = [0xB8u8]
+        push_u32_le(mut s_ver, 0x00010006u32)
+        s_ver.push(0xC3u8)
+        exec_region_write_bytes(code, off_getver, s_ver)?
+
+        // 7. stub_jni_find_class -> atomic inc [state+OFF_FIND_CLASS_CNT] returning new handle
+        let s_fc: Vec<u8> = [0x48u8, 0xB8u8]
+        push_u64_le(mut s_fc, sb + OFF_FIND_CLASS_CNT)
+        s_fc.push(0xBAu8); push_u32_le(mut s_fc, 1u32)
+        s_fc.push(0xF0u8); s_fc.push(0x48u8); s_fc.push(0x0Fu8); s_fc.push(0xC1u8); s_fc.push(0x10u8)
+        s_fc.push(0x48u8); s_fc.push(0x8Du8); s_fc.push(0x42u8); s_fc.push(0x01u8)
+        s_fc.push(0xC3u8)
+        exec_region_write_bytes(code, off_findcls, s_fc)?
+
+        // 8. stub_jni_register_natives(env=rdi, clazz=rsi, methods_ptr=rdx, n_methods=rcx)
+        let s_rn: Vec<u8> = [0x49u8, 0xB8u8] // movabs r8, state+OFF_REG_NATIVES_CNT
+        push_u64_le(mut s_rn, sb + OFF_REG_NATIVES_CNT)
+        s_rn.push(0x4Du8); s_rn.push(0x8Bu8); s_rn.push(0x08u8) // mov r9, [r8]
+        s_rn.push(0x49u8); s_rn.push(0x83u8); s_rn.push(0xF9u8); s_rn.push(0x40u8) // cmp r9, 64
+        s_rn.push(0x73u8); s_rn.push(0x29u8) // jae fail (41 bytes ahead)
+        s_rn.push(0x4Fu8); s_rn.push(0x8Du8); s_rn.push(0x14u8); s_rn.push(0x49u8) // lea r10, [r9+r9*2]
+        s_rn.push(0x49u8); s_rn.push(0xC1u8); s_rn.push(0xE2u8); s_rn.push(0x03u8) // shl r10, 3
+        s_rn.push(0x49u8); s_rn.push(0xBBu8) // movabs r11, state+OFF_REG_RING
+        push_u64_le(mut s_rn, sb + OFF_REG_RING)
+        s_rn.push(0x4Du8); s_rn.push(0x01u8); s_rn.push(0xD3u8) // add r11, r10
+        s_rn.push(0x49u8); s_rn.push(0x89u8); s_rn.push(0x33u8) // mov [r11], rsi
+        s_rn.push(0x49u8); s_rn.push(0x89u8); s_rn.push(0x53u8); s_rn.push(0x08u8) // mov [r11+8], rdx
+        s_rn.push(0x49u8); s_rn.push(0x89u8); s_rn.push(0x4Bu8); s_rn.push(0x10u8) // mov [r11+16], rcx
+        s_rn.push(0x49u8); s_rn.push(0xFFu8); s_rn.push(0xC1u8) // inc r9
+        s_rn.push(0x4Du8); s_rn.push(0x89u8); s_rn.push(0x08u8) // mov [r8], r9
+        s_rn.push(0x31u8); s_rn.push(0xC0u8); s_rn.push(0xC3u8) // xor eax, eax; ret
+        s_rn.push(0xB8u8); push_u32_le(mut s_rn, 0xFFFFFFFFu32) // mov eax, -1
+        s_rn.push(0xC3u8)
+        exec_region_write_bytes(code, off_regnat, s_rn)?
+    } else if std.os.host_cpu() is .Aarch64 && !(std.os.target() is .Windows) {
+        // 1. stub_zero: mov x0, #0; ret
+        let a_zero: Vec<u8> = Vec.new()
+        push_u32_le(mut a_zero, 0xD2800000u32)
+        push_u32_le(mut a_zero, 0xD65F03C0u32)
+        exec_region_write_bytes(code, off_zero, a_zero)?
+
+        // 2. stub_errno
+        let a_errno: Vec<u8> = Vec.new()
+        emit_arm64_mov_imm64(mut a_errno, 0u32, sb + OFF_ERRNO)
+        push_u32_le(mut a_errno, 0xD65F03C0u32)
+        exec_region_write_bytes(code, off_errno, a_errno)?
+
+        // 3. stub_android_log
+        let a_log: Vec<u8> = Vec.new()
+        emit_arm64_mov_imm64(mut a_log, 9u32, sb + OFF_LOG_COUNT)
+        push_u32_le(mut a_log, 0xF940012Au32) // ldr x10, [x9]
+        push_u32_le(mut a_log, 0x9100054Au32) // add x10, x10, #1
+        push_u32_le(mut a_log, 0xF900012Au32) // str x10, [x9]
+        push_u32_le(mut a_log, 0xD2800000u32) // mov x0, #0
+        push_u32_le(mut a_log, 0xD65F03C0u32) // ret
+        exec_region_write_bytes(code, off_log, a_log)?
+
+        // 4. stub_pthread_create_intercept
+        let a_pt: Vec<u8> = Vec.new()
+        emit_arm64_mov_imm64(mut a_pt, 9u32, sb + OFF_PTHREAD_COUNT)
+        push_u32_le(mut a_pt, 0xF940012Au32) // ldr x10, [x9]
+        push_u32_le(mut a_pt, 0x9100054Au32) // add x10, x10, #1
+        push_u32_le(mut a_pt, 0xF900012Au32) // str x10, [x9]
+        push_u32_le(mut a_pt, 0xF940052Bu32) // ldr x11, [x9, #8]
+        push_u32_le(mut a_pt, 0xB400004Bu32) // cbz x11, +8
+        push_u32_le(mut a_pt, 0xD61F0160u32) // br x11
+        push_u32_le(mut a_pt, 0x92800000u32) // mov x0, #-1
+        push_u32_le(mut a_pt, 0xD65F03C0u32) // ret
+        exec_region_write_bytes(code, off_pthread, a_pt)?
+
+        // 5. stub_javavm_getenv(vm=x0, penv=x1, ver=x2)
+        let a_env: Vec<u8> = Vec.new()
+        push_u32_le(mut a_env, 0xB40000E1u32) // cbz x1, +28 (7 insns)
+        emit_arm64_mov_imm64(mut a_env, 9u32, sb + OFF_JNIENV_STRUCT)
+        push_u32_le(mut a_env, 0xF9000029u32) // str x9, [x1]
+        push_u32_le(mut a_env, 0xD2800000u32) // mov x0, #0
+        push_u32_le(mut a_env, 0xD65F03C0u32) // ret
+        push_u32_le(mut a_env, 0x92800000u32) // mov x0, #-1
+        push_u32_le(mut a_env, 0xD65F03C0u32) // ret
+        exec_region_write_bytes(code, off_getenv, a_env)?
+
+        // 6. stub_jni_get_version
+        let a_ver: Vec<u8> = Vec.new()
+        push_u32_le(mut a_ver, 0xD28000C0u32) // movz x0, #6
+        push_u32_le(mut a_ver, 0xF2A00020u32) // movk x0, #1, lsl #16
+        push_u32_le(mut a_ver, 0xD65F03C0u32)
+        exec_region_write_bytes(code, off_getver, a_ver)?
+
+        // 7. stub_jni_find_class
+        let a_fc: Vec<u8> = Vec.new()
+        emit_arm64_mov_imm64(mut a_fc, 9u32, sb + OFF_FIND_CLASS_CNT)
+        push_u32_le(mut a_fc, 0xF9400120u32) // ldr x0, [x9]
+        push_u32_le(mut a_fc, 0x91000400u32) // add x0, x0, #1
+        push_u32_le(mut a_fc, 0xF9000120u32) // str x0, [x9]
+        push_u32_le(mut a_fc, 0xD65F03C0u32)
+        exec_region_write_bytes(code, off_findcls, a_fc)?
+
+        // 8. stub_jni_register_natives(env=x0, clazz=x1, methods=x2, n=x3)
+        let a_rn: Vec<u8> = Vec.new()
+        emit_arm64_mov_imm64(mut a_rn, 9u32, sb + OFF_REG_NATIVES_CNT)
+        push_u32_le(mut a_rn, 0xF940012Au32) // ldr x10, [x9]
+        push_u32_le(mut a_rn, 0xF101015Fu32) // cmp x10, #64
+        push_u32_le(mut a_rn, 0x540001C2u32) // b.hs +56 (14 insns)
+        emit_arm64_mov_imm64(mut a_rn, 11u32, sb + OFF_REG_RING)
+        push_u32_le(mut a_rn, 0xD280030Cu32) // movz x12, #24
+        push_u32_le(mut a_rn, 0x9B0C2D4Bu32) // madd x11, x10, x12, x11
+        push_u32_le(mut a_rn, 0xF9000161u32) // str x1, [x11]
+        push_u32_le(mut a_rn, 0xF9000562u32) // str x2, [x11, #8]
+        push_u32_le(mut a_rn, 0xF9000963u32) // str x3, [x11, #16]
+        push_u32_le(mut a_rn, 0x9100054Au32) // add x10, x10, #1
+        push_u32_le(mut a_rn, 0xF900012Au32) // str x10, [x9]
+        push_u32_le(mut a_rn, 0xD2800000u32) // mov x0, #0
+        push_u32_le(mut a_rn, 0xD65F03C0u32) // ret
+        push_u32_le(mut a_rn, 0x92800000u32) // mov x0, #-1
+        push_u32_le(mut a_rn, 0xD65F03C0u32) // ret
+        exec_region_write_bytes(code, off_regnat, a_rn)?
+    }
+
+    exec_region_protect(code, 0u64, 16384u64, true, false, true)?
+
+    let stub_zero_fp = cb + off_zero
+    let stub_errno_fp = cb + off_errno
+    let stub_log_fp = cb + off_log
+    let stub_pthread_create_fp = cb + off_pthread
+    let stub_getenv_fp = cb + off_getenv
+    let stub_get_version_fp = cb + off_getver
+    let stub_find_class_fp = cb + off_findcls
+    let stub_reg_natives_fp = cb + off_regnat
+
+    // Wire JavaVM + JNIInvokeInterface
+    exec_region_write_u64(state, OFF_JAVAVM_PTR, sb + OFF_JAVAVM_STRUCT)?
+    exec_region_write_u64(state, OFF_JNIENV_PTR, sb + OFF_JNIENV_STRUCT)?
+    exec_region_write_u64(state, OFF_JAVAVM_STRUCT, sb + OFF_JAVAVM_VTABLE)?
+    let vm_i: u64 = 0u64
+    while vm_i < 16u64 {
+        exec_region_write_u64(state, OFF_JAVAVM_VTABLE + vm_i * 8u64, stub_zero_fp)?
+        vm_i += 1u64
+    }
+    exec_region_write_u64(state, OFF_JAVAVM_VTABLE + 4u64 * 8u64, stub_getenv_fp)? // AttachCurrentThread
+    exec_region_write_u64(state, OFF_JAVAVM_VTABLE + 6u64 * 8u64, stub_getenv_fp)? // GetEnv
+    exec_region_write_u64(state, OFF_JAVAVM_VTABLE + 7u64 * 8u64, stub_getenv_fp)? // AttachCurrentThreadAsDaemon
+
+    // Wire JNIEnv + JNINativeInterface (240 slots)
+    exec_region_write_u64(state, OFF_JNIENV_STRUCT, sb + OFF_JNIENV_VTABLE)?
+    let jni_i: u64 = 0u64
+    while jni_i < 240u64 {
+        exec_region_write_u64(state, OFF_JNIENV_VTABLE + jni_i * 8u64, stub_zero_fp)?
+        jni_i += 1u64
+    }
+    exec_region_write_u64(state, OFF_JNIENV_VTABLE + 4u64 * 8u64, stub_get_version_fp)?   // GetVersion
+    exec_region_write_u64(state, OFF_JNIENV_VTABLE + 6u64 * 8u64, stub_find_class_fp)?    // FindClass
+    exec_region_write_u64(state, OFF_JNIENV_VTABLE + 215u64 * 8u64, stub_reg_natives_fp)? // RegisterNatives
+
+    BionicShimSlab {
+        state: state,
+        code: code,
+        host_libs: host_libs,
+        stub_zero_fp: stub_zero_fp,
+        stub_errno_fp: stub_errno_fp,
+        stub_log_fp: stub_log_fp,
+        stub_pthread_create_fp: stub_pthread_create_fp,
+        stub_getenv_fp: stub_getenv_fp,
+        stub_get_version_fp: stub_get_version_fp,
+        stub_find_class_fp: stub_find_class_fp,
+        stub_reg_natives_fp: stub_reg_natives_fp,
+    }
+}
+
+pub fn shim_java_vm_ptr(slab: BionicShimSlab) -> u64 {
+    exec_region_base(slab.state) + OFF_JAVAVM_STRUCT
+}
+
+pub fn shim_jni_env_ptr(slab: BionicShimSlab) -> u64 {
+    exec_region_base(slab.state) + OFF_JNIENV_STRUCT
+}
+
+pub fn shim_pthread_create_count(slab: BionicShimSlab) -> u64 needs { PosixExec, WinExec } {
+    try { exec_region_read_u64(slab.state, OFF_PTHREAD_COUNT)? } catch { _ => 0u64 }
+}
+
+pub fn shim_android_log_count(slab: BionicShimSlab) -> u64 needs { PosixExec, WinExec } {
+    try { exec_region_read_u64(slab.state, OFF_LOG_COUNT)? } catch { _ => 0u64 }
+}
+
+// Returns list of (class_handle, method_name, signature, fn_ptr) captured via RegisterNatives.
+pub fn shim_read_registered_natives(slab: BionicShimSlab) -> Vec<(u64, str, str, u64)> needs { PosixExec, WinExec } {
+    let out: Vec<(u64, str, str, u64)> = Vec.new()
+    let count = try { exec_region_read_u64(slab.state, OFF_REG_NATIVES_CNT)? } catch { _ => 0u64 }
+    let capped = if count > 64u64 { 64u64 } else { count }
+    let i: u64 = 0u64
+    while i < capped {
+        let base_off = OFF_REG_RING + i * 24u64
+        let clazz = try { exec_region_read_u64(slab.state, base_off)? } catch { _ => 0u64 }
+        let methods_ptr = try { exec_region_read_u64(slab.state, base_off + 8u64)? } catch { _ => 0u64 }
+        let n_methods = try { exec_region_read_u64(slab.state, base_off + 16u64)? } catch { _ => 0u64 }
+        let cap_m = if n_methods > 32u64 { 32u64 } else { n_methods }
+        let m: u64 = 0u64
+        while m < cap_m && methods_ptr != 0u64 {
+            let entry_addr = methods_ptr + m * 24u64
+            let name_ptr = exec_read_u64_from_addr(entry_addr)
+            let sig_ptr = exec_read_u64_from_addr(entry_addr + 8u64)
+            let fn_ptr = exec_read_u64_from_addr(entry_addr + 16u64)
+            let mname = exec_read_cstr_from_addr(name_ptr, 128u64)
+            let msig = exec_read_cstr_from_addr(sig_ptr, 256u64)
+            out.push((clazz, mname, msig, fn_ptr))
+            m += 1u64
+        }
+        i += 1u64
+    }
+    out
+}
+
+pub fn shim_lookup_stub(slab: BionicShimSlab, sym: str) -> u64 {
+    if sym == "pthread_create" {
+        slab.stub_pthread_create_fp
+    } else if sym == "__android_log_print" || sym == "__android_log_write" || sym == "__android_log_vprint" {
+        slab.stub_log_fp
+    } else if sym == "__errno" || sym == "__errno_location" {
+        slab.stub_errno_fp
+    } else if sym == "__cxa_atexit" || sym == "__cxa_finalize" || sym == "__register_atfork" {
+        slab.stub_zero_fp
+    } else {
+        0u64
+    }
+}
+
+pub fn shim_slab_free(move slab: BionicShimSlab) needs { PosixExec, WinExec } {
+    exec_region_free(move slab.code)
+    exec_region_free(move slab.state)
+}

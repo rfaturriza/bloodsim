@@ -25,16 +25,22 @@ def free_port() -> int:
 
 def run_wait4_ms_rss(cmd: list[str]) -> tuple[float, int, str]:
     t0 = time.perf_counter_ns()
-    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    _, status, ru = os.wait4(p.pid, 0)
+    if hasattr(os, "wait4"):
+        p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        _, status, ru = os.wait4(p.pid, 0)
+        dt_ms = (time.perf_counter_ns() - t0) / 1e6
+        out = p.stdout.read() if p.stdout else ""
+        err = p.stderr.read() if p.stderr else ""
+        if status != 0:
+            raise RuntimeError(f"Benchmark command failed ({status}): {cmd}\n{out}\n{err}")
+        # Linux reports ru_maxrss in KiB; macOS reports bytes.
+        rss_kb = ru.ru_maxrss // 1024 if os.uname().sysname == "Darwin" else ru.ru_maxrss
+        return dt_ms, rss_kb, out
+    proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     dt_ms = (time.perf_counter_ns() - t0) / 1e6
-    out = p.stdout.read() if p.stdout else ""
-    err = p.stderr.read() if p.stderr else ""
-    if status != 0:
-        raise RuntimeError(f"Benchmark command failed ({status}): {cmd}\n{out}\n{err}")
-    # Linux reports ru_maxrss in KiB; macOS reports bytes.
-    rss_kb = ru.ru_maxrss // 1024 if os.uname().sysname == "Darwin" else ru.ru_maxrss
-    return dt_ms, rss_kb, out
+    if proc.returncode != 0:
+        raise RuntimeError(f"Benchmark command failed ({proc.returncode}): {cmd}\n{proc.stdout}\n{proc.stderr}")
+    return dt_ms, 0, proc.stdout
 
 
 def bench_bloodsim(bloodsim: str, runs: int) -> dict:
