@@ -83,6 +83,16 @@ test "pkg/ui Desktop GUI Shell layout, button routing, InputArbiter takeover, an
     assert state.dispatched_cmds[2u64] == "CONFIG posture unfolded"
     assert state.dispatched_cmds[3u64] == "CHECKPOINT ui_0"
 
+    let (pw, ph) = viewport_display_size(360u32, 640u32)
+    assert pw == 360.0 && ph == 640.0
+    let (lw, lh) = viewport_display_size(640u32, 360u32)
+    assert lw == 560.0 && lh == 315.0
+
+    let _ = desktop_on_offline(mut state, ShellMsg.ToggleLayoutBounds, ui.Cmds.new<ShellMsg>())
+    assert state.vm.layout_bounds_on
+    assert state.dispatched_cmds.len() == 5u64
+    assert state.dispatched_cmds[4u64] == "LAYOUT_BOUNDS on"
+
     // Verify ui.app.Runner headless lifecycle cleanly under ui.WindowHost
     provide { ui.WindowHost } {
         let r = ui.app.Runner.open_headless<ui.app.Main, ShellMsg>(.Scale1x)

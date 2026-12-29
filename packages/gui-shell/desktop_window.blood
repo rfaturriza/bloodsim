@@ -86,6 +86,22 @@ fn record_cmd(mut s: DesktopShellState, cmd: str) {
     s.status_toast = cmd.clone()
 }
 
+pub fn viewport_display_size(w_px: u32, h_px: u32) -> (f32, f32) {
+    if w_px == 0u32 || h_px == 0u32 {
+        return (360.0, 640.0)
+    }
+    let wf = w_px.to_i32().to_f32()
+    let hf = h_px.to_i32().to_f32()
+    let scale = 1.0
+    if wf * scale > 560.0 {
+        scale = 560.0 / wf
+    }
+    if hf * scale > 640.0 {
+        scale = 640.0 / hf
+    }
+    (wf * scale, hf * scale)
+}
+
 pub fn desktop_on_mut(mut s: DesktopShellState, move msg: ShellMsg, mut cmds: ui.Cmds<ShellMsg>) {
     match move msg {
         .PollFrame => {},
@@ -137,7 +153,7 @@ pub fn desktop_on_mut(mut s: DesktopShellState, move msg: ShellMsg, mut cmds: ui
         .ToggleLayoutBounds => {
             s.vm.layout_bounds_on = !s.vm.layout_bounds_on
             let st = if s.vm.layout_bounds_on { "on" } else { "off" }
-            s.status_toast = "Layout bounds ${st}"
+            record_cmd(mut s, "LAYOUT_BOUNDS ${st}")
         },
         .ViewportTap { x: x, y: y } => {
             record_cmd(mut s, "TAP ${x} ${y}")
@@ -179,7 +195,14 @@ pub fn desktop_draw(s: DesktopShellState, mut v: ui.View<ShellMsg>) {
     } else {
         ui.kit.BadgeTone.Accent
     }
-    v.col("root", ui.Box { gap: 10.0, pad: ui.Insets.all(12.0), w: .Fill, h: .Fill }) { mut v =>
+    let root_pad = if std.os.target() is .MacOs {
+        ui.Insets { left: 14.0, top: 36.0, right: 14.0, bottom: 14.0, specified: true }
+    } else {
+        ui.Insets.all(12.0)
+    }
+    let (disp_w, disp_h) = viewport_display_size(s.vm.width, s.vm.height)
+    let tap_cx = (s.vm.width / 2u32).to_i32()
+    v.col("root", ui.Box { gap: 10.0, pad: root_pad, w: .Fill, h: .Fill }) { mut v =>
         // Top Control Bar: Mode indicator badge + Pause/Takeover/Back/Detach
         v.row("topbar", ui.Box { gap: 8.0, align: .Center, w: .Fill }) { mut v =>
             v.label("BloodSim Desktop")
@@ -194,10 +217,10 @@ pub fn desktop_draw(s: DesktopShellState, mut v: ui.View<ShellMsg>) {
 
         // Main Split: Left Android Framebuffer Viewport, Right Device & Scrubber Inspector
         v.row("body", ui.Box { gap: 14.0, w: .Fill, h: .Fill }) { mut v =>
-            v.col("viewport_col", ui.Box { gap: 6.0, w: .Fixed { pt: 368.0 }, h: .Hug }) { mut v =>
+            v.col("viewport_col", ui.Box { gap: 6.0, w: .Fixed { pt: disp_w + 8.0 }, h: .Hug }) { mut v =>
                 if !s.frame_image.is_none() {
-                    v.image("android_fb", ui.Size.new(360.0, 640.0), s.frame_image)
-                    v.on_click(ShellMsg.ViewportTap { x: 180, y: 186 })
+                    v.image("android_fb", ui.Size.new(disp_w, disp_h), s.frame_image)
+                    v.on_click(ShellMsg.ViewportTap { x: tap_cx, y: 186 })
                 } else {
                     let fb_lbl = "BSIMFB01 ${s.vm.width}x${s.vm.height} seq=${s.vm.last_seq}"
                     ui.kit.button(
@@ -206,7 +229,7 @@ pub fn desktop_draw(s: DesktopShellState, mut v: ui.View<ShellMsg>) {
                         fb_lbl,
                         ui.kit.ButtonStyle { kind: .Secondary, size: .Lg, fill: true },
                         theme,
-                        ShellMsg.ViewportTap { x: 180, y: 186 },
+                        ShellMsg.ViewportTap { x: tap_cx, y: 186 },
                     )
                 }
                 v.label("Overlay: ${s.last_overlay_json}")
@@ -269,9 +292,15 @@ fn sync_shm_to_runner(
             let w_px = hdr.width.to_u64()
             let h_px = hdr.height.to_u64()
             if rgba.len() >= w_px * h_px * 4u64 && w_px > 0u64 && h_px > 0u64 {
-                let _ = r.with_window(ui.app.Main {}, |mut sh| {
-                    s.frame_image = sh.upload_image(rgba, w_px, h_px)
+                let uploaded = r.with_window(ui.app.Main {}, |mut sh| {
+                    let next_id = sh.replace_image(s.frame_image, rgba, w_px, h_px)
+                    if !next_id.is_none() {
+                        s.frame_image = next_id
+                    }
                 })
+                if uploaded && !s.frame_image.is_none() {
+                    r.invalidate(ui.app.Main {})
+                }
             }
         }
     } catch {
@@ -300,7 +329,7 @@ pub fn run_desktop_window_attach(
         cont = r.next(
             mut s,
             { _st, mut sh => {
-                sh.window(ui.app.Main {}, "BloodSim Live", 920.0, 740.0)
+                sh.window(ui.app.Main {}, "BloodSim Live", 980.0, 780.0)
                 sh.on_close(ShellMsg.DetachAndQuit)
                 sh.every("shm_poll", std.time.millis(16), ShellMsg.PollFrame)
             } },
@@ -318,7 +347,7 @@ pub fn run_desktop_window_attach(
                 i += 1u64
             }
             s.pending_cmds = rest
-            if cmd != "EXPORT_SIMREC" {
+            if cmd != "EXPORT_SIMREC" && !str_starts(cmd, "LAYOUT_BOUNDS ") {
                 try {
                     let resp = send_line(port, cmd)?
                     s.status_toast = resp
@@ -343,26 +372,36 @@ pub fn run_desktop_window_standalone(
     s.vm.width = ctrl.session.render.width
     s.vm.height = ctrl.session.render.height
     s.vm.last_seq = 1u64
+    s.last_overlay_json = "${s.vm.width}x${s.vm.height} | rev=${ctrl.session.ui_revision} | ${s.vm.lease_label}"
     let pending_rgba = init_rgba.clone()
+    let frame_dirty = true
 
     let r = ui.app.Runner.open<ui.app.Main, ShellMsg>()
     defer r.close()
     r.set_quit_policy(.Explicit)
-    r.set_idle_wait_ms(16u64)
+    r.set_idle_wait_ms(1u64)
 
     let cont = true
     while cont && !s.should_quit {
-        if pending_rgba.len() >= s.vm.width.to_u64() * s.vm.height.to_u64() * 4u64 {
+        if frame_dirty && pending_rgba.len() >= s.vm.width.to_u64() * s.vm.height.to_u64() * 4u64 {
             let w_px = s.vm.width.to_u64()
             let h_px = s.vm.height.to_u64()
-            let _ = r.with_window(ui.app.Main {}, |mut sh| {
-                s.frame_image = sh.upload_image(pending_rgba, w_px, h_px)
+            let uploaded = r.with_window(ui.app.Main {}, |mut sh| {
+                let next_id = sh.replace_image(s.frame_image, pending_rgba, w_px, h_px)
+                if !next_id.is_none() {
+                    s.frame_image = next_id
+                }
             })
+            if uploaded && !s.frame_image.is_none() {
+                frame_dirty = false
+                r.set_idle_wait_ms(16u64)
+                r.invalidate(ui.app.Main {})
+            }
         }
         cont = r.next(
             mut s,
             { _st, mut sh => {
-                sh.window(ui.app.Main {}, "BloodSim Desktop", 920.0, 740.0)
+                sh.window(ui.app.Main {}, "BloodSim Desktop", 980.0, 780.0)
                 sh.on_close(ShellMsg.DetachAndQuit)
             } },
             { _win, st, mut v => { desktop_draw(st, mut v) } },
@@ -381,10 +420,16 @@ pub fn run_desktop_window_standalone(
             s.pending_cmds = rest
             if cmd == "TAKEOVER" {
                 let _ = mcp_adb.arbiter_set_lease(mut ctrl.arbiter, mcp_adb.InputLease.HumanTakeover)
+                aosp_bridge.session_sync_display_list(mut ctrl.session, Option.Some(render_pipeline.clone_overlay(ctrl.arbiter.overlay)))
             } else if cmd == "PAUSE" {
                 let _ = mcp_adb.arbiter_set_lease(mut ctrl.arbiter, mcp_adb.InputLease.HumanPaused)
+                aosp_bridge.session_sync_display_list(mut ctrl.session, Option.Some(render_pipeline.clone_overlay(ctrl.arbiter.overlay)))
             } else if cmd == "HANDBACK" || cmd == "RESUME" {
                 let _ = mcp_adb.arbiter_set_lease(mut ctrl.arbiter, mcp_adb.InputLease.AgentOwned)
+                aosp_bridge.session_sync_display_list(mut ctrl.session, Option.Some(render_pipeline.clone_overlay(ctrl.arbiter.overlay)))
+            } else if str_starts(cmd, "LAYOUT_BOUNDS ") {
+                ctrl.arbiter.overlay.show_layout_bounds = (cmd == "LAYOUT_BOUNDS on")
+                aosp_bridge.session_sync_display_list(mut ctrl.session, Option.Some(render_pipeline.clone_overlay(ctrl.arbiter.overlay)))
             } else if str_starts(cmd, "TAP ") {
                 let toks = split_space_tokens(cmd)
                 if toks.len() >= 3u64 {
@@ -415,7 +460,9 @@ pub fn run_desktop_window_standalone(
             s.vm.width = ctrl.session.render.width
             s.vm.height = ctrl.session.render.height
             s.vm.last_seq += 1u64
+            s.last_overlay_json = "${s.vm.width}x${s.vm.height} | rev=${ctrl.session.ui_revision} | ${s.vm.lease_label}"
             pending_rgba = ctrl.session.render.last_rgba.clone()
+            frame_dirty = true
         }
     }
     render_pipeline.rp_detach_viewer(mut ctrl.session.render)
