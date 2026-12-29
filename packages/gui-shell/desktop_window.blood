@@ -4,7 +4,7 @@
 // rotate/foldable/theme/locale/font toggles, layout bounds switch, and Mode A checkpoint scrubber.
 namespace gui_shell
 
-@derive(Copy, Eq)
+@derive(Eq)
 pub enum ShellMsg {
     PollFrame,
     TogglePause,
@@ -16,6 +16,12 @@ pub enum ShellMsg {
     CycleFontScale,
     ToggleLayoutBounds,
     ViewportTap { x: i32, y: i32 },
+    ViewportDown { x: i32, y: i32 },
+    ViewportUp { x: i32, y: i32 },
+    ViewportScroll { x: i32, y: i32, dy_px: i32 },
+    ViewportText { text: str },
+    ViewportBackspace,
+    ViewportKey { key: str },
     PressBack,
     CreateCheckpoint,
     RewindCheckpoint { id: u32 },
@@ -34,6 +40,9 @@ pub struct DesktopShellState {
     pub paused: bool,
     pub takeover: bool,
     pub should_quit: bool,
+    pub drag_start_x: i32,
+    pub drag_start_y: i32,
+    pub dragging: bool,
     pub last_overlay_json: str,
     pub status_toast: str,
     pub dispatched_cmds: Vec<str>,
@@ -63,6 +72,9 @@ pub fn new_desktop_shell_state(port: u16, shm_path: str) -> DesktopShellState {
         paused: false,
         takeover: false,
         should_quit: false,
+        drag_start_x: 0,
+        drag_start_y: 0,
+        dragging: false,
         last_overlay_json: "{}",
         status_toast: "Ready",
         dispatched_cmds: Vec.new(),
@@ -100,6 +112,57 @@ pub fn viewport_display_size(w_px: u32, h_px: u32) -> (f32, f32) {
         scale = 640.0 / hf
     }
     (wf * scale, hf * scale)
+}
+
+fn map_viewport_point(lx: f32, ly: f32, rect: ui.Rect, vm_w: u32, vm_h: u32) -> (i32, i32) {
+    let w_lim = if vm_w > 0u32 { vm_w.to_i32() } else { 360 }
+    let h_lim = if vm_h > 0u32 { vm_h.to_i32() } else { 640 }
+    let rw = if rect.w > 0.0 { rect.w } else { 1.0 }
+    let rh = if rect.h > 0.0 { rect.h } else { 1.0 }
+    let ax = ((lx / rw) * w_lim.to_f32()).to_i32()
+    let ay = ((ly / rh) * h_lim.to_f32()).to_i32()
+    if ax < 0 { ax = 0 }
+    if ax >= w_lim { ax = w_lim - 1 }
+    if ay < 0 { ay = 0 }
+    if ay >= h_lim { ay = h_lim - 1 }
+    (ax, ay)
+}
+
+fn json_escape_basic(raw: str) -> str {
+    let out: Vec<u8> = Vec.with_capacity(raw.len())
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b == 34u8 {
+            out.push(92u8)
+            out.push(34u8)
+        } else if b == 92u8 {
+            out.push(92u8)
+            out.push(92u8)
+        } else if b == 10u8 || b == 13u8 || b == 9u8 {
+            out.push(32u8)
+        } else if b >= 32u8 {
+            out.push(b)
+        }
+        i += 1u64
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+fn pop_last_utf8_char(s: str) -> str {
+    let n = s.len()
+    if n == 0u64 { return "" }
+    let end = n - 1u64
+    while end > 0u64 && (s.byte(end) & 0xC0u8) == 0x80u8 {
+        end -= 1u64
+    }
+    let out: Vec<u8> = Vec.with_capacity(end)
+    let i: u64 = 0u64
+    while i < end {
+        out.push(s.byte(i))
+        i += 1u64
+    }
+    std.text.from_utf8_lossy(out)
 }
 
 pub fn desktop_on_mut(mut s: DesktopShellState, move msg: ShellMsg, mut cmds: ui.Cmds<ShellMsg>) {
@@ -157,6 +220,37 @@ pub fn desktop_on_mut(mut s: DesktopShellState, move msg: ShellMsg, mut cmds: ui
         },
         .ViewportTap { x: x, y: y } => {
             record_cmd(mut s, "TAP ${x} ${y}")
+        },
+        .ViewportDown { x: x, y: y } => {
+            s.drag_start_x = x
+            s.drag_start_y = y
+            s.dragging = true
+        },
+        .ViewportUp { x: x, y: y } => {
+            let sx = s.drag_start_x
+            let sy = s.drag_start_y
+            s.dragging = false
+            let dx = if x >= sx { x - sx } else { sx - x }
+            let dy = if y >= sy { y - sy } else { sy - y }
+            if dx + dy >= 12 {
+                record_cmd(mut s, "SWIPE ${sx} ${sy} ${x} ${y} 160")
+            } else {
+                record_cmd(mut s, "TAP ${x} ${y}")
+            }
+        },
+        .ViewportScroll { x: x, y: y, dy_px: dy_px } => {
+            record_cmd(mut s, "SWIPE ${x} ${y} ${x} ${y + dy_px} 60")
+        },
+        .ViewportText { text: text } => {
+            if text.len() > 0u64 {
+                record_cmd(mut s, "TYPE_APPEND ${text}")
+            }
+        },
+        .ViewportBackspace => {
+            record_cmd(mut s, "KEY BACKSPACE")
+        },
+        .ViewportKey { key: key } => {
+            record_cmd(mut s, "KEY ${key}")
         },
         .PressBack => {
             record_cmd(mut s, "KEY BACK")
@@ -219,8 +313,36 @@ pub fn desktop_draw(s: DesktopShellState, mut v: ui.View<ShellMsg>) {
         v.row("body", ui.Box { gap: 14.0, w: .Fill, h: .Fill }) { mut v =>
             v.col("viewport_col", ui.Box { gap: 6.0, w: .Fixed { pt: disp_w + 8.0 }, h: .Hug }) { mut v =>
                 if !s.frame_image.is_none() {
+                    let vm_w = s.vm.width
+                    let vm_h = s.vm.height
                     v.image("android_fb", ui.Size.new(disp_w, disp_h), s.frame_image)
-                    v.on_click(ShellMsg.ViewportTap { x: tap_cx, y: 186 })
+                    v.on_input(|move ev| {
+                        let (ax, ay) = map_viewport_point(ev.x, ev.y, ev.rect, vm_w, vm_h)
+                        match move ev.kind {
+                            .Down { button: .Left, clicks: _ } => ui.Reply.Send(ShellMsg.ViewportDown { x: ax, y: ay }),
+                            .Up { button: .Left } => ui.Reply.Send(ShellMsg.ViewportUp { x: ax, y: ay }),
+                            .Wheel { dx: _, dy: dy, precise: _ } => {
+                                let step = (dy * 2.0).to_i32()
+                                if step == 0 && dy > 0.0 { step = 8 }
+                                if step == 0 && dy < 0.0 { step = -8 }
+                                if step > 120 { step = 120 }
+                                if step < -120 { step = -120 }
+                                ui.Reply.Send(ShellMsg.ViewportScroll { x: ax, y: ay, dy_px: -step })
+                            },
+                            .Text { text: txt } => {
+                                if txt.len() > 0u64 {
+                                    ui.Reply.Send(ShellMsg.ViewportText { text: txt.clone() })
+                                } else {
+                                    ui.Reply.Pass
+                                }
+                            },
+                            .Key { key: .Space, repeat: _ } => ui.Reply.Send(ShellMsg.ViewportText { text: " " }),
+                            .Key { key: .Backspace, repeat: _ } => ui.Reply.Send(ShellMsg.ViewportBackspace),
+                            .Key { key: .Enter, repeat: _ } => ui.Reply.Send(ShellMsg.ViewportKey { key: "ENTER" }),
+                            .Key { key: .Escape, repeat: _ } => ui.Reply.Send(ShellMsg.PressBack),
+                            _ => ui.Reply.Pass,
+                        }
+                    })
                 } else {
                     let fb_lbl = "BSIMFB01 ${s.vm.width}x${s.vm.height} seq=${s.vm.last_seq}"
                     ui.kit.button(
@@ -270,6 +392,7 @@ pub fn desktop_draw(s: DesktopShellState, mut v: ui.View<ShellMsg>) {
                 }
                 ui.kit.button(mut v, "btn_simrec", "Export .simrec", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, theme, ShellMsg.ExportSimrec)
                 v.label("State: ${s.vm.render_state_label} | ${s.status_toast}")
+                v.label("Controls: Click=Tap | Drag/Wheel=Scroll | Type/Backspace/Esc")
             }
         }
     }
@@ -348,8 +471,13 @@ pub fn run_desktop_window_attach(
             }
             s.pending_cmds = rest
             if cmd != "EXPORT_SIMREC" && !str_starts(cmd, "LAYOUT_BOUNDS ") {
+                let wire_cmd = if str_starts(cmd, "TYPE_APPEND ") {
+                    "TYPE ${substr_from(cmd, 12u64)}"
+                } else {
+                    cmd
+                }
                 try {
-                    let resp = send_line(port, cmd)?
+                    let resp = send_line(port, wire_cmd)?
                     s.status_toast = resp
                 } catch {
                     _ => {}
@@ -359,6 +487,44 @@ pub fn run_desktop_window_attach(
     }
     try { let _ = send_line(port, "DETACH")? } catch { _ => {} }
     0u8
+}
+
+fn find_input_node_id(s: aosp_bridge.SimSession) -> (u32, str) {
+    let i: u64 = 0u64
+    while i < s.views.len() {
+        if s.views[i].node_id == s.focused_node_id && s.views[i].role == "input" {
+            return (s.views[i].node_id, s.views[i].text.clone())
+        }
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < s.views.len() {
+        if s.views[j].role == "input" {
+            return (s.views[j].node_id, s.views[j].text.clone())
+        }
+        j += 1u64
+    }
+    (0u32, "")
+}
+
+fn str_contains(hay: str, needle: str) -> bool {
+    if needle.len() == 0u64 { return true }
+    if hay.len() < needle.len() { return false }
+    let i: u64 = 0u64
+    while i + needle.len() <= hay.len() {
+        let j: u64 = 0u64
+        let matched = true
+        while j < needle.len() {
+            if hay.byte(i + j) != needle.byte(j) {
+                matched = false
+                break
+            }
+            j += 1u64
+        }
+        if matched { return true }
+        i += 1u64
+    }
+    false
 }
 
 pub fn run_desktop_window_standalone(
@@ -375,6 +541,7 @@ pub fn run_desktop_window_standalone(
     s.last_overlay_json = "${s.vm.width}x${s.vm.height} | rev=${ctrl.session.ui_revision} | ${s.vm.lease_label}"
     let pending_rgba = init_rgba.clone()
     let frame_dirty = true
+    let demo_cart_count: u32 = 0u32
 
     let r = ui.app.Runner.open<ui.app.Main, ShellMsg>()
     defer r.close()
@@ -433,10 +600,64 @@ pub fn run_desktop_window_standalone(
             } else if str_starts(cmd, "TAP ") {
                 let toks = split_space_tokens(cmd)
                 if toks.len() >= 3u64 {
-                    let (_ok, _ec, _b) = mcp_adb.controller_exec_tool(mut ctrl, "tap", "{\"x\":${toks[1]},\"y\":${toks[2]}}", "human")?
+                    let (_ok, _ec, body) = mcp_adb.controller_exec_tool(mut ctrl, "tap", "{\"x\":${toks[1]},\"y\":${toks[2]}}", "human")?
+                    if str_contains(body, "\"hit\":true") && ctrl.session.package_name == "com.bloodsim.shop" && ctrl.session.focused_node_id > 0u32 {
+                        let (_l, _t, _r, _b, tag) = aosp_bridge.session_node_bounds(ctrl.session, ctrl.session.focused_node_id)
+                        if str_starts(tag, "btn_add_") {
+                            demo_cart_count += 1u32
+                            match aosp_bridge.session_find_node_by_id(ctrl.session, "lbl_title") {
+                                .Some(lid) => aosp_bridge.session_set_view_text(mut ctrl.session, lid, "BloodSim Shop | Cart: ${demo_cart_count}"),
+                                .None => {},
+                            }
+                            match aosp_bridge.session_find_node_by_id(ctrl.session, "btn_checkout") {
+                                .Some(cid) => aosp_bridge.session_set_view_text(mut ctrl.session, cid, "Checkout (${demo_cart_count})"),
+                                .None => {},
+                            }
+                            aosp_bridge.session_sync_display_list(mut ctrl.session, Option.Some(render_pipeline.clone_overlay(ctrl.arbiter.overlay)))
+                        } else if tag == "btn_checkout" {
+                            if ctrl.session.activities.len() <= 1u64 {
+                                ctrl.session.activities.push(aosp_bridge.ActivityRecord { name: ".CheckoutActivity", state: "RESUMED", window_id: 1u32 })
+                            }
+                            match aosp_bridge.session_find_node_by_id(ctrl.session, "lbl_title") {
+                                .Some(lid) => aosp_bridge.session_set_view_text(mut ctrl.session, lid, "Order Placed! (${demo_cart_count} items)"),
+                                .None => {},
+                            }
+                            aosp_bridge.session_sync_display_list(mut ctrl.session, Option.Some(render_pipeline.clone_overlay(ctrl.arbiter.overlay)))
+                        }
+                    }
                 }
-            } else if cmd == "KEY BACK" {
-                let (_ok, _ec, _b) = mcp_adb.controller_exec_tool(mut ctrl, "press_key", "{\"key\":\"BACK\"}", "human")?
+            } else if str_starts(cmd, "SWIPE ") {
+                let toks = split_space_tokens(cmd)
+                if toks.len() >= 5u64 {
+                    let dur = if toks.len() >= 6u64 { toks[5] } else { "160" }
+                    let (_ok, _ec, _b) = mcp_adb.controller_exec_tool(mut ctrl, "swipe", "{\"x0\":${toks[1]},\"y0\":${toks[2]},\"x1\":${toks[3]},\"y1\":${toks[4]},\"duration_ms\":${dur}}", "human")?
+                }
+            } else if str_starts(cmd, "TYPE_APPEND ") {
+                let ch = substr_from(cmd, 12u64)
+                let (nid, cur) = find_input_node_id(ctrl.session)
+                if nid > 0u32 && ch.len() > 0u64 {
+                    let base = if cur == "Search..." { "" } else { cur }
+                    let next_txt = "${base}${ch}"
+                    let (_ok, _ec, _b) = mcp_adb.controller_exec_tool(mut ctrl, "type_text", "{\"node_id\":\"n_${nid}\",\"text\":\"${json_escape_basic(next_txt)}\"}", "human")?
+                }
+            } else if cmd == "KEY BACKSPACE" {
+                let (nid, cur) = find_input_node_id(ctrl.session)
+                if nid > 0u32 && cur != "Search..." {
+                    let popped = pop_last_utf8_char(cur)
+                    let next_txt = if popped.len() == 0u64 { "Search..." } else { popped }
+                    let (_ok, _ec, _b) = mcp_adb.controller_exec_tool(mut ctrl, "type_text", "{\"node_id\":\"n_${nid}\",\"text\":\"${json_escape_basic(next_txt)}\"}", "human")?
+                }
+            } else if str_starts(cmd, "KEY ") {
+                let k = substr_from(cmd, 4u64)
+                let (_ok, _ec, _b) = mcp_adb.controller_exec_tool(mut ctrl, "press_key", "{\"key\":\"${k}\"}", "human")?
+                if k == "BACK" && ctrl.session.package_name == "com.bloodsim.shop" && aosp_bridge.session_active_activity(ctrl.session) == ".CatalogActivity" {
+                    let title = if demo_cart_count > 0u32 { "BloodSim Shop | Cart: ${demo_cart_count}" } else { "BloodSim Shop" }
+                    match aosp_bridge.session_find_node_by_id(ctrl.session, "lbl_title") {
+                        .Some(lid) => aosp_bridge.session_set_view_text(mut ctrl.session, lid, title),
+                        .None => {},
+                    }
+                    aosp_bridge.session_sync_display_list(mut ctrl.session, Option.Some(render_pipeline.clone_overlay(ctrl.arbiter.overlay)))
+                }
             } else if str_starts(cmd, "CONFIG ") {
                 let toks = split_space_tokens(cmd)
                 if toks.len() >= 3u64 {

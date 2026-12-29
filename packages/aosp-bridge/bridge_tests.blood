@@ -375,4 +375,35 @@ test "Phase 4 FlutterJNI and headless WebView DOM, SimNet, cookies, JS bridge, a
     }
 }
 
+test "session_dispatch_swipe scrolls overflowing base views within bounds and ignores non-overflowing screens" {
+    provide { std.sys.MemFs() } {
+        let s = open_session("com.bloodsim.scroll", 1700000000000000000u64)?
+        defer { close_session(move s) }
+        // Short view does not overflow 640px height -> unchanged by swipe
+        let short_id = session_add_compose_node(mut s, "button", "Top", "btn_top", 16, 60, 344, 120, true)
+        session_dispatch_swipe(mut s, 180, 400, 180, 200, 80u64, Option.None)
+        let (_l0, t0, _r0, b0, _tg0) = session_node_bounds(s, short_id)
+        assert t0 == 60 && b0 == 120
+
+        // Add tall bottom view overflowing viewport (bottom=800 > 624)
+        let bot_id = session_add_compose_node(mut s, "button", "Bottom", "btn_bot", 16, 740, 344, 800, true)
+        // Swipe up by 120px moves views up by 120px
+        session_dispatch_swipe(mut s, 180, 400, 180, 280, 80u64, Option.None)
+        let (_l1, t1, _r1, b1, _tg1) = session_node_bounds(s, short_id)
+        let (_l2, t2, _r2, b2, _tg2) = session_node_bounds(s, bot_id)
+        assert t1 == -60 && b1 == 0
+        assert t2 == 620 && b2 == 680
+
+        // Swipe up far beyond bottom clamps at view_bottom (640 - 16 = 624)
+        session_dispatch_swipe(mut s, 180, 400, 180, 0, 80u64, Option.None)
+        let (_l3, _t3, _r3, b3, _tg3) = session_node_bounds(s, bot_id)
+        assert b3 == 624
+
+        // Swipe down far beyond top clamps at top_anchor (60)
+        session_dispatch_swipe(mut s, 180, 100, 180, 900, 80u64, Option.None)
+        let (_l4, t4, _r4, _b4, _tg4) = session_node_bounds(s, short_id)
+        assert t4 == 60
+    }
+}
+
 

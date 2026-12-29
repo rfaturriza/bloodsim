@@ -237,6 +237,11 @@ pub fn controller_exec_tool(
             let cx = if x > 0 { x } else { (l + r) / 2 }
             let cy = if y > 0 { y } else { (t + b) / 2 }
             arbiter_record_agent_action(mut ctrl.arbiter, "tap", cx, cy, l, t, r, b, lat_us)
+        } else if x > 0 || y > 0 {
+            arbiter_record_agent_action(mut ctrl.arbiter, "tap", x, y, 0, 0, 0, 0, lat_us)
+        }
+        if ctrl.session.render.state == render_pipeline.RenderState.LiveAttached {
+            aosp_bridge.session_sync_display_list(mut ctrl.session, Option.Some(render_pipeline.clone_overlay(ctrl.arbiter.overlay)))
         }
         let dig = aosp_bridge.session_state_digest(ctrl.session)
         recorder_push(mut ctrl.recorder, ctrl.session.vm.scheduler.clock.uptime_ns, actor, name, arguments_raw, ctrl.session.ui_revision, dig)
@@ -249,6 +254,13 @@ pub fn controller_exec_tool(
         let x1 = parse_i32_str(args.get_cloned_str("x1") ?? "0", 0)
         let y1 = parse_i32_str(args.get_cloned_str("y1") ?? "0", 0)
         let dur = parse_i32_str(args.get_cloned_str("duration_ms") ?? "100", 100).to_u64()
+        ctrl.arbiter.overlay.highlight_l = 0
+        ctrl.arbiter.overlay.highlight_t = 0
+        ctrl.arbiter.overlay.highlight_r = 0
+        ctrl.arbiter.overlay.highlight_b = 0
+        ctrl.arbiter.overlay.cursor_x = x1
+        ctrl.arbiter.overlay.cursor_y = y1
+        ctrl.arbiter.overlay.ripple_ttl_ms = 0u32
         aosp_bridge.session_dispatch_swipe(mut ctrl.session, x0, y0, x1, y1, dur, Option.Some(render_pipeline.clone_overlay(ctrl.arbiter.overlay)))
         let dig = aosp_bridge.session_state_digest(ctrl.session)
         recorder_push(mut ctrl.recorder, ctrl.session.vm.scheduler.clock.uptime_ns, actor, name, arguments_raw, ctrl.session.ui_revision, dig)

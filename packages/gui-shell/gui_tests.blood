@@ -93,6 +93,28 @@ test "pkg/ui Desktop GUI Shell layout, button routing, InputArbiter takeover, an
     assert state.dispatched_cmds.len() == 5u64
     assert state.dispatched_cmds[4u64] == "LAYOUT_BOUNDS on"
 
+    // Short press-release -> exact TAP
+    let _ = desktop_on_offline(mut state, ShellMsg.ViewportDown { x: 120, y: 180 }, ui.Cmds.new<ShellMsg>())
+    let _ = desktop_on_offline(mut state, ShellMsg.ViewportUp { x: 124, y: 182 }, ui.Cmds.new<ShellMsg>())
+    assert state.dispatched_cmds[5u64] == "TAP 124 182"
+
+    // Long drag -> SWIPE
+    let _ = desktop_on_offline(mut state, ShellMsg.ViewportDown { x: 180, y: 400 }, ui.Cmds.new<ShellMsg>())
+    let _ = desktop_on_offline(mut state, ShellMsg.ViewportUp { x: 180, y: 260 }, ui.Cmds.new<ShellMsg>())
+    assert state.dispatched_cmds[6u64] == "SWIPE 180 400 180 260 160"
+
+    // Wheel scroll -> SWIPE
+    let _ = desktop_on_offline(mut state, ShellMsg.ViewportScroll { x: 180, y: 300, dy_px: -40 }, ui.Cmds.new<ShellMsg>())
+    assert state.dispatched_cmds[7u64] == "SWIPE 180 300 180 260 60"
+
+    // Keyboard text & backspace
+    let _ = desktop_on_offline(mut state, ShellMsg.ViewportText { text: "a" }, ui.Cmds.new<ShellMsg>())
+    assert state.dispatched_cmds[8u64] == "TYPE_APPEND a"
+    let _ = desktop_on_offline(mut state, ShellMsg.ViewportBackspace, ui.Cmds.new<ShellMsg>())
+    assert state.dispatched_cmds[9u64] == "KEY BACKSPACE"
+    assert pop_last_utf8_char("hi") == "h"
+    assert pop_last_utf8_char("h") == ""
+
     // Verify ui.app.Runner headless lifecycle cleanly under ui.WindowHost
     provide { ui.WindowHost } {
         let r = ui.app.Runner.open_headless<ui.app.Main, ShellMsg>(.Scale1x)

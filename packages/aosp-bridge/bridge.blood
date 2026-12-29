@@ -1717,6 +1717,41 @@ pub fn session_dispatch_tap(
 }
 
 pub fn session_dispatch_swipe(mut s: SimSession, x0: i32, y0: i32, x1: i32, y1: i32, duration_ms: u64, overlay: Option<render_pipeline.OverlayState>) {
+    let dy = y1 - y0
+    let has_views = false
+    let min_top = 0
+    let max_bottom = 0
+    let i: u64 = 0u64
+    while i < s.views.len() {
+        if s.views[i].window_id <= 1u32 {
+            if !has_views {
+                has_views = true
+                min_top = s.views[i].top
+                max_bottom = s.views[i].bottom
+            } else {
+                if s.views[i].top < min_top { min_top = s.views[i].top }
+                if s.views[i].bottom > max_bottom { max_bottom = s.views[i].bottom }
+            }
+        }
+        i += 1u64
+    }
+    let top_anchor = 60
+    let view_bottom = s.display_cfg.height_px.to_i32() - 16
+    if has_views && dy != 0 && (max_bottom > view_bottom || min_top < top_anchor) {
+        let min_dy = if max_bottom > view_bottom { view_bottom - max_bottom } else { 0 }
+        let max_dy = if min_top < top_anchor { top_anchor - min_top } else { 0 }
+        let cdy = if dy < min_dy { min_dy } else if dy > max_dy { max_dy } else { dy }
+        if cdy != 0 {
+            let vi: u64 = 0u64
+            while vi < s.views.len() {
+                if s.views[vi].window_id <= 1u32 {
+                    s.views[vi].top += cdy
+                    s.views[vi].bottom += cdy
+                }
+                vi += 1u64
+            }
+        }
+    }
     let _ = vm_core.sched_advance_ms(mut s.vm.scheduler, duration_ms)
     s.logs.push(LogEntry {
         level: "I", tag: "InputRouter", message: "swipe (${x0},${y0})->(${x1},${y1}) ${duration_ms}ms",

@@ -216,6 +216,14 @@ fn init_demo_compose_session(mut s: aosp_bridge.SimSession) {
     let _ = aosp_bridge.session_add_compose_node(mut s, "input", "Search...", "search_input", 16, 108, 344, 148, true)
     let _ = aosp_bridge.session_add_compose_node(mut s, "button", "Add Pixel Buds", "btn_add_buds", 16, 164, 344, 208, true)
     let _ = aosp_bridge.session_add_compose_node(mut s, "button", "Checkout", "btn_checkout", 16, 224, 344, 268, true)
+    let _ = aosp_bridge.session_add_compose_node(mut s, "button", "Add Pixel Watch", "btn_add_watch", 16, 284, 344, 328, true)
+    let _ = aosp_bridge.session_add_compose_node(mut s, "button", "Add Pixel Tablet", "btn_add_tablet", 16, 344, 344, 388, true)
+    let _ = aosp_bridge.session_add_compose_node(mut s, "button", "Add Silicone Case", "btn_add_case", 16, 404, 344, 448, true)
+    let _ = aosp_bridge.session_add_compose_node(mut s, "button", "Add 45W Charger", "btn_add_charger", 16, 464, 344, 508, true)
+    let _ = aosp_bridge.session_add_compose_node(mut s, "button", "Add Pixel Stand", "btn_add_stand", 16, 524, 344, 568, true)
+    let _ = aosp_bridge.session_add_compose_node(mut s, "button", "Add USB-C Cable", "btn_add_cable", 16, 584, 344, 628, true)
+    let _ = aosp_bridge.session_add_compose_node(mut s, "button", "Add Laptop Sleeve", "btn_add_sleeve", 16, 644, 344, 688, true)
+    let _ = aosp_bridge.session_add_compose_node(mut s, "text", "End of Catalog", "lbl_footer", 16, 704, 344, 744, false)
     aosp_bridge.session_sync_display_list(mut s, Option.None)
 }
 

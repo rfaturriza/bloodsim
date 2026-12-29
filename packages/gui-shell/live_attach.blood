@@ -181,6 +181,23 @@ pub fn run_live_producer(
                 } else {
                     resp = "ERR TAP usage\n"
                 }
+            } else if str_starts(line, "SWIPE ") {
+                let toks = split_space_tokens(line)
+                if toks.len() >= 5u64 {
+                    let dur = if toks.len() >= 6u64 { toks[5] } else { "160" }
+                    let arg_json = "{\"x0\":${toks[1]},\"y0\":${toks[2]},\"x1\":${toks[3]},\"y1\":${toks[4]},\"duration_ms\":${dur}}"
+                    let (_ok, _ec, body) = mcp_adb.controller_exec_tool(mut ctrl, "swipe", arg_json, "human")?
+                    publish_if_live(mut ctrl, shm_path, mut write_seq)?
+                    resp = "OK FRAME seq=${write_seq} rev=${ctrl.session.ui_revision} body=${body}\n"
+                } else {
+                    resp = "ERR SWIPE usage\n"
+                }
+            } else if str_starts(line, "TYPE ") {
+                let txt = substr_from(line, 5u64)
+                let arg_json = "{\"text\":\"${json_escape_basic(txt)}\"}"
+                let (_ok, _ec, body) = mcp_adb.controller_exec_tool(mut ctrl, "type_text", arg_json, "human")?
+                publish_if_live(mut ctrl, shm_path, mut write_seq)?
+                resp = "OK FRAME seq=${write_seq} rev=${ctrl.session.ui_revision} body=${body}\n"
             } else if str_starts(line, "KEY ") {
                 let key = substr_from(line, 4u64)
                 let (_ok, _ec, _b) = mcp_adb.controller_exec_tool(mut ctrl, "press_key", "{\"key\":\"${key}\"}", "human")?

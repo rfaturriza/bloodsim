@@ -198,21 +198,67 @@ pub fn build_display_list_from_views(
         revision: revision,
     }
     dl.commands.push(render_pipeline.DrawCmd.Clear(bg))
-    // Top app bar
+
+    // Base window (id 1) visible nodes first so scrolled items clip cleanly under the app bar
+    let has_base = false
+    let min_top = 0
+    let max_bottom = 0
+    let vh = cfg.height_px.to_i32()
+    let vw = cfg.width_px.to_i32()
+    let i: u64 = 0u64
+    while i < views.len() {
+        if views[i].window_id <= 1u32 {
+            if !has_base {
+                has_base = true
+                min_top = views[i].top
+                max_bottom = views[i].bottom
+            } else {
+                if views[i].top < min_top { min_top = views[i].top }
+                if views[i].bottom > max_bottom { max_bottom = views[i].bottom }
+            }
+            if views[i].bottom > 48 && views[i].top < vh {
+                push_node_draw_cmds(mut dl, views[i], card_bg, btn_bg, border, fg)
+            }
+        }
+        i += 1u64
+    }
+
+    // Top app bar rendered over base-window content
     dl.commands.push(render_pipeline.DrawCmd.DrawRect {
-        left: 0, top: 0, right: cfg.width_px.to_i32(), bottom: 48, argb: bar, stroke_px: 0,
+        left: 0, top: 0, right: vw, bottom: 48, argb: bar, stroke_px: 0,
     })
     dl.commands.push(render_pipeline.DrawCmd.DrawText {
         x: 14, y: 18, text: active_activity.clone(), argb: 0xFFFFFFFFu32, scale: 2,
     })
 
-    // Base window (id 1) nodes first
-    let i: u64 = 0u64
-    while i < views.len() {
-        if views[i].window_id <= 1u32 {
-            push_node_draw_cmds(mut dl, views[i], card_bg, btn_bg, border, fg)
+    // Subtle right-edge scrollbar thumb when content overflows viewport
+    if has_base && (max_bottom > vh || min_top < 60) {
+        let track_top = 52
+        let track_bot = vh - 8
+        let track_h = track_bot - track_top
+        let content_top = if min_top < 60 { min_top } else { 60 }
+        let content_bot = if max_bottom > vh { max_bottom } else { vh }
+        let content_h = content_bot - content_top
+        if track_h > 12 && content_h > vh - 48 {
+            let visible_h = vh - 48
+            let thumb_h = (track_h * visible_h) / content_h
+            if thumb_h < 24 { thumb_h = 24 }
+            if thumb_h > track_h { thumb_h = track_h }
+            let max_scroll = content_h - visible_h
+            let scrolled = 60 - content_top
+            if scrolled < 0 { scrolled = 0 }
+            if scrolled > max_scroll { scrolled = max_scroll }
+            let thumb_top = if max_scroll > 0 {
+                track_top + ((track_h - thumb_h) * scrolled) / max_scroll
+            } else {
+                track_top
+            }
+            let thumb_col = if is_dark { 0x999CA3AFu32 } else { 0x996B7280u32 }
+            dl.commands.push(render_pipeline.DrawCmd.DrawRoundRect {
+                left: vw - 5, top: thumb_top, right: vw - 2, bottom: thumb_top + thumb_h,
+                radius: 2, argb: thumb_col,
+            })
         }
-        i += 1u64
     }
 
     // Custom Canvas drawPath / drawRect / drawCircle commands
@@ -266,6 +312,9 @@ pub fn hit_test_nodes(nodes: [ViewNode], windows: [WindowRecord], x: i32, y: i32
         i -= 1u64
         let n = nodes[i]
         if modal_id > 0u32 && n.window_id != modal_id {
+            continue
+        }
+        if n.window_id <= 1u32 && y < 48 {
             continue
         }
         if n.enabled && n.clickable && x >= n.left && x <= n.right && y >= n.top && y <= n.bottom {
