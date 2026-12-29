@@ -1,0 +1,246 @@
+// Snapshotable R8-proof network/socket mock layer (`SimNet`) backing `libcore.io.Linux`.
+// Intercepts below OkHttp/Retrofit at the socket boundary and returns deterministic RTTs
+// so `bridge.blood` advances `VirtualClock` reproducibly in Mode A.
+namespace aosp_bridge
+
+@derive(Eq, Show, Copy)
+pub enum NetMode {
+    Offline,
+    Replay,
+}
+
+pub struct NetFixture {
+    pub host: str,
+    pub port: i32,
+    pub req_prefix: str,
+    pub response: str,
+    pub rtt_ms: u64,
+    pub fail_err: i32,
+}
+
+pub struct NetSocket {
+    pub fd: i32,
+    pub host: str,
+    pub port: i32,
+    pub connected: bool,
+    pub recv_buf: str,
+    pub open: bool,
+}
+
+pub struct SimNetSnapshot {
+    pub cp_id: u32,
+    pub sockets: Vec<NetSocket>,
+    pub next_fd: i32,
+    pub req_count: u64,
+}
+
+pub struct SimNet {
+    pub mode: NetMode,
+    pub fixtures: Vec<NetFixture>,
+    pub sockets: Vec<NetSocket>,
+    pub next_fd: i32,
+    pub req_count: u64,
+    pub snapshots: Vec<SimNetSnapshot>,
+}
+
+pub fn new_sim_net(mode: NetMode) -> SimNet {
+    SimNet {
+        mode: mode,
+        fixtures: Vec.new(),
+        sockets: Vec.new(),
+        next_fd: 100,
+        req_count: 0u64,
+        snapshots: Vec.new(),
+    }
+}
+
+pub fn simnet_register_fixture(
+    mut net: SimNet,
+    host: str,
+    port: i32,
+    req_prefix: str,
+    response: str,
+    rtt_ms: u64,
+    fail_err: i32,
+) {
+    net.fixtures.push(NetFixture {
+        host: host.clone(),
+        port: port,
+        req_prefix: req_prefix.clone(),
+        response: response.clone(),
+        rtt_ms: rtt_ms,
+        fail_err: fail_err,
+    })
+}
+
+fn str_starts_with(s: str, prefix: str) -> bool {
+    if s.len() < prefix.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < prefix.len() {
+        if s.byte(i) != prefix.byte(i) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+pub fn simnet_socket(mut net: SimNet) -> i32 {
+    let fd = net.next_fd
+    net.next_fd += 1
+    net.sockets.push(NetSocket {
+        fd: fd,
+        host: "",
+        port: 0,
+        connected: false,
+        recv_buf: "",
+        open: true,
+    })
+    fd
+}
+
+pub fn simnet_connect(mut net: SimNet, fd: i32, host: str, port: i32) -> i32 {
+    match net.mode {
+        .Offline => return -101, // ENETUNREACH
+        .Replay => {},
+    }
+    let i: u64 = 0u64
+    while i < net.sockets.len() {
+        if net.sockets[i].open && net.sockets[i].fd == fd {
+            net.sockets[i].host = host.clone()
+            net.sockets[i].port = port
+            net.sockets[i].connected = true
+            return 0
+        }
+        i += 1u64
+    }
+    -9
+}
+
+// Returns (bytes_sent_or_negative_errno, simulated_rtt_ms).
+pub fn simnet_send(mut net: SimNet, fd: i32, req: str) -> (i32, u64) {
+    match net.mode {
+        .Offline => return (-101, 0u64),
+        .Replay => {},
+    }
+    let slot: Option<u64> = Option.None
+    let i: u64 = 0u64
+    while i < net.sockets.len() {
+        if net.sockets[i].open && net.sockets[i].fd == fd && net.sockets[i].connected {
+            slot = Option.Some(i)
+        }
+        i += 1u64
+    }
+    let sidx = match slot {
+        .Some(s) => s,
+        .None => return (-107, 0u64), // ENOTCONN
+    }
+    let host = net.sockets[sidx].host
+    let port = net.sockets[sidx].port
+    let k: u64 = 0u64
+    while k < net.fixtures.len() {
+        let fx = net.fixtures[k]
+        if fx.host == host && fx.port == port && str_starts_with(req, fx.req_prefix) {
+            net.req_count += 1u64
+            if fx.fail_err != 0 {
+                return (fx.fail_err, fx.rtt_ms)
+            }
+            net.sockets[sidx].recv_buf = fx.response.clone()
+            return (req.len().to_i32(), fx.rtt_ms)
+        }
+        k += 1u64
+    }
+    (-111, 0u64) // ECONNREFUSED when no fixture matches
+}
+
+pub fn simnet_recv(mut net: SimNet, fd: i32) -> str {
+    let i: u64 = 0u64
+    while i < net.sockets.len() {
+        if net.sockets[i].open && net.sockets[i].fd == fd {
+            let body = net.sockets[i].recv_buf.clone()
+            net.sockets[i].recv_buf = ""
+            return body
+        }
+        i += 1u64
+    }
+    ""
+}
+
+pub fn simnet_close(mut net: SimNet, fd: i32) -> i32 {
+    let i: u64 = 0u64
+    while i < net.sockets.len() {
+        if net.sockets[i].open && net.sockets[i].fd == fd {
+            net.sockets[i].open = false
+            return 0
+        }
+        i += 1u64
+    }
+    -9
+}
+
+fn clone_sockets(src: [NetSocket]) -> Vec<NetSocket> {
+    let out: Vec<NetSocket> = Vec.with_capacity(src.len())
+    let i: u64 = 0u64
+    while i < src.len() {
+        out.push(NetSocket {
+            fd: src[i].fd,
+            host: src[i].host.clone(),
+            port: src[i].port,
+            connected: src[i].connected,
+            recv_buf: src[i].recv_buf.clone(),
+            open: src[i].open,
+        })
+        i += 1u64
+    }
+    out
+}
+
+pub fn simnet_checkpoint(mut net: SimNet, cp_id: u32) {
+    let copy = clone_sockets(net.sockets)
+    net.snapshots.push(SimNetSnapshot {
+        cp_id: cp_id,
+        sockets: copy,
+        next_fd: net.next_fd,
+        req_count: net.req_count,
+    })
+}
+
+pub fn simnet_rewind(mut net: SimNet, cp_id: u32) {
+    let i: u64 = 0u64
+    while i < net.snapshots.len() {
+        if net.snapshots[i].cp_id == cp_id {
+            net.sockets = clone_sockets(net.snapshots[i].sockets)
+            net.next_fd = net.snapshots[i].next_fd
+            net.req_count = net.snapshots[i].req_count
+            while net.snapshots.len() > i + 1u64 {
+                try { let _ = net.snapshots.pop()? } catch { std.NotFound => {} }
+            }
+            return
+        }
+        i += 1u64
+    }
+}
+
+@overflow(wrap)
+pub fn simnet_digest(net: SimNet) -> u64 {
+    let hash: u64 = 14695981039346656037u64
+    let prime: u64 = 1099511628211u64
+    hash = (hash ^ net.req_count) * prime
+    hash = (hash ^ net.next_fd.to_u64()) * prime
+    let i: u64 = 0u64
+    while i < net.sockets.len() {
+        if net.sockets[i].open {
+            hash = (hash ^ net.sockets[i].fd.to_u64()) * prime
+            let buf = net.sockets[i].recv_buf
+            let k: u64 = 0u64
+            while k < buf.len() {
+                hash = (hash ^ buf.byte(k).to_u64()) * prime
+                k += 1u64
+            }
+        }
+        i += 1u64
+    }
+    hash
+}

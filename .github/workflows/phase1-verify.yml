@@ -17,17 +17,25 @@ jobs:
           sudo apt-get install -y clang
       - name: Install pinned Blood v0.0.26 (SHA-256 verified)
         run: bash scripts/setup-blood.sh
-      - name: Verify Phase 1 workspace, tests, CLI build, and snapshot determinism
+      - name: Verify Phase 1 workspace, tests, setup, CoW determinism, and conformance
         run: |
           export PATH="$HOME/.local/blood:$PATH"
           blood check
           blood test
           blood build bloodsim_cli.main -o /tmp/bloodsim
           /tmp/bloodsim --version
+          rm -rf /tmp/dev-bundle.zip /tmp/bsim-cache
+          INIT_OUT=$(/tmp/bloodsim setup --init-dev-bundle /tmp/dev-bundle.zip)
+          echo "$INIT_OUT"
+          PUBKEY=$(echo "$INIT_OUT" | sed -n 's/.*pubkey=\([0-9a-f]*\).*/\1/p')
+          /tmp/bloodsim setup --offline /tmp/dev-bundle.zip --cache-dir /tmp/bsim-cache --pubkey "$PUBKEY"
+          /tmp/bloodsim setup --status --cache-dir /tmp/bsim-cache
           OUT=$(/tmp/bloodsim bench-snapshot)
           echo "$OUT"
           echo "$OUT" | grep -q "PASS bench-snapshot:"
-          echo "$OUT" | grep -q "digest=968943248249704222"
+          echo "$OUT" | grep -q "PASS bench-cow-vs-copy:"
+          echo "$OUT" | grep -q "digest=9312176181535518649"
+          python3 scripts/conformance-diff.py --bloodsim /tmp/bloodsim
 
   macos-arm64:
     runs-on: macos-15
@@ -35,17 +43,27 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install pinned Blood v0.0.26 (SHA-256 verified)
         run: bash scripts/setup-blood.sh
-      - name: Verify Phase 1 workspace, tests, CLI build, and snapshot determinism
+      - name: Verify Phase 1 workspace, tests, setup, CoW determinism, and conformance
         run: |
           export PATH="$HOME/.local/blood:$PATH"
           blood check
           blood test
           blood build bloodsim_cli.main -o /tmp/bloodsim
           /tmp/bloodsim --version
+          rm -rf /tmp/dev-bundle.zip /tmp/bsim-cache
+          INIT_OUT=$(/tmp/bloodsim setup --init-dev-bundle /tmp/dev-bundle.zip)
+          echo "$INIT_OUT"
+          PUBKEY=$(echo "$INIT_OUT" | sed -n 's/.*pubkey=\([0-9a-f]*\).*/\1/p')
+          /tmp/bloodsim setup --offline /tmp/dev-bundle.zip --cache-dir /tmp/bsim-cache --pubkey "$PUBKEY"
+          /tmp/bloodsim setup --status --cache-dir /tmp/bsim-cache
           OUT=$(/tmp/bloodsim bench-snapshot)
           echo "$OUT"
           echo "$OUT" | grep -q "PASS bench-snapshot:"
-          echo "$OUT" | grep -q "digest=968943248249704222"
+          echo "$OUT" | grep -q "PASS bench-cow-vs-copy:"
+          echo "$OUT" | grep -q "digest=9312176181535518649"
+          CONF=$(/tmp/bloodsim conformance --json)
+          echo "$CONF"
+          echo "$CONF" | grep -q '"failed":0'
 
   windows-x86_64:
     runs-on: windows-2025
@@ -86,7 +104,7 @@ jobs:
           }
       - name: Install pinned Blood v0.0.26 (SHA-256 verified)
         run: pwsh -File scripts/setup-blood.ps1
-      - name: Verify Phase 1 workspace, tests, CLI build, and snapshot determinism
+      - name: Verify Phase 1 workspace, tests, setup, CoW determinism, and conformance
         run: |
           $env:PATH = "$env:USERPROFILE\.local\blood;$env:PATH"
           blood check
@@ -98,9 +116,28 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & $bin --version
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $bundle = Join-Path $env:TEMP "dev-bundle.zip"
+          $cacheDir = Join-Path $env:TEMP "bsim-cache"
+          if (Test-Path $bundle) { Remove-Item -Force $bundle }
+          if (Test-Path $cacheDir) { Remove-Item -Recurse -Force $cacheDir }
+          $initOut = (& $bin setup --init-dev-bundle $bundle | Out-String)
+          Write-Host $initOut
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($initOut -notmatch "pubkey=([0-9a-f]+)") { throw "missing pubkey in setup output" }
+          $pk = $Matches[1]
+          & $bin setup --offline $bundle --cache-dir $cacheDir --pubkey $pk
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $bin setup --status --cache-dir $cacheDir
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $out = (& $bin bench-snapshot | Out-String)
           Write-Host $out
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          if ($out -notmatch "PASS bench-snapshot:" -or $out -notmatch "digest=968943248249704222") {
+          if ($out -notmatch "PASS bench-snapshot:" -or $out -notmatch "PASS bench-cow-vs-copy:" -or $out -notmatch "digest=9312176181535518649") {
             throw "bench-snapshot determinism check failed"
+          }
+          $conf = (& $bin conformance --json | Out-String)
+          Write-Host $conf
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($conf -notmatch '"failed":0') {
+            throw "conformance check failed"
           }

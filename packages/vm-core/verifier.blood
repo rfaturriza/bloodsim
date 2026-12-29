@@ -37,6 +37,47 @@ pub fn opcode_width(unit0: u16) -> u64 {
     }
 }
 
+pub fn insn_width_at(insns: [u16], pc: u64) -> u64 {
+    if pc >= insns.len() {
+        return 1u64
+    }
+    let u0 = insns[pc]
+    if u0 == 0x0100u16 {
+        // packed-switch-payload: ident(1) + size(1) + first_key(2) + targets(size*2)
+        if pc + 1u64 < insns.len() {
+            return 4u64 + insns[pc + 1u64].to_u64() * 2u64
+        }
+        return 1u64
+    }
+    if u0 == 0x0200u16 {
+        // sparse-switch-payload: ident(1) + size(1) + keys(size*2) + targets(size*2)
+        if pc + 1u64 < insns.len() {
+            return 2u64 + insns[pc + 1u64].to_u64() * 4u64
+        }
+        return 1u64
+    }
+    if u0 == 0x0300u16 {
+        // fill-array-data-payload: ident(1) + elem_width(1) + size(2) + data((ew*sz+1)/2)
+        if pc + 3u64 < insns.len() {
+            let ew = insns[pc + 1u64].to_u64()
+            let sz = insns[pc + 2u64].to_u64() | (insns[pc + 3u64].to_u64() << 16u64)
+            return 4u64 + (ew * sz + 1u64) / 2u64
+        }
+        return 1u64
+    }
+    opcode_width(u0)
+}
+
+fn is_payload_unit(u0: u16) -> bool {
+    u0 == 0x0100u16 || u0 == 0x0200u16 || u0 == 0x0300u16
+}
+
+fn read_s32_units(insns: [u16], off: u64) -> i64 {
+    let lo = insns[off].to_u32()
+    let hi = insns[off + 1u64].to_u32()
+    (lo | (hi << 16u32)).to_i32().to_i64()
+}
+
 pub fn opcode_is_return(op: u16) -> bool {
     op >= 0x0Eu16 && op <= 0x11u16
 }
@@ -86,61 +127,79 @@ pub fn verify_code(code: DexCodeItem) -> VerifiedMethod fails { VerifyError } {
     while pc < n {
         let u0 = code.insns[pc]
         let op = u0 & 0x00FFu16
-        let width = opcode_width(u0)
+        let width = insn_width_at(code.insns, pc)
         if pc + width > n {
             fail VerifyError.TruncatedInstruction
         }
         valid_pcs[pc] = 1u8
         ref_masks[pc] = cur_refs
 
-        // Update tracked reference-register mask conservatively for precise GC roots
-        if op == 0x07u16 || op == 0x0Cu16 || op == 0x0Du16 {
-            let dst = ((u0 >> 8u16) & 0x0Fu16).to_u64()
-            if dst >= regs { fail VerifyError.RegisterOutOfBounds }
-            cur_refs = set_ref_bit(cur_refs, dst)
-        } else if op == 0x1Au16 || op == 0x1Cu16 || op == 0x22u16 || op == 0x23u16 {
-            let dst = ((u0 >> 8u16) & 0xFFu16).to_u64()
-            if dst >= regs { fail VerifyError.RegisterOutOfBounds }
-            cur_refs = set_ref_bit(cur_refs, dst)
-        } else if op == 0x01u16 || op == 0x0Au16 || op == 0x12u16 || op == 0x13u16 || op == 0x14u16 {
-            let dst = if op == 0x01u16 || op == 0x12u16 {
-                ((u0 >> 8u16) & 0x0Fu16).to_u64()
-            } else {
-                ((u0 >> 8u16) & 0xFFu16).to_u64()
+        if !is_payload_unit(u0) {
+            // Update tracked reference-register mask conservatively for precise GC roots
+            if op == 0x07u16 || op == 0x0Cu16 || op == 0x0Du16 {
+                let dst = if op == 0x07u16 {
+                    ((u0 >> 8u16) & 0x0Fu16).to_u64()
+                } else {
+                    ((u0 >> 8u16) & 0xFFu16).to_u64()
+                }
+                if dst >= regs { fail VerifyError.RegisterOutOfBounds }
+                cur_refs = set_ref_bit(cur_refs, dst)
+            } else if op == 0x1Au16 || op == 0x1Bu16 || op == 0x1Cu16 || op == 0x22u16 || op == 0x23u16 {
+                let dst = if op == 0x23u16 {
+                    ((u0 >> 8u16) & 0x0Fu16).to_u64()
+                } else {
+                    ((u0 >> 8u16) & 0xFFu16).to_u64()
+                }
+                if dst >= regs { fail VerifyError.RegisterOutOfBounds }
+                cur_refs = set_ref_bit(cur_refs, dst)
+            } else if op == 0x01u16 || op == 0x0Au16 || op == 0x12u16 || op == 0x13u16 || op == 0x14u16 {
+                let dst = if op == 0x01u16 || op == 0x12u16 {
+                    ((u0 >> 8u16) & 0x0Fu16).to_u64()
+                } else {
+                    ((u0 >> 8u16) & 0xFFu16).to_u64()
+                }
+                if dst >= regs { fail VerifyError.RegisterOutOfBounds }
+                cur_refs = clear_ref_bit(cur_refs, dst)
+            } else if op == 0x54u16 || op == 0x62u16 || op == 0x46u16 {
+                // iget-object / sget-object / aget-object write an object reference into vA
+                let dst = if op == 0x54u16 {
+                    ((u0 >> 8u16) & 0x0Fu16).to_u64()
+                } else {
+                    ((u0 >> 8u16) & 0xFFu16).to_u64()
+                }
+                if dst >= regs { fail VerifyError.RegisterOutOfBounds }
+                cur_refs = set_ref_bit(cur_refs, dst)
             }
-            if dst >= regs { fail VerifyError.RegisterOutOfBounds }
-            cur_refs = clear_ref_bit(cur_refs, dst)
-        } else if op == 0x54u16 || op == 0x62u16 || op == 0x46u16 {
-            // iget-object / sget-object / aget-object write an object reference into vA
-            let dst = if op == 0x54u16 {
-                ((u0 >> 8u16) & 0x0Fu16).to_u64()
-            } else {
-                ((u0 >> 8u16) & 0xFFu16).to_u64()
-            }
-            if dst >= regs { fail VerifyError.RegisterOutOfBounds }
-            cur_refs = set_ref_bit(cur_refs, dst)
         }
         pc += width
     }
 
-    // Pass 2: Validate branch targets land on valid instruction boundaries
+    // Pass 2: Validate branch and switch payload targets land on valid instruction boundaries
     pc = 0u64
     while pc < n {
         let u0 = code.insns[pc]
         let op = u0 & 0x00FFu16
-        let width = opcode_width(u0)
-        if op == 0x28u16 {
-            let off_u8 = (u0 >> 8u16).to_u8()
-            let off = off_u8.to_i8().to_i64()
-            let tgt = pc.to_i64() + off
-            if tgt < 0i64 || tgt.to_u64() >= n || valid_pcs[tgt.to_u64()] == 0u8 {
-                fail VerifyError.BadBranchTarget
-            }
-        } else if op == 0x29u16 || (op >= 0x32u16 && op <= 0x3Du16) {
-            let off = code.insns[pc + 1u64].to_i16().to_i64()
-            let tgt = pc.to_i64() + off
-            if tgt < 0i64 || tgt.to_u64() >= n || valid_pcs[tgt.to_u64()] == 0u8 {
-                fail VerifyError.BadBranchTarget
+        let width = insn_width_at(code.insns, pc)
+        if !is_payload_unit(u0) {
+            if op == 0x28u16 {
+                let off_u8 = (u0 >> 8u16).to_u8()
+                let off = off_u8.to_i8().to_i64()
+                let tgt = pc.to_i64() + off
+                if tgt < 0i64 || tgt.to_u64() >= n || valid_pcs[tgt.to_u64()] == 0u8 {
+                    fail VerifyError.BadBranchTarget
+                }
+            } else if op == 0x29u16 || (op >= 0x32u16 && op <= 0x3Du16) {
+                let off = code.insns[pc + 1u64].to_i16().to_i64()
+                let tgt = pc.to_i64() + off
+                if tgt < 0i64 || tgt.to_u64() >= n || valid_pcs[tgt.to_u64()] == 0u8 {
+                    fail VerifyError.BadBranchTarget
+                }
+            } else if op == 0x2Au16 || op == 0x2Bu16 || op == 0x2Cu16 {
+                let off = read_s32_units(code.insns, pc + 1u64)
+                let tgt = pc.to_i64() + off
+                if tgt < 0i64 || tgt.to_u64() >= n || valid_pcs[tgt.to_u64()] == 0u8 {
+                    fail VerifyError.BadBranchTarget
+                }
             }
         }
         pc += width

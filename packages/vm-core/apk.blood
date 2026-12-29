@@ -143,3 +143,50 @@ pub fn load_apk(bytes: [u8]) -> ApkArchive fails { ApkError } {
         native_libs: native_libs,
     }
 }
+
+pub fn load_apk_splits(archives: [Vec<u8>]) -> ApkArchive fails { ApkError } {
+    let dex_files: Vec<DexFile> = Vec.new()
+    let manifest_bytes: Vec<u8> = Vec.new()
+    let arsc_bytes: Vec<u8> = Vec.new()
+    let native_abis: Vec<str> = Vec.new()
+    let native_libs: Vec<str> = Vec.new()
+
+    let a: u64 = 0u64
+    while a < archives.len() {
+        let part = load_apk(archives[a])?
+        let d: u64 = 0u64
+        while d < part.dex_files.len() {
+            dex_files.push(part.dex_files[d].clone())
+            d += 1u64
+        }
+        if manifest_bytes.len() == 0u64 && part.manifest_bytes.len() > 0u64 {
+            manifest_bytes = part.manifest_bytes
+        }
+        if arsc_bytes.len() == 0u64 && part.arsc_bytes.len() > 0u64 {
+            arsc_bytes = part.arsc_bytes
+        }
+        let ab: u64 = 0u64
+        while ab < part.native_abis.len() {
+            push_unique_str(mut native_abis, part.native_abis[ab])
+            ab += 1u64
+        }
+        let lb: u64 = 0u64
+        while lb < part.native_libs.len() {
+            push_unique_str(mut native_libs, part.native_libs[lb])
+            lb += 1u64
+        }
+        a += 1u64
+    }
+
+    if dex_files.len() == 0u64 {
+        fail ApkError.NoDexFound
+    }
+
+    ApkArchive {
+        dex_files: dex_files,
+        manifest_bytes: manifest_bytes,
+        arsc_bytes: arsc_bytes,
+        native_abis: native_abis,
+        native_libs: native_libs,
+    }
+}

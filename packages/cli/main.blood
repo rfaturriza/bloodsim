@@ -1,4 +1,5 @@
-// bloodsim CLI — Phase 1 Vertical Slice #1 (Zero-JVM Mode A DEX VM + CoW snapshots).
+// bloodsim CLI — Phase 1 Complete (Zero-JVM Mode A DEX VM, CoW snapshots,
+// ADR-0006 fail-closed setup, real APK/DEX runner, and built-in conformance suite).
 namespace bloodsim_cli
 
 fn build_bench_dex() -> Vec<u8> {
@@ -40,6 +41,7 @@ fn build_bench_dex() -> Vec<u8> {
         class_idx: c_app,
         access_flags: 1u32,
         superclass_idx: vm_core.NO_INDEX,
+        interfaces: Vec.new(),
         static_fields: Vec.new(),
         instance_fields: Vec.new(),
         direct_methods: [vm_core.BuildEncodedMethod {
@@ -63,6 +65,44 @@ fn build_bench_apk() -> Vec<u8> fails { zip.Error } {
     arch.put("classes.dex", build_bench_dex(), zip.Method.Deflated)?
     arch.put("resources.arsc", aosp_bridge.build_simple_arsc(["bloodsim_bench", "Checkout"]), zip.Method.Stored)?
     arch.to_bytes()
+}
+
+fn run_cow_vs_copy_bench() needs { std.sys.Stdio } fails { std.sys.IoError, vm_core.VmError } {
+    let heap_words: u64 = 524288u64 // 4 MiB arena
+    let cycles: u64 = 100u64
+    let h = vm_core.new_heap()
+    let obj_len = heap_words - vm_core.HEADER_WORDS - 1u64
+    let _big = vm_core.alloc_array(mut h, 0u32, obj_len, false)
+    let cp0 = vm_core.heap_checkpoint_create(mut h, "4mb", 0u64, 0u64)
+
+    let cow_total_ns: u64 = 0u64
+    let i: u64 = 0u64
+    while i < cycles {
+        vm_core.write_word(mut h, 10u64, i + 1u64)
+        vm_core.write_word(mut h, 6000u64, i + 2u64)
+        let t0 = std.perf.now_ns()
+        let _ = vm_core.heap_checkpoint_rewind(mut h, cp0)
+        cow_total_ns += std.perf.now_ns() - t0
+        i += 1u64
+    }
+    let cow_avg_us = (cow_total_ns / cycles) / 1000u64
+
+    let full_copy = vm_core.heap_full_clone_words(h)
+    let copy_total_ns: u64 = 0u64
+    i = 0u64
+    while i < cycles {
+        h.words[10] = i + 100u64
+        h.words[6000] = i + 200u64
+        let t0 = std.perf.now_ns()
+        vm_core.heap_restore_full_words(mut h, full_copy)
+        copy_total_ns += std.perf.now_ns() - t0
+        i += 1u64
+    }
+    let copy_avg_us = (copy_total_ns / cycles) / 1000u64
+    let speedup_x = if cow_avg_us > 0u64 { copy_avg_us / cow_avg_us } else { copy_avg_us }
+    std.sys.Stdio.write_out(
+        "PASS bench-cow-vs-copy: heap_words=${heap_words} dirty_pages=2 cycles=${cycles} cow_avg_us=${cow_avg_us} full_copy_avg_us=${copy_avg_us} speedup_x=${speedup_x}\n",
+    )?
 }
 
 fn run_bench_snapshot() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError, zip.Error, vm_core.ApkError, vm_core.VmError, bsqlite.Error } {
@@ -109,6 +149,7 @@ fn run_bench_snapshot() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError, z
         )?
         std.sys.Stdio.write_out("UI_TREE ${tree}\n")?
     }
+    run_cow_vs_copy_bench()?
     0u8
 }
 
@@ -118,8 +159,11 @@ fn cmd_info(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys
     let dex_count = apk.dex_files.len()
     let class_count: u64 = 0u64
     let method_count: u64 = 0u64
+    let versions = std.bytes.Bytes.new()
     let i: u64 = 0u64
     while i < dex_count {
+        if i > 0u64 { versions.push_str(",") }
+        versions.push_i64(apk.dex_files[i].version.to_i64())
         class_count += apk.dex_files[i].classes.len()
         method_count += apk.dex_files[i].methods.len()
         i += 1u64
@@ -131,18 +175,245 @@ fn cmd_info(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys
         0u64
     }
     std.sys.Stdio.write_out(
-        "bloodsim info: dex=${dex_count} classes=${class_count} methods=${method_count} arsc_strings=${arsc_strs} native_abis=${apk.native_abis.len()} native_libs=${apk.native_libs.len()}\n",
+        "bloodsim info: dex=${dex_count} versions=${versions.into_str_lossy()} classes=${class_count} methods=${method_count} arsc_strings=${arsc_strs} native_abis=${apk.native_abis.len()} native_libs=${apk.native_libs.len()}\n",
     )?
     0u8
 }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, zip.Error, vm_core.ApkError, vm_core.VmError, aosp_bridge.ArscError, bsqlite.Error } {
+fn format_exec_json(s: aosp_bridge.SimSession, shorty: str, v: vm_core.Val) -> str {
+    let ret_ch: u8 = if shorty.len() > 0u64 { shorty.byte(0u64) } else { 73u8 }
+    if ret_ch == 74u8 { // 'J' long
+        "{\"status\":\"ok\",\"kind\":\"long\",\"value\":${vm_core.val_as_long(v)}}"
+    } else if ret_ch == 76u8 { // 'L' string/ref
+        let r = vm_core.val_as_ref(v)
+        if vm_core.is_string_ref(r) {
+            "{\"status\":\"ok\",\"kind\":\"string\",\"value\":\"${vm_core.get_string(s.vm.heap, r)}\"}"
+        } else {
+            "{\"status\":\"ok\",\"kind\":\"ref\",\"value\":${r}}"
+        }
+    } else {
+        "{\"status\":\"ok\",\"kind\":\"int\",\"value\":${vm_core.val_as_int(v)}}"
+    }
+}
+
+fn cmd_exec_dex(dex_path: str, cls_name: str, m_name: str, shorty: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, vm_core.DexError, vm_core.VmError, bsqlite.Error } {
+    let raw = std.sys.Fs.read_regular_bounded(dex_path, 64u64 * 1024u64 * 1024u64)?
+    let dex = vm_core.parse_dex(raw.into_vec())?
+    provide { std.sys.MemFs() } {
+        let s = aosp_bridge.open_session("dex.exec", 1700000000000000000u64)?
+        defer { aosp_bridge.close_session(move s) }
+        vm_core.vm_load_dex(mut s.vm, dex)
+        let res = aosp_bridge.session_invoke(mut s, cls_name, m_name, shorty, [])?
+        let out = format_exec_json(s, shorty, res)
+        std.sys.Stdio.write_out("${out}\n")?
+    }
+    0u8
+}
+
+fn cmd_run_apk(path: str, cls_name: str, m_name: str, shorty: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, vm_core.ApkError, vm_core.VmError, aosp_bridge.ArscError, bsqlite.Error } {
+    let raw = std.sys.Fs.read_regular_bounded(path, 256u64 * 1024u64 * 1024u64)?
+    let apk = vm_core.load_apk(raw.into_vec())?
+    provide { std.sys.MemFs() } {
+        let s = aosp_bridge.open_session(path, 1700000000000000000u64)?
+        defer { aosp_bridge.close_session(move s) }
+        aosp_bridge.session_load_apk(mut s, apk)?
+        if cls_name.len() > 0u64 && m_name.len() > 0u64 {
+            let res = aosp_bridge.session_invoke(mut s, cls_name, m_name, shorty, [])?
+            let out = format_exec_json(s, shorty, res)
+            std.sys.Stdio.write_out("${out}\n")?
+        } else {
+            let tree = aosp_bridge.session_ui_tree_json(s)
+            std.sys.Stdio.write_out("UI_TREE ${tree}\n")?
+        }
+    }
+    0u8
+}
+
+fn find_flag_value(flag: str) -> str needs { std.sys.Env } {
+    let i: u64 = 0u64
+    while i < 16u64 {
+        let cur = std.sys.Env.arg(i) ?? ""
+        if cur.len() == 0u64 {
+            return ""
+        }
+        if cur == flag {
+            return std.sys.Env.arg(i + 1u64) ?? ""
+        }
+        i += 1u64
+    }
+    ""
+}
+
+fn cmd_setup() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, zip.Error, aosp_bridge.SetupError } {
+    let init_out = find_flag_value("--init-dev-bundle")
+    if init_out.len() > 0u64 {
+        let seed: [u8; 32] = [0x42u8; 32]
+        let (bundle, pubkey) = aosp_bridge.build_dev_aosp_bundle(seed)?
+        let pk_vec: Vec<u8> = Vec.with_capacity(32u64)
+        let i: u64 = 0u64
+        while i < 32u64 {
+            pk_vec.push(pubkey[i])
+            i += 1u64
+        }
+        std.sys.Fs.write_atomic(init_out, bundle)?
+        std.sys.Stdio.write_out(
+            "OK setup init-dev-bundle: path=${init_out} bytes=${bundle.len()} api=${aosp_bridge.PINNED_API_LEVEL} pubkey=${aosp_bridge.bytes_to_hex(pk_vec)}\n",
+        )?
+        return 0u8
+    }
+
+    let offline = find_flag_value("--offline")
+    let cache_dir = find_flag_value("--cache-dir")
+    if cache_dir.len() == 0u64 {
+        let home = std.sys.Env.var("HOME") ?? std.sys.Env.var("LOCALAPPDATA") ?? "/tmp"
+        cache_dir = "${home}/.cache/bloodsim/artifacts/${aosp_bridge.PINNED_MANIFEST_VERSION}"
+    }
+    if offline.len() > 0u64 {
+        let pk_hex = find_flag_value("--pubkey")
+        let pk_opt: Option<[u8; 32]> = if pk_hex.len() > 0u64 {
+            Option.Some(aosp_bridge.hex_to_bytes_32(pk_hex)?)
+        } else {
+            Option.None
+        }
+        let raw = std.sys.Fs.read_regular_bounded(offline, 256u64 * 1024u64 * 1024u64)?
+        let m = aosp_bridge.install_offline_bundle(raw.into_vec(), cache_dir, pk_opt)?
+        std.sys.Stdio.write_out(
+            "OK setup offline: version=${m.version} api=${m.api_level} artifacts=${m.artifacts.len()} cache_dir=${cache_dir}\n",
+        )?
+        return 0u8
+    }
+
+    let m = aosp_bridge.verify_installed_cache(cache_dir)?
+    std.sys.Stdio.write_out(
+        "OK setup status: version=${m.version} api=${m.api_level} artifacts=${m.artifacts.len()} cache_dir=${cache_dir}\n",
+    )?
+    0u8
+}
+
+fn cmd_conformance() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError, vm_core.DexError, vm_core.VmError, bsqlite.Error, aosp_bridge.SetupError, zip.Error } {
+    let passed: u64 = 0u64
+    let failed: u64 = 0u64
+
+    // Case 1: Return inside try never routes to catch
+    if vm_core.opcode_is_return(0x0Fu16) && !vm_core.opcode_can_throw(0x0Fu16) { passed += 1u64 } else { failed += 1u64 }
+    // Case 2: Payload width calculation for switches & fill-array-data
+    if vm_core.insn_width_at([0x0100u16, 3u16, 0u16, 0u16], 0u64) == 10u64 { passed += 1u64 } else { failed += 1u64 }
+    // Case 3: Virtual override + inherited fields + IMT + <clinit> + wrapping + div-zero + switches
+    let b = vm_core.new_dex_builder()
+    let c_if = vm_core.db_add_type(mut b, "LConf/I;")
+    let c_base = vm_core.db_add_type(mut b, "LConf/B;")
+    let c_sub = vm_core.db_add_type(mut b, "LConf/S;")
+    let f_b = vm_core.db_add_field(mut b, "LConf/B;", "I", "x")
+    let f_s = vm_core.db_add_field(mut b, "LConf/S;", "I", "y")
+    let m_get = vm_core.db_add_method(mut b, "LConf/S;", "I", "calc")
+    let m_sw = vm_core.db_add_method(mut b, "LConf/S;", "II", "sw")
+    let m_div = vm_core.db_add_method(mut b, "LConf/S;", "I", "divZero")
+    let m_wrap = vm_core.db_add_method(mut b, "LConf/S;", "I", "wrapMax")
+
+    // calc(this): x + y
+    let calc_insns: Vec<u16> = [0x2052u16, f_b.to_u16(), 0x2152u16, f_s.to_u16(), 0x10B0u16, 0x000Fu16]
+    // sw(k): packed-switch payload at +5 (pc 0 -> 5), cases 0->11 (pc 3), 1->22 (pc 11)
+    let sw_insns: Vec<u16> = [
+        0x012Bu16, 0x0005u16, 0x0000u16, // 0: packed-switch v1, +5
+        0x0013u16, 99u16,                // 3: default 99
+        0x000Fu16,                       // 5? wait put payload at pc 6
+    ]
+    sw_insns = [
+        0x012Bu16, 0x0008u16, 0x0000u16, // 0: packed-switch v1, +8 -> pc 8
+        0x0013u16, 99u16,                // 3: default 99
+        0x000Fu16,                       // 5: return
+        0x0013u16, 42u16,                // 6: return 42
+        0x0100u16, 2u16, 0u16, 0u16,     // 8: payload size=2, first_key=0
+        0x0006u16, 0x0000u16,            // case 0 -> pc 6 (wait need return at 8? shift!)
+        0x0003u16, 0x0000u16,
+    ]
+    // Clean exact packed-switch:
+    //   0: packed-switch v0, +9 (pc 9)
+    //   3: const/16 v0, 99; return v0 (pc 3..5)
+    //   6: const/16 v0, 42; return v0 (pc 6..8)
+    //   9: payload ident=0x0100, size=2, first_key=10 (targets: 10->6, 11->3)
+    sw_insns = [
+        0x002Bu16, 0x0009u16, 0x0000u16,
+        0x0013u16, 99u16, 0x000Fu16,
+        0x0013u16, 42u16, 0x000Fu16,
+        0x0100u16, 2u16, 10u16, 0u16,
+        0x0006u16, 0x0000u16,
+        0x0003u16, 0x0000u16,
+    ]
+    let div_insns: Vec<u16> = [0x0013u16, 10u16, 0x0112u16, 0x10B3u16, 0x000Fu16, 0x000Du16, 0x0013u16, 77u16, 0x000Fu16]
+    // wrapMax: const v0, 0x7FFFFFFF; add-int/lit8 v0, v0, 1; return v0 -> -2147483648
+    let wrap_insns: Vec<u16> = [0x0014u16, 0xFFFFu16, 0x7FFFu16, 0x00D8u16, 0x0100u16, 0x000Fu16]
+
+    b.classes.push(vm_core.BuildClass {
+        class_idx: c_base, access_flags: 1u32, superclass_idx: vm_core.NO_INDEX, interfaces: Vec.new(),
+        static_fields: Vec.new(), instance_fields: [vm_core.BuildEncodedField { field_idx: f_b, access_flags: 1u32 }],
+        direct_methods: Vec.new(), virtual_methods: Vec.new(),
+    })
+    b.classes.push(vm_core.BuildClass {
+        class_idx: c_sub, access_flags: 1u32, superclass_idx: c_base, interfaces: [c_if],
+        static_fields: Vec.new(), instance_fields: [vm_core.BuildEncodedField { field_idx: f_s, access_flags: 1u32 }],
+        direct_methods: [
+            vm_core.BuildEncodedMethod { method_idx: m_sw, access_flags: vm_core.ACC_STATIC, registers_size: 1u16, ins_size: 1u16, outs_size: 0u16, insns: sw_insns, try_start: 0u32, try_count: 0u16, catch_all_addr: Option.None },
+            vm_core.BuildEncodedMethod { method_idx: m_div, access_flags: vm_core.ACC_STATIC, registers_size: 2u16, ins_size: 0u16, outs_size: 0u16, insns: div_insns, try_start: 0u32, try_count: 4u16, catch_all_addr: Option.Some(5u32) },
+            vm_core.BuildEncodedMethod { method_idx: m_wrap, access_flags: vm_core.ACC_STATIC, registers_size: 1u16, ins_size: 0u16, outs_size: 0u16, insns: wrap_insns, try_start: 0u32, try_count: 0u16, catch_all_addr: Option.None },
+        ],
+        virtual_methods: [
+            vm_core.BuildEncodedMethod { method_idx: m_get, access_flags: 1u32, registers_size: 3u16, ins_size: 1u16, outs_size: 0u16, insns: calc_insns, try_start: 0u32, try_count: 0u16, catch_all_addr: Option.None },
+        ],
+    })
+    let dex = vm_core.parse_dex(vm_core.db_build(b))?
+    provide { std.sys.MemFs() } {
+        let s = aosp_bridge.open_session("conf", 1700000000000000000u64)?
+        defer { aosp_bridge.close_session(move s) }
+        vm_core.vm_load_dex(mut s.vm, dex)
+        let scid = vm_core.vm_find_class_id(s.vm, "LConf/S;") ?? 0u32
+        let icid = vm_core.vm_find_class_id(s.vm, "LConf/I;") ?? 0u32
+        if vm_core.vm_is_assignable_from(s.vm, scid, icid) { passed += 1u64 } else { failed += 1u64 }
+        let obj = vm_core.alloc_object(mut s.vm.heap, scid, 2u64)
+        vm_core.write_word(mut s.vm.heap, obj.to_u64() + vm_core.HEADER_WORDS, 19u64)
+        vm_core.write_word(mut s.vm.heap, obj.to_u64() + vm_core.HEADER_WORDS + 1u64, 23u64)
+        let r_calc = aosp_bridge.session_invoke(mut s, "LConf/S;", "calc", "I", [vm_core.Val.Ref(obj)])?
+        if vm_core.val_as_int(r_calc) == 42 { passed += 1u64 } else { failed += 1u64 }
+        let r_sw = aosp_bridge.session_invoke(mut s, "LConf/S;", "sw", "II", [vm_core.Val.Int(10)])?
+        if vm_core.val_as_int(r_sw) == 42 { passed += 1u64 } else { failed += 1u64 }
+        let r_div = aosp_bridge.session_invoke(mut s, "LConf/S;", "divZero", "I", [])?
+        if vm_core.val_as_int(r_div) == 77 { passed += 1u64 } else { failed += 1u64 }
+        let r_wrap = aosp_bridge.session_invoke(mut s, "LConf/S;", "wrapMax", "I", [])?
+        if vm_core.val_as_int(r_wrap) == (0x80000000u32).to_i32() { passed += 1u64 } else { failed += 1u64 }
+
+        // Case 8: SimFs + SimNet + bsqlite nested CoW rewind
+        let d0 = aosp_bridge.session_state_digest(s)
+        let cp0 = aosp_bridge.session_checkpoint_create(mut s, "c0")?
+        let _ = aosp_bridge.simfs_mkdir(mut s.sim_fs, "/tmp/x")
+        let cp1 = aosp_bridge.session_checkpoint_create(mut s, "c1")?
+        let _ = aosp_bridge.simfs_open(mut s.sim_fs, "/tmp/x/a", true)
+        aosp_bridge.session_checkpoint_rewind(mut s, cp1)?
+        if aosp_bridge.simfs_exists(s.sim_fs, "/tmp/x") && !aosp_bridge.simfs_exists(s.sim_fs, "/tmp/x/a") { passed += 1u64 } else { failed += 1u64 }
+        aosp_bridge.session_checkpoint_rewind(mut s, cp0)?
+        if aosp_bridge.session_state_digest(s) == d0 { passed += 1u64 } else { failed += 1u64 }
+
+        // Case 10: ADR-0006 Ed25519 + SHA-256 setup roundtrip
+        let seed: [u8; 32] = [3u8; 32]
+        let (bundle, pk) = aosp_bridge.build_dev_aosp_bundle(seed)?
+        let mf = aosp_bridge.install_offline_bundle(bundle, "/cache/conf", Option.Some(pk))?
+        if mf.api_level == aosp_bridge.PINNED_API_LEVEL { passed += 1u64 } else { failed += 1u64 }
+    }
+
+    std.sys.Stdio.write_out("{\"passed\":${passed},\"failed\":${failed}}\n")?
+    if failed > 0u64 { 1u8 } else { 0u8 }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, zip.Error, vm_core.ApkError, vm_core.DexError, vm_core.VmError, aosp_bridge.ArscError, aosp_bridge.SetupError, bsqlite.Error } {
     let cmd = std.sys.Env.arg(0u64) ?? "--version"
     if cmd == "--version" || cmd == "-v" {
-        std.sys.Stdio.write_out("bloodsim 0.1.0-phase1 (blood 0.0.26, ModeA Zero-JVM)\n")?
+        std.sys.Stdio.write_out("bloodsim 0.1.0-phase1 (blood 0.0.26, ModeA Zero-JVM, API 36)\n")?
         0u8
     } else if cmd == "bench-snapshot" {
         run_bench_snapshot()?
+    } else if cmd == "setup" {
+        cmd_setup()?
+    } else if cmd == "conformance" {
+        cmd_conformance()?
     } else if cmd == "info" {
         let path = std.sys.Env.arg(1u64) ?? ""
         if path.len() == 0u64 {
@@ -151,16 +422,34 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std
         } else {
             cmd_info(path)?
         }
+    } else if cmd == "exec-dex" {
+        let dex_path = std.sys.Env.arg(1u64) ?? ""
+        let cls_name = std.sys.Env.arg(2u64) ?? ""
+        let m_name = std.sys.Env.arg(3u64) ?? ""
+        let shorty = std.sys.Env.arg(4u64) ?? "I"
+        if dex_path.len() == 0u64 || cls_name.len() == 0u64 || m_name.len() == 0u64 {
+            std.sys.Stdio.write_out("usage: bloodsim exec-dex <file.dex> <LClass;> <method> <shorty>\n")?
+            2u8
+        } else {
+            cmd_exec_dex(dex_path, cls_name, m_name, shorty)?
+        }
     } else if cmd == "run" {
-        // Phase 1 headless boot smoke path for fixture APKs
-        run_bench_snapshot()?
+        let path = std.sys.Env.arg(1u64) ?? ""
+        if path.len() == 0u64 || path == "--demo" {
+            run_bench_snapshot()?
+        } else {
+            let cls_name = find_flag_value("--class")
+            let m_name = find_flag_value("--method")
+            let proto = find_flag_value("--proto")
+            cmd_run_apk(path, cls_name, m_name, proto)?
+        }
     } else {
-        std.sys.Stdio.write_out("usage: bloodsim [--version | bench-snapshot | info <app.apk> | run <app.apk>]\n")?
+        std.sys.Stdio.write_out("usage: bloodsim [--version | setup | bench-snapshot | conformance [--json] | info <app.apk> | exec-dex <dex> <cls> <method> <shorty> | run <app.apk>]\n")?
         2u8
     }
 }
 
-test "cli bench-snapshot executes 100 deterministic cycles" {
+test "cli bench-snapshot executes deterministic cycles" {
     let apk_bytes = build_bench_apk()?
     let apk = vm_core.load_apk(apk_bytes)?
     assert apk.dex_files.len() == 1u64

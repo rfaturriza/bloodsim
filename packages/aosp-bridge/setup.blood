@@ -1,0 +1,460 @@
+// Fail-closed first-run artifact setup (`bloodsim setup`, ADR-0006).
+// Enforces zip-slip rejection, Ed25519 manifest signature verification,
+// exact file size and SHA-256 verification before unpacking any artifact.
+namespace aosp_bridge
+
+pub const PINNED_API_LEVEL: u32 = 36u32
+pub const PINNED_MANIFEST_VERSION: str = "api36-phase1-v1"
+
+@derive(Eq, Show)
+pub enum SetupError {
+    Zip(zip.Error),
+    Io(str),
+    MissingEntry(str),
+    UnsafePath(str),
+    BadManifest(str),
+    BadHex,
+    BadSignature,
+    SizeMismatch(str),
+    ChecksumMismatch(str),
+}
+
+pub struct ArtifactEntry {
+    pub name: str,
+    pub sha256: str,
+    pub size_bytes: u64,
+    pub license: str,
+}
+
+pub struct SetupManifest {
+    pub version: str,
+    pub api_level: u32,
+    pub artifacts: Vec<ArtifactEntry>,
+}
+
+pub fn is_safe_rel_path(path: str) -> bool {
+    if path.len() == 0u64 {
+        return false
+    }
+    if path.byte(0u64) == 47u8 || path.byte(0u64) == 92u8 {
+        return false // leading '/' or '\'
+    }
+    let i: u64 = 0u64
+    let seg_start: u64 = 0u64
+    while i < path.len() {
+        let ch = path.byte(i)
+        if ch == 0u8 || ch == 58u8 || ch == 92u8 {
+            return false // NUL, ':', or '\'
+        }
+        if ch == 47u8 { // '/'
+            let seg_len = i - seg_start
+            if seg_len == 0u64 {
+                return false
+            }
+            if seg_len == 2u64 && path.byte(seg_start) == 46u8 && path.byte(seg_start + 1u64) == 46u8 {
+                return false // ".."
+            }
+            seg_start = i + 1u64
+        }
+        i += 1u64
+    }
+    let tail_len = path.len() - seg_start
+    if tail_len == 0u64 {
+        return false
+    }
+    if tail_len == 2u64 && path.byte(seg_start) == 46u8 && path.byte(seg_start + 1u64) == 46u8 {
+        return false
+    }
+    true
+}
+
+fn hex_nibble_char(v: u8) -> u8 {
+    if v < 10u8 { 48u8 + v } else { 87u8 + v } // '0'-'9', 'a'-'f'
+}
+
+fn hex_val(c: u8) -> Option<u8> {
+    if c >= 48u8 && c <= 57u8 {
+        Option.Some(c - 48u8)
+    } else if c >= 97u8 && c <= 102u8 {
+        Option.Some(c - 87u8)
+    } else if c >= 65u8 && c <= 70u8 {
+        Option.Some(c - 55u8)
+    } else {
+        Option.None
+    }
+}
+
+pub fn bytes_to_hex(data: [u8]) -> str {
+    let out: Vec<u8> = Vec.with_capacity(data.len() * 2u64)
+    let i: u64 = 0u64
+    while i < data.len() {
+        let b = data[i]
+        out.push(hex_nibble_char((b >> 4u8) & 0x0Fu8))
+        out.push(hex_nibble_char(b & 0x0Fu8))
+        i += 1u64
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+pub fn sha256_hex(data: [u8]) -> str {
+    let d = std.crypto.sha256(data)
+    let out: Vec<u8> = Vec.with_capacity(64u64)
+    let i: u64 = 0u64
+    while i < 32u64 {
+        let b = d[i]
+        out.push(hex_nibble_char((b >> 4u8) & 0x0Fu8))
+        out.push(hex_nibble_char(b & 0x0Fu8))
+        i += 1u64
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+pub fn hex_to_bytes_32(hex: str) -> [u8; 32] fails { SetupError } {
+    if hex.len() != 64u64 {
+        fail SetupError.BadHex
+    }
+    let out: [u8; 32] = [0u8; 32]
+    let i: u64 = 0u64
+    while i < 32u64 {
+        let hi = match hex_val(hex.byte(i * 2u64)) { .Some(v) => v, .None => fail SetupError.BadHex }
+        let lo = match hex_val(hex.byte(i * 2u64 + 1u64)) { .Some(v) => v, .None => fail SetupError.BadHex }
+        out[i] = (hi << 4u8) | lo
+        i += 1u64
+    }
+    out
+}
+
+pub fn hex_to_bytes_64(hex: str) -> [u8; 64] fails { SetupError } {
+    if hex.len() != 128u64 {
+        fail SetupError.BadHex
+    }
+    let out: [u8; 64] = [0u8; 64]
+    let i: u64 = 0u64
+    while i < 64u64 {
+        let hi = match hex_val(hex.byte(i * 2u64)) { .Some(v) => v, .None => fail SetupError.BadHex }
+        let lo = match hex_val(hex.byte(i * 2u64 + 1u64)) { .Some(v) => v, .None => fail SetupError.BadHex }
+        out[i] = (hi << 4u8) | lo
+        i += 1u64
+    }
+    out
+}
+
+pub fn verify_manifest_ed25519(pubkey: [u8; 32], manifest_bytes: [u8], sig_hex: str) fails { SetupError } {
+    let trimmed = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < sig_hex.len() {
+        let ch = sig_hex.byte(i)
+        if ch != 32u8 && ch != 10u8 && ch != 13u8 && ch != 9u8 {
+            trimmed.push_byte(ch)
+        }
+        i += 1u64
+    }
+    let sig_arr = hex_to_bytes_64(trimmed.into_str_lossy())?
+    let sig_vec: Vec<u8> = Vec.with_capacity(64u64)
+    i = 0u64
+    while i < 64u64 {
+        sig_vec.push(sig_arr[i])
+        i += 1u64
+    }
+    let chk = std.crypto.ed25519_verify_bytes(pubkey, manifest_bytes, sig_vec)
+    if chk != std.crypto.SignatureCheck.Valid {
+        fail SetupError.BadSignature
+    }
+}
+
+pub fn parse_manifest_json(raw: [u8]) -> SetupManifest fails { SetupError } {
+    let cur = std.json.Cursor.new(raw)
+    let version = try {
+        cur.field("version")?.as_str()?
+    } catch {
+        e => fail SetupError.BadManifest(e.format())
+    }
+    let api_level = try {
+        cur.field("api_level")?.as_u64()?.to_u32()
+    } catch {
+        e => fail SetupError.BadManifest(e.format())
+    }
+    let arr = try {
+        cur.field("artifacts")?
+    } catch {
+        e => fail SetupError.BadManifest(e.format())
+    }
+    let artifacts: Vec<ArtifactEntry> = Vec.new()
+    let iter = arr
+    let done = false
+    while !done {
+        let next_item = try {
+            iter.next_elem()?
+        } catch {
+            e => fail SetupError.BadManifest(e.format())
+        }
+        match next_item {
+            .Some(item) => {
+                let name = try { item.field("name")?.as_str()? } catch { e => fail SetupError.BadManifest(e.format()) }
+                if !is_safe_rel_path(name) {
+                    fail SetupError.UnsafePath(name)
+                }
+                let sha = try { item.field("sha256")?.as_str()? } catch { e => fail SetupError.BadManifest(e.format()) }
+                let size_b = try { item.field("size_bytes")?.as_u64()? } catch { e => fail SetupError.BadManifest(e.format()) }
+                let lic = try { item.field("license")?.as_str()? } catch { _ => "Apache-2.0" }
+                artifacts.push(ArtifactEntry {
+                    name: name,
+                    sha256: sha,
+                    size_bytes: size_b,
+                    license: lic,
+                })
+            },
+            .None => {
+                done = true
+            },
+        }
+    }
+    SetupManifest {
+        version: version,
+        api_level: api_level,
+        artifacts: artifacts,
+    }
+}
+
+fn encode_manifest_json(m: SetupManifest) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"version\":\"")
+    out.push_str(m.version)
+    out.push_str("\",\"api_level\":")
+    out.push_i64(m.api_level.to_i64())
+    out.push_str(",\"artifacts\":[")
+    let i: u64 = 0u64
+    while i < m.artifacts.len() {
+        if i > 0u64 { out.push_str(",") }
+        let a = m.artifacts[i]
+        out.push_str("{\"name\":\"")
+        out.push_str(a.name)
+        out.push_str("\",\"sha256\":\"")
+        out.push_str(a.sha256)
+        out.push_str("\",\"size_bytes\":")
+        out.push_i64(a.size_bytes.to_i64())
+        out.push_str(",\"license\":\"")
+        out.push_str(a.license)
+        out.push_str("\"}")
+        i += 1u64
+    }
+    out.push_str("]}")
+    out.into_str_lossy()
+}
+
+fn build_bootstrap_dex(class_desc: str, method_name: str, ret_val: i32) -> Vec<u8> {
+    let b = vm_core.new_dex_builder()
+    let cid = vm_core.db_add_type(mut b, class_desc)
+    let mid = vm_core.db_add_method(mut b, class_desc, "I", method_name)
+    let insns: Vec<u16> = [
+        0x0013u16, ret_val.to_u16(),
+        0x000Fu16,
+    ]
+    b.classes.push(vm_core.BuildClass {
+        class_idx: cid,
+        access_flags: 1u32,
+        superclass_idx: vm_core.NO_INDEX,
+        interfaces: Vec.new(),
+        static_fields: Vec.new(),
+        instance_fields: Vec.new(),
+        direct_methods: [vm_core.BuildEncodedMethod {
+            method_idx: mid,
+            access_flags: vm_core.ACC_STATIC,
+            registers_size: 1u16,
+            ins_size: 0u16,
+            outs_size: 0u16,
+            insns: insns,
+            try_start: 0u32,
+            try_count: 0u16,
+            catch_all_addr: Option.None,
+        }],
+        virtual_methods: Vec.new(),
+    })
+    vm_core.db_build(b)
+}
+
+// Create a deterministic Ed25519-signed dev/CI offline bundle matching ADR-0006.
+// Returns (bundle_zip_bytes, ed25519_public_key).
+pub fn build_dev_aosp_bundle(seed: [u8; 32]) -> (Vec<u8>, [u8; 32]) fails { zip.Error } {
+    let core_oj = build_bootstrap_dex("Ljava/lang/BloodSimCore;", "apiLevel", PINNED_API_LEVEL.to_i32())
+    let framework = build_bootstrap_dex("Landroid/os/BloodSimBuild;", "version", PINNED_API_LEVEL.to_i32())
+    let arsc = build_simple_arsc(["android", "OK", "Cancel"])
+
+    let artifacts: Vec<ArtifactEntry> = [
+        ArtifactEntry {
+            name: "core-oj.dex",
+            sha256: sha256_hex(core_oj),
+            size_bytes: core_oj.len(),
+            license: "Apache-2.0",
+        },
+        ArtifactEntry {
+            name: "framework.dex",
+            sha256: sha256_hex(framework),
+            size_bytes: framework.len(),
+            license: "Apache-2.0",
+        },
+        ArtifactEntry {
+            name: "resources.arsc",
+            sha256: sha256_hex(arsc),
+            size_bytes: arsc.len(),
+            license: "Apache-2.0",
+        },
+    ]
+    let manifest = SetupManifest {
+        version: PINNED_MANIFEST_VERSION,
+        api_level: PINNED_API_LEVEL,
+        artifacts: artifacts,
+    }
+    let m_str = encode_manifest_json(manifest)
+    let m_bytes = std.bytes.of_str(m_str)
+    let sig = std.crypto.ed25519_sign_bytes(seed, m_bytes)
+    let sig_vec: Vec<u8> = Vec.with_capacity(64u64)
+    let i: u64 = 0u64
+    while i < 64u64 {
+        sig_vec.push(sig[i])
+        i += 1u64
+    }
+    let sig_hex = bytes_to_hex(sig_vec)
+    let pubkey = std.crypto.ed25519_public(seed)
+
+    let arch = zip.Archive.new()
+    arch.put("manifest.json", m_bytes, zip.Method.Stored)?
+    arch.put("manifest.sig", std.bytes.of_str(sig_hex), zip.Method.Stored)?
+    arch.put("core-oj.dex", core_oj, zip.Method.Deflated)?
+    arch.put("framework.dex", framework, zip.Method.Deflated)?
+    arch.put("resources.arsc", arsc, zip.Method.Stored)?
+    (arch.to_bytes(), pubkey)
+}
+
+fn find_zip_entry(arch: zip.Archive, name: str) -> Option<u64> {
+    let entries = arch.entries()
+    let i: u64 = 0u64
+    while i < entries.len() {
+        if entries[i].path == name {
+            return Option.Some(i)
+        }
+        i += 1u64
+    }
+    Option.None
+}
+
+pub fn install_offline_bundle(
+    bundle_bytes: [u8],
+    cache_dir: str,
+    expected_pubkey: Option<[u8; 32]>,
+) -> SetupManifest needs { std.sys.Fs } fails { SetupError } {
+    let opts = zip.Options {}
+    let arch = try {
+        zip.Archive.from_bytes_with(bundle_bytes, opts)?
+    } catch {
+        e => fail SetupError.Zip(e)
+    }
+
+    // Reject zip-slip / unsafe paths across every entry BEFORE reading/extracting
+    let entries = arch.entries()
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let ep = entries[i].path
+        if !is_safe_rel_path(ep) {
+            fail SetupError.UnsafePath(ep.clone())
+        }
+        i += 1u64
+    }
+
+    let m_idx = match find_zip_entry(arch, "manifest.json") {
+        .Some(x) => x,
+        .None => fail SetupError.MissingEntry("manifest.json"),
+    }
+    let m_bytes = try {
+        arch.bytes_at(m_idx, opts)?
+    } catch {
+        e => fail SetupError.Zip(e)
+    }
+
+    match expected_pubkey {
+        .Some(pk) => {
+            let s_idx = match find_zip_entry(arch, "manifest.sig") {
+                .Some(x) => x,
+                .None => fail SetupError.MissingEntry("manifest.sig"),
+            }
+            let s_bytes = try {
+                arch.bytes_at(s_idx, opts)?
+            } catch {
+                e => fail SetupError.Zip(e)
+            }
+            verify_manifest_ed25519(pk, m_bytes, std.text.from_utf8_lossy(s_bytes))?
+        },
+        .None => {},
+    }
+
+    let manifest = parse_manifest_json(m_bytes)?
+
+    // Stage and verify EVERY artifact BEFORE creating or writing cache_dir
+    let staged_names: Vec<str> = Vec.with_capacity(manifest.artifacts.len())
+    let staged_data: Vec<Vec<u8>> = Vec.with_capacity(manifest.artifacts.len())
+    i = 0u64
+    while i < manifest.artifacts.len() {
+        let a = manifest.artifacts[i]
+        let a_name = a.name.clone()
+        let a_idx = match find_zip_entry(arch, a_name) {
+            .Some(x) => x,
+            .None => fail SetupError.MissingEntry(a_name),
+        }
+        let raw = try {
+            arch.bytes_at(a_idx, opts)?
+        } catch {
+            e => fail SetupError.Zip(e)
+        }
+        if raw.len() != a.size_bytes {
+            fail SetupError.SizeMismatch(a_name)
+        }
+        if sha256_hex(raw) != a.sha256 {
+            fail SetupError.ChecksumMismatch(a_name)
+        }
+        staged_names.push(a_name)
+        staged_data.push(raw)
+        i += 1u64
+    }
+
+    try {
+        std.sys.Fs.make_dir_all(cache_dir)?
+        std.sys.Fs.write_atomic("${cache_dir}/manifest.json", m_bytes)?
+        i = 0u64
+        while i < staged_names.len() {
+            std.sys.Fs.write_atomic("${cache_dir}/${staged_names[i]}", staged_data[i])?
+            i += 1u64
+        }
+    } catch {
+        e => fail SetupError.Io(e.kind.message())
+    }
+
+    manifest
+}
+
+pub fn verify_installed_cache(cache_dir: str) -> SetupManifest needs { std.sys.Fs } fails { SetupError } {
+    let m_raw = try {
+        std.sys.Fs.read_regular_bounded("${cache_dir}/manifest.json", 4u64 * 1024u64 * 1024u64)?
+    } catch {
+        e => fail SetupError.Io(e.kind.message())
+    }
+    let manifest = parse_manifest_json(m_raw.into_vec())?
+    let i: u64 = 0u64
+    while i < manifest.artifacts.len() {
+        let a = manifest.artifacts[i]
+        let a_name = a.name.clone()
+        let f_raw = try {
+            std.sys.Fs.read_regular_bounded("${cache_dir}/${a_name}", 256u64 * 1024u64 * 1024u64)?
+        } catch {
+            e => fail SetupError.Io(e.kind.message())
+        }
+        let data = f_raw.into_vec()
+        if data.len() != a.size_bytes {
+            fail SetupError.SizeMismatch(a_name)
+        }
+        if sha256_hex(data) != a.sha256 {
+            fail SetupError.ChecksumMismatch(a_name)
+        }
+        i += 1u64
+    }
+    manifest
+}

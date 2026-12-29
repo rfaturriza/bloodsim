@@ -1,6 +1,7 @@
 // Hybrid Blood-first AOSP JNI Bridge & Headless Mode A SimSession.
 // Integrates `vm_core.Vm`, `bsqlite` (in-memory DB with synced SAVEPOINT rewind),
-// structured Logcat ring buffer, and headless View/Semantics UI tree.
+// snapshotable `SimFs`, R8-proof `SimNet`, ARSC resource lookup, Logcat ring buffer,
+// and headless View/Semantics UI tree.
 namespace aosp_bridge
 
 pub struct LogEntry {
@@ -25,15 +26,22 @@ pub struct SessionSnapshotMeta {
     pub next_node_id: u32,
     pub ui_revision: u64,
     pub view_texts: Vec<str>,
+    pub sb_buffers: Vec<(u32, str)>,
+    pub exc_messages: Vec<(u32, str)>,
 }
 
 pub struct SimSession {
     pub vm: vm_core.Vm,
     pub db: bsqlite.Database,
+    pub sim_fs: SimFs,
+    pub sim_net: SimNet,
+    pub arsc: Option<ArscTable>,
     pub logs: Vec<LogEntry>,
     pub views: Vec<ViewNode>,
     pub next_node_id: u32,
     pub ui_revision: u64,
+    pub sb_buffers: Vec<(u32, str)>,
+    pub exc_messages: Vec<(u32, str)>,
     pub cp_meta: Vec<SessionSnapshotMeta>,
     pub package_name: str,
 }
@@ -44,10 +52,15 @@ pub fn open_session(package_name: str, initial_wall_ns: u64) -> SimSession needs
     SimSession {
         vm: vm_core.new_vm(initial_wall_ns),
         db: db,
+        sim_fs: new_sim_fs(),
+        sim_net: new_sim_net(NetMode.Replay),
+        arsc: Option.None,
         logs: Vec.new(),
         views: Vec.new(),
         next_node_id: 1u32,
         ui_revision: 1u64,
+        sb_buffers: Vec.new(),
+        exc_messages: Vec.new(),
         cp_meta: Vec.new(),
         package_name: package_name.clone(),
     }
@@ -55,6 +68,13 @@ pub fn open_session(package_name: str, initial_wall_ns: u64) -> SimSession needs
 
 pub fn close_session(move s: SimSession) needs { std.sys.Fs } {
     s.db.close()
+}
+
+pub fn session_load_apk(mut s: SimSession, apk: vm_core.ApkArchive) fails { ArscError } {
+    vm_core.vm_load_apk(mut s.vm, apk, 1u8)
+    if apk.arsc_bytes.len() > 0u64 {
+        s.arsc = Option.Some(parse_arsc(apk.arsc_bytes)?)
+    }
 }
 
 pub fn session_add_view(mut s: SimSession, role: str, text: str, test_tag: str, clickable: bool) -> u32 {
@@ -83,9 +103,22 @@ pub fn session_set_view_text(mut s: SimSession, node_id: u32, text: str) {
     }
 }
 
+fn clone_kv_strs(src: [(u32, str)]) -> Vec<(u32, str)> {
+    let out: Vec<(u32, str)> = Vec.with_capacity(src.len())
+    let i: u64 = 0u64
+    while i < src.len() {
+        let (k, v) = src[i]
+        out.push((k, v.clone()))
+        i += 1u64
+    }
+    out
+}
+
 pub fn session_checkpoint_create(mut s: SimSession, label: str) -> u32 needs { std.sys.Fs } fails { bsqlite.Error } {
     let cp_id = vm_core.vm_checkpoint_create(mut s.vm, label)
     let _ = s.db.exec("SAVEPOINT cp_${cp_id}")?
+    simfs_checkpoint(mut s.sim_fs, cp_id)
+    simnet_checkpoint(mut s.sim_net, cp_id)
     let saved_texts: Vec<str> = Vec.with_capacity(s.views.len())
     let i: u64 = 0u64
     while i < s.views.len() {
@@ -99,6 +132,8 @@ pub fn session_checkpoint_create(mut s: SimSession, label: str) -> u32 needs { s
         next_node_id: s.next_node_id,
         ui_revision: s.ui_revision,
         view_texts: saved_texts,
+        sb_buffers: clone_kv_strs(s.sb_buffers),
+        exc_messages: clone_kv_strs(s.exc_messages),
     })
     cp_id
 }
@@ -107,6 +142,8 @@ pub fn session_checkpoint_rewind(mut s: SimSession, cp_id: u32) needs { std.sys.
     vm_core.vm_checkpoint_rewind(mut s.vm, cp_id)?
     let _ = s.db.exec("ROLLBACK TO SAVEPOINT cp_${cp_id}")?
     s.db.set_clock_wall_ns(s.vm.scheduler.clock.wall_ns.to_i64())
+    simfs_rewind(mut s.sim_fs, cp_id)
+    simnet_rewind(mut s.sim_net, cp_id)
     let i: u64 = 0u64
     while i < s.cp_meta.len() {
         if s.cp_meta[i].cp_id == cp_id {
@@ -126,37 +163,544 @@ pub fn session_checkpoint_rewind(mut s: SimSession, cp_id: u32) needs { std.sys.
                 s.views[v].text = s.cp_meta[i].view_texts[v].clone()
                 v += 1u64
             }
+            s.sb_buffers = clone_kv_strs(s.cp_meta[i].sb_buffers)
+            s.exc_messages = clone_kv_strs(s.cp_meta[i].exc_messages)
             s.next_node_id = meta_next_id
             s.ui_revision = meta_ui_rev
+            while s.cp_meta.len() > i + 1u64 {
+                try { let _ = s.cp_meta.pop()? } catch { std.NotFound => {} }
+            }
             return
         }
         i += 1u64
     }
 }
 
+fn shorty_param_slots(shorty: str) -> u64 {
+    let slots: u64 = 0u64
+    let i: u64 = 1u64
+    while i < shorty.len() {
+        let ch = shorty.byte(i)
+        if ch == 74u8 || ch == 68u8 { // 'J' or 'D'
+            slots += 2u64
+        } else {
+            slots += 1u64
+        }
+        i += 1u64
+    }
+    slots
+}
+
+// Collapse Dalvik two-register wide slots (J/D) into logical JNI arguments.
+// Returns (has_this, unpacked_args_including_this_if_present).
+pub fn unpack_jni_args(shorty: str, raw_args: [vm_core.Val]) -> (bool, Vec<vm_core.Val>) {
+    if shorty.len() <= 1u64 {
+        return (raw_args.len() > 0u64, raw_args.to_vec())
+    }
+    let expected = shorty_param_slots(shorty)
+    let has_this = raw_args.len() == expected + 1u64
+    let out: Vec<vm_core.Val> = Vec.new()
+    let pos: u64 = 0u64
+    if has_this && raw_args.len() > 0u64 {
+        out.push(raw_args[0])
+        pos = 1u64
+    }
+    let i: u64 = 1u64
+    while i < shorty.len() && pos < raw_args.len() {
+        out.push(raw_args[pos])
+        let ch = shorty.byte(i)
+        if ch == 74u8 || ch == 68u8 {
+            pos += 2u64
+        } else {
+            pos += 1u64
+        }
+        i += 1u64
+    }
+    (has_this, out)
+}
+
+fn sb_get(s: SimSession, sb_ref: u32) -> str {
+    let i: u64 = 0u64
+    while i < s.sb_buffers.len() {
+        let (k, v) = s.sb_buffers[i]
+        if k == sb_ref {
+            return v.clone()
+        }
+        i += 1u64
+    }
+    ""
+}
+
+fn sb_set(mut s: SimSession, sb_ref: u32, val: str) {
+    let i: u64 = 0u64
+    while i < s.sb_buffers.len() {
+        let (k, _v) = s.sb_buffers[i]
+        if k == sb_ref {
+            s.sb_buffers[i] = (sb_ref, val.clone())
+            return
+        }
+        i += 1u64
+    }
+    s.sb_buffers.push((sb_ref, val.clone()))
+}
+
+fn exc_msg_get(s: SimSession, ex_ref: u32) -> str {
+    let i: u64 = 0u64
+    while i < s.exc_messages.len() {
+        let (k, v) = s.exc_messages[i]
+        if k == ex_ref {
+            return v.clone()
+        }
+        i += 1u64
+    }
+    ""
+}
+
+fn exc_msg_set(mut s: SimSession, ex_ref: u32, msg: str) {
+    let i: u64 = 0u64
+    while i < s.exc_messages.len() {
+        let (k, _v) = s.exc_messages[i]
+        if k == ex_ref {
+            s.exc_messages[i] = (ex_ref, msg.clone())
+            return
+        }
+        i += 1u64
+    }
+    s.exc_messages.push((ex_ref, msg.clone()))
+}
+
+fn strip_class_simple_name(desc: str) -> str {
+    // "Lcom/example/Foo$Sub;" -> "Sub" (or "Foo" if no '$')
+    let end = desc.len()
+    if end > 0u64 && desc.byte(end - 1u64) == 59u8 { // ';'
+        end -= 1u64
+    }
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < end {
+        let ch = desc.byte(i)
+        if ch == 47u8 || ch == 36u8 { // '/' or '$'
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    let out: Vec<u8> = Vec.with_capacity(end - start)
+    let k = start
+    while k < end {
+        out.push(desc.byte(k))
+        k += 1u64
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+fn format_val_for_str(s: SimSession, v: vm_core.Val) -> str {
+    match v {
+        .Int(x) => "${x}",
+        .Long(x) => "${x}",
+        .Float(x) => "${x}",
+        .Double(x) => "${x}",
+        .Ref(r) => if r == vm_core.NULL_REF {
+            "null"
+        } else if vm_core.is_string_ref(r) {
+            vm_core.get_string(s.vm.heap, r)
+        } else {
+            let cid = vm_core.obj_class_id(s.vm.heap, r).to_u64()
+            if cid < s.vm.classes.len() { s.vm.classes[cid].name.clone() } else { "Object" }
+        },
+    }
+}
+
+fn str_substr(src: str, start: u64, end_excl: u64) -> str {
+    let s = if start > src.len() { src.len() } else { start }
+    let e = if end_excl > src.len() { src.len() } else { end_excl }
+    if e <= s {
+        return ""
+    }
+    let out: Vec<u8> = Vec.with_capacity(e - s)
+    let i = s
+    while i < e {
+        out.push(src.byte(i))
+        i += 1u64
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+fn str_index_of(haystack: str, needle: str) -> i32 {
+    if needle.len() == 0u64 {
+        return 0
+    }
+    if needle.len() > haystack.len() {
+        return -1
+    }
+    let limit = haystack.len() - needle.len()
+    let i: u64 = 0u64
+    while i <= limit {
+        let ok = true
+        let k: u64 = 0u64
+        while k < needle.len() && ok {
+            if haystack.byte(i + k) != needle.byte(k) {
+                ok = false
+            }
+            k += 1u64
+        }
+        if ok {
+            return i.to_i32()
+        }
+        i += 1u64
+    }
+    -1
+}
+
+fn class_name_from_class_obj(s: SimSession, cls_obj_ref: u32) -> str {
+    let target_cid = vm_core.read_word(s.vm.heap, cls_obj_ref.to_u64() + vm_core.HEADER_WORDS)
+    if target_cid < s.vm.classes.len() {
+        s.vm.classes[target_cid].name.clone()
+    } else {
+        "Ljava/lang/Object;"
+    }
+}
+
+fn is_throwable_class_name(cn: str) -> bool {
+    cn == "Ljava/lang/Throwable;"
+        || cn == "Ljava/lang/Exception;"
+        || cn == "Ljava/lang/RuntimeException;"
+        || cn == "Ljava/lang/ArithmeticException;"
+        || cn == "Ljava/lang/NullPointerException;"
+        || cn == "Ljava/lang/ClassCastException;"
+        || cn == "Ljava/lang/ArrayIndexOutOfBoundsException;"
+}
+
 fn handle_native_call(
     mut s: SimSession,
     class_name: str,
     method_name: str,
-    args: [vm_core.Val],
+    proto: str,
+    raw_args: [vm_core.Val],
 ) -> vm_core.Val needs { std.sys.Fs } fails { bsqlite.Error } {
-    if class_name == "Ljava/lang/System;" && method_name == "nanoTime" {
-        return vm_core.Val.Long(s.vm.scheduler.clock.uptime_ns.to_i64())
+    let (has_this, args) = unpack_jni_args(proto, raw_args)
+
+    // ---------- java.lang.Object ----------
+    if class_name == "Ljava/lang/Object;" {
+        if method_name == "<init>" {
+            return vm_core.Val.Int(0)
+        }
+        if method_name == "hashCode" && args.len() > 0u64 {
+            return vm_core.Val.Int(vm_core.identity_hash(s.vm.heap, vm_core.val_as_ref(args[0])))
+        }
+        if method_name == "equals" && args.len() >= 2u64 {
+            let a = vm_core.val_as_ref(args[0])
+            let b = vm_core.val_as_ref(args[1])
+            return vm_core.Val.Int(if a == b { 1 } else { 0 })
+        }
+        if method_name == "getClass" && args.len() > 0u64 {
+            let r = vm_core.val_as_ref(args[0])
+            let cid = if vm_core.is_string_ref(r) {
+                vm_core.vm_ensure_class_id(mut s.vm, "Ljava/lang/String;", 0u8)
+            } else {
+                vm_core.obj_class_id(s.vm.heap, r)
+            }
+            return vm_core.Val.Ref(vm_core.vm_get_or_alloc_class_obj(mut s.vm, cid))
+        }
     }
-    if class_name == "Ljava/lang/System;" && method_name == "currentTimeMillis" {
-        return vm_core.Val.Long((s.vm.scheduler.clock.wall_ns / vm_core.NS_PER_MS).to_i64())
+
+    // ---------- java.lang.Class ----------
+    if class_name == "Ljava/lang/Class;" && args.len() > 0u64 {
+        let cls_ref = vm_core.val_as_ref(args[0])
+        let desc = class_name_from_class_obj(s, cls_ref)
+        if method_name == "getName" {
+            return vm_core.Val.Ref(vm_core.alloc_string(mut s.vm.heap, desc))
+        }
+        if method_name == "getSimpleName" {
+            let simple = strip_class_simple_name(desc)
+            return vm_core.Val.Ref(vm_core.alloc_string(mut s.vm.heap, simple))
+        }
+        if method_name == "isAssignableFrom" && args.len() >= 2u64 {
+            let target_cid = vm_core.read_word(s.vm.heap, cls_ref.to_u64() + vm_core.HEADER_WORDS).to_u32()
+            let sub_cid = vm_core.read_word(s.vm.heap, vm_core.val_as_ref(args[1]).to_u64() + vm_core.HEADER_WORDS).to_u32()
+            return vm_core.Val.Int(if vm_core.vm_is_assignable_from(s.vm, sub_cid, target_cid) { 1 } else { 0 })
+        }
+        if method_name == "isInstance" && args.len() >= 2u64 {
+            let oref = vm_core.val_as_ref(args[1])
+            if oref == vm_core.NULL_REF {
+                return vm_core.Val.Int(0)
+            }
+            let target_cid = vm_core.read_word(s.vm.heap, cls_ref.to_u64() + vm_core.HEADER_WORDS).to_u32()
+            let sub_cid = if vm_core.is_string_ref(oref) {
+                vm_core.vm_ensure_class_id(mut s.vm, "Ljava/lang/String;", 0u8)
+            } else {
+                vm_core.obj_class_id(s.vm.heap, oref)
+            }
+            return vm_core.Val.Int(if vm_core.vm_is_assignable_from(s.vm, sub_cid, target_cid) { 1 } else { 0 })
+        }
     }
-    if class_name == "Ljava/lang/System;" && method_name == "identityHashCode" {
-        let r = if args.len() > 0u64 { vm_core.val_as_ref(args[0]) } else { 0u32 }
-        return vm_core.Val.Int(vm_core.identity_hash(s.vm.heap, r))
+
+    // ---------- java.lang.String ----------
+    if class_name == "Ljava/lang/String;" {
+        if method_name == "valueOf" && args.len() > 0u64 {
+            let txt = format_val_for_str(s, args[0])
+            return vm_core.Val.Ref(vm_core.alloc_string(mut s.vm.heap, txt))
+        }
+        if args.len() > 0u64 {
+            let self_str = vm_core.get_string(s.vm.heap, vm_core.val_as_ref(args[0]))
+            if method_name == "length" {
+                return vm_core.Val.Int(self_str.len().to_i32())
+            }
+            if method_name == "equals" && args.len() >= 2u64 {
+                let other = vm_core.get_string(s.vm.heap, vm_core.val_as_ref(args[1]))
+                return vm_core.Val.Int(if self_str == other { 1 } else { 0 })
+            }
+            if method_name == "concat" && args.len() >= 2u64 {
+                let other = vm_core.get_string(s.vm.heap, vm_core.val_as_ref(args[1]))
+                return vm_core.Val.Ref(vm_core.alloc_string(mut s.vm.heap, "${self_str}${other}"))
+            }
+            if method_name == "charAt" && args.len() >= 2u64 {
+                let idx = vm_core.val_as_int(args[1]).to_u64()
+                let ch = if idx < self_str.len() { self_str.byte(idx).to_i32() } else { 0 }
+                return vm_core.Val.Int(ch)
+            }
+            if method_name == "indexOf" && args.len() >= 2u64 {
+                let needle = vm_core.get_string(s.vm.heap, vm_core.val_as_ref(args[1]))
+                return vm_core.Val.Int(str_index_of(self_str, needle))
+            }
+            if method_name == "substring" && args.len() >= 2u64 {
+                let st = vm_core.val_as_int(args[1]).to_u64()
+                let en = if args.len() >= 3u64 { vm_core.val_as_int(args[2]).to_u64() } else { self_str.len() }
+                return vm_core.Val.Ref(vm_core.alloc_string(mut s.vm.heap, str_substr(self_str, st, en)))
+            }
+        }
     }
-    if class_name == "Landroid/os/SystemClock;" && method_name == "uptimeMillis" {
-        return vm_core.Val.Long((s.vm.scheduler.clock.uptime_ns / vm_core.NS_PER_MS).to_i64())
+
+    // ---------- java.lang.StringBuilder ----------
+    if class_name == "Ljava/lang/StringBuilder;" && args.len() > 0u64 {
+        let sb_ref = vm_core.val_as_ref(args[0])
+        if method_name == "<init>" {
+            let init_txt = if args.len() >= 2u64 { format_val_for_str(s, args[1]) } else { "" }
+            sb_set(mut s, sb_ref, init_txt)
+            return vm_core.Val.Int(0)
+        }
+        if method_name == "append" && args.len() >= 2u64 {
+            let cur = sb_get(s, sb_ref)
+            let piece = if proto == "LC" || proto == "LJC" {
+                let ch = vm_core.val_as_int(args[1]).to_u8()
+                std.text.from_utf8_lossy([ch])
+            } else if proto == "LZ" {
+                if vm_core.val_as_int(args[1]) != 0 { "true" } else { "false" }
+            } else {
+                format_val_for_str(s, args[1])
+            }
+            sb_set(mut s, sb_ref, "${cur}${piece}")
+            return vm_core.Val.Ref(sb_ref)
+        }
+        if method_name == "toString" {
+            let cur = sb_get(s, sb_ref)
+            return vm_core.Val.Ref(vm_core.alloc_string(mut s.vm.heap, cur))
+        }
     }
+
+    // ---------- java.lang.System ----------
+    if class_name == "Ljava/lang/System;" {
+        if method_name == "nanoTime" {
+            return vm_core.Val.Long(s.vm.scheduler.clock.uptime_ns.to_i64())
+        }
+        if method_name == "currentTimeMillis" {
+            return vm_core.Val.Long((s.vm.scheduler.clock.wall_ns / vm_core.NS_PER_MS).to_i64())
+        }
+        if method_name == "identityHashCode" {
+            let r = if args.len() > 0u64 { vm_core.val_as_ref(args[0]) } else { 0u32 }
+            return vm_core.Val.Int(vm_core.identity_hash(s.vm.heap, r))
+        }
+        if method_name == "arraycopy" && args.len() >= 5u64 {
+            let src = vm_core.val_as_ref(args[0])
+            let src_pos = vm_core.val_as_int(args[1]).to_u64()
+            let dst = vm_core.val_as_ref(args[2])
+            let dst_pos = vm_core.val_as_int(args[3]).to_u64()
+            let len = vm_core.val_as_int(args[4]).to_u64()
+            let tmp: Vec<u64> = Vec.with_capacity(len)
+            let k: u64 = 0u64
+            while k < len {
+                tmp.push(vm_core.read_word(s.vm.heap, src.to_u64() + vm_core.HEADER_WORDS + src_pos + k))
+                k += 1u64
+            }
+            k = 0u64
+            while k < len {
+                vm_core.write_word(mut s.vm.heap, dst.to_u64() + vm_core.HEADER_WORDS + dst_pos + k, tmp[k])
+                k += 1u64
+            }
+            return vm_core.Val.Int(0)
+        }
+    }
+
+    // ---------- java.lang.Math ----------
+    if class_name == "Ljava/lang/Math;" {
+        if method_name == "min" && args.len() >= 2u64 {
+            let a = vm_core.val_as_int(args[0])
+            let b = vm_core.val_as_int(args[1])
+            return vm_core.Val.Int(if a < b { a } else { b })
+        }
+        if method_name == "max" && args.len() >= 2u64 {
+            let a = vm_core.val_as_int(args[0])
+            let b = vm_core.val_as_int(args[1])
+            return vm_core.Val.Int(if a > b { a } else { b })
+        }
+        if method_name == "abs" && args.len() >= 1u64 {
+            let a = vm_core.val_as_int(args[0])
+            return vm_core.Val.Int(if a < 0 { -a } else { a })
+        }
+    }
+
+    // ---------- java.lang.Throwable / Exception subclasses ----------
+    if is_throwable_class_name(class_name) && args.len() > 0u64 {
+        let ex_ref = vm_core.val_as_ref(args[0])
+        if method_name == "<init>" {
+            if args.len() >= 2u64 {
+                let msg = vm_core.get_string(s.vm.heap, vm_core.val_as_ref(args[1]))
+                exc_msg_set(mut s, ex_ref, msg)
+            }
+            return vm_core.Val.Int(0)
+        }
+        if method_name == "getMessage" {
+            let msg = exc_msg_get(s, ex_ref)
+            return vm_core.Val.Ref(vm_core.alloc_string(mut s.vm.heap, msg))
+        }
+    }
+
+    // ---------- sun.misc.Unsafe / jdk.internal.misc.Unsafe ----------
+    if class_name == "Lsun/misc/Unsafe;" || class_name == "Ljdk/internal/misc/Unsafe;" {
+        let base_idx: u64 = if has_this { 1u64 } else { 0u64 }
+        if method_name == "getInt" && args.len() >= base_idx + 2u64 {
+            let obj = vm_core.val_as_ref(args[base_idx])
+            let off = vm_core.val_as_long(args[base_idx + 1u64]).to_u64()
+            return vm_core.Val.Int(vm_core.read_word(s.vm.heap, obj.to_u64() + vm_core.HEADER_WORDS + off).to_i32())
+        }
+        if method_name == "putInt" && args.len() >= base_idx + 3u64 {
+            let obj = vm_core.val_as_ref(args[base_idx])
+            let off = vm_core.val_as_long(args[base_idx + 1u64]).to_u64()
+            let val = vm_core.val_as_int(args[base_idx + 2u64]).to_u64()
+            vm_core.write_word(mut s.vm.heap, obj.to_u64() + vm_core.HEADER_WORDS + off, val)
+            return vm_core.Val.Int(0)
+        }
+        if method_name == "compareAndSwapInt" && args.len() >= base_idx + 4u64 {
+            let obj = vm_core.val_as_ref(args[base_idx])
+            let off = vm_core.val_as_long(args[base_idx + 1u64]).to_u64()
+            let expect = vm_core.val_as_int(args[base_idx + 2u64])
+            let update = vm_core.val_as_int(args[base_idx + 3u64])
+            let addr = obj.to_u64() + vm_core.HEADER_WORDS + off
+            let cur = vm_core.read_word(s.vm.heap, addr).to_i32()
+            if cur == expect {
+                vm_core.write_word(mut s.vm.heap, addr, update.to_u64())
+                return vm_core.Val.Int(1)
+            }
+            return vm_core.Val.Int(0)
+        }
+        if method_name == "getObject" && args.len() >= base_idx + 2u64 {
+            let obj = vm_core.val_as_ref(args[base_idx])
+            let off = vm_core.val_as_long(args[base_idx + 1u64]).to_u64()
+            return vm_core.Val.Ref(vm_core.read_word(s.vm.heap, obj.to_u64() + vm_core.HEADER_WORDS + off).to_u32())
+        }
+        if method_name == "putObject" && args.len() >= base_idx + 3u64 {
+            let obj = vm_core.val_as_ref(args[base_idx])
+            let off = vm_core.val_as_long(args[base_idx + 1u64]).to_u64()
+            let val = vm_core.val_as_ref(args[base_idx + 2u64]).to_u64()
+            vm_core.write_word(mut s.vm.heap, obj.to_u64() + vm_core.HEADER_WORDS + off, val)
+            return vm_core.Val.Int(0)
+        }
+    }
+
+    // ---------- libcore.io.Linux (SimFs + R8-proof SimNet) ----------
+    if class_name == "Llibcore/io/Linux;" {
+        if method_name == "mkdir" && args.len() >= 1u64 {
+            let p = vm_core.get_string(s.vm.heap, vm_core.val_as_ref(args[0]))
+            return vm_core.Val.Int(simfs_mkdir(mut s.sim_fs, p))
+        }
+        if method_name == "open" && args.len() >= 2u64 {
+            let p = vm_core.get_string(s.vm.heap, vm_core.val_as_ref(args[0]))
+            let create = vm_core.val_as_int(args[1]) != 0
+            return vm_core.Val.Int(simfs_open(mut s.sim_fs, p, create))
+        }
+        if method_name == "write" && args.len() >= 2u64 {
+            let fd = vm_core.val_as_int(args[0])
+            let data = vm_core.get_string(s.vm.heap, vm_core.val_as_ref(args[1]))
+            return vm_core.Val.Int(simfs_write(mut s.sim_fs, fd, data))
+        }
+        if method_name == "read" && args.len() >= 2u64 {
+            let fd = vm_core.val_as_int(args[0])
+            let max_b = vm_core.val_as_int(args[1]).to_u64()
+            let txt = simfs_read(mut s.sim_fs, fd, max_b)
+            return vm_core.Val.Ref(vm_core.alloc_string(mut s.vm.heap, txt))
+        }
+        if method_name == "close" && args.len() >= 1u64 {
+            let fd = vm_core.val_as_int(args[0])
+            if fd >= 100 {
+                return vm_core.Val.Int(simnet_close(mut s.sim_net, fd))
+            }
+            return vm_core.Val.Int(simfs_close(mut s.sim_fs, fd))
+        }
+        if method_name == "unlink" && args.len() >= 1u64 {
+            let p = vm_core.get_string(s.vm.heap, vm_core.val_as_ref(args[0]))
+            return vm_core.Val.Int(simfs_unlink(mut s.sim_fs, p))
+        }
+        if method_name == "access" && args.len() >= 1u64 {
+            let p = vm_core.get_string(s.vm.heap, vm_core.val_as_ref(args[0]))
+            return vm_core.Val.Int(if simfs_exists(s.sim_fs, p) { 1 } else { 0 })
+        }
+        if method_name == "statSize" && args.len() >= 1u64 {
+            let p = vm_core.get_string(s.vm.heap, vm_core.val_as_ref(args[0]))
+            return vm_core.Val.Long(simfs_stat_size(s.sim_fs, p))
+        }
+        if method_name == "socket" {
+            return vm_core.Val.Int(simnet_socket(mut s.sim_net))
+        }
+        if method_name == "connect" && args.len() >= 3u64 {
+            let fd = vm_core.val_as_int(args[0])
+            let host = vm_core.get_string(s.vm.heap, vm_core.val_as_ref(args[1]))
+            let port = vm_core.val_as_int(args[2])
+            return vm_core.Val.Int(simnet_connect(mut s.sim_net, fd, host, port))
+        }
+        if method_name == "send" && args.len() >= 2u64 {
+            let fd = vm_core.val_as_int(args[0])
+            let req = vm_core.get_string(s.vm.heap, vm_core.val_as_ref(args[1]))
+            let (rc, rtt_ms) = simnet_send(mut s.sim_net, fd, req)
+            if rtt_ms > 0u64 {
+                let _ = vm_core.sched_advance_ms(mut s.vm.scheduler, rtt_ms)
+                s.db.set_clock_wall_ns(s.vm.scheduler.clock.wall_ns.to_i64())
+            }
+            return vm_core.Val.Int(rc)
+        }
+        if method_name == "recv" && args.len() >= 1u64 {
+            let fd = vm_core.val_as_int(args[0])
+            let body = simnet_recv(mut s.sim_net, fd)
+            return vm_core.Val.Ref(vm_core.alloc_string(mut s.vm.heap, body))
+        }
+    }
+
+    // ---------- android.os.SystemClock ----------
+    if class_name == "Landroid/os/SystemClock;" {
+        if method_name == "uptimeMillis" || method_name == "elapsedRealtime" {
+            return vm_core.Val.Long((s.vm.scheduler.clock.uptime_ns / vm_core.NS_PER_MS).to_i64())
+        }
+        if method_name == "sleep" && args.len() >= 1u64 {
+            let ms = vm_core.val_as_long(args[0]).to_u64()
+            let _ = vm_core.sched_advance_ms(mut s.vm.scheduler, ms)
+            s.db.set_clock_wall_ns(s.vm.scheduler.clock.wall_ns.to_i64())
+            return vm_core.Val.Int(0)
+        }
+    }
+
+    // ---------- android.content.res.AssetManager ----------
+    if class_name == "Landroid/content/res/AssetManager;" && method_name == "getResourceString" && args.len() >= 1u64 {
+        let idx = vm_core.val_as_int(args[0]).to_u64()
+        let txt = match s.arsc {
+            .Some(tbl) => if idx < tbl.strings.len() { tbl.strings[idx].clone() } else { "" },
+            .None => "",
+        }
+        return vm_core.Val.Ref(vm_core.alloc_string(mut s.vm.heap, txt))
+    }
+
+    // ---------- android.util.Log ----------
     if class_name == "Landroid/util/Log;" {
         let tag = if args.len() > 0u64 { vm_core.get_string(s.vm.heap, vm_core.val_as_ref(args[0])) } else { "app" }
         let msg = if args.len() > 1u64 { vm_core.get_string(s.vm.heap, vm_core.val_as_ref(args[1])) } else { "" }
-        let lvl = if method_name == "e" { "E" } else if method_name == "d" { "D" } else { "I" }
+        let lvl = if method_name == "e" { "E" } else if method_name == "w" { "W" } else if method_name == "d" { "D" } else if method_name == "v" { "V" } else { "I" }
         s.logs.push(LogEntry {
             level: lvl,
             tag: tag,
@@ -165,29 +709,79 @@ fn handle_native_call(
         })
         return vm_core.Val.Int(0)
     }
-    if class_name == "Landroid/database/sqlite/SQLiteConnection;" && method_name == "nativeExec" {
-        let sql = if args.len() > 0u64 { vm_core.get_string(s.vm.heap, vm_core.val_as_ref(args[0])) } else { "" }
-        let _ = s.db.exec(sql)?
-        return vm_core.Val.Int(1)
+
+    // ---------- android.database.sqlite.SQLiteConnection ----------
+    if class_name == "Landroid/database/sqlite/SQLiteConnection;" {
+        if method_name == "nativeExec" {
+            let sql = if args.len() > 0u64 { vm_core.get_string(s.vm.heap, vm_core.val_as_ref(args[0])) } else { "" }
+            let _ = s.db.exec(sql)?
+            return vm_core.Val.Int(1)
+        }
+        if method_name == "nativeQueryCount" {
+            let sql = if args.len() > 0u64 { vm_core.get_string(s.vm.heap, vm_core.val_as_ref(args[0])) } else { "" }
+            let rows = s.db.query(sql)?
+            return vm_core.Val.Int(rows.len().to_i32())
+        }
+        if method_name == "nativeQueryScalar" {
+            let sql = if args.len() > 0u64 { vm_core.get_string(s.vm.heap, vm_core.val_as_ref(args[0])) } else { "" }
+            let rows = s.db.query(sql)?
+            if rows.len() == 0u64 {
+                return vm_core.Val.Int(0)
+            }
+            let out_val = vm_core.Val.Int(0)
+            match rows.cell(0u64, 0u64) {
+                .Some(cell) => match cell {
+                    .Int(x) => { out_val = vm_core.Val.Long(x) },
+                    .Text(t) => { out_val = vm_core.Val.Ref(vm_core.alloc_string(mut s.vm.heap, std.text.from_utf8_lossy(t))) },
+                    _ => {},
+                },
+                .None => {},
+            }
+            return out_val
+        }
     }
-    if class_name == "Landroid/database/sqlite/SQLiteConnection;" && method_name == "nativeQueryCount" {
-        let sql = if args.len() > 0u64 { vm_core.get_string(s.vm.heap, vm_core.val_as_ref(args[0])) } else { "" }
-        let rows = s.db.query(sql)?
-        return vm_core.Val.Int(rows.len().to_i32())
+
+    // ---------- android.view.ViewHost ----------
+    if class_name == "Landroid/view/ViewHost;" {
+        if method_name == "addNode" {
+            let role = if args.len() > 0u64 { vm_core.get_string(s.vm.heap, vm_core.val_as_ref(args[0])) } else { "text" }
+            let text = if args.len() > 1u64 { vm_core.get_string(s.vm.heap, vm_core.val_as_ref(args[1])) } else { "" }
+            let tag = if args.len() > 2u64 { vm_core.get_string(s.vm.heap, vm_core.val_as_ref(args[2])) } else { "" }
+            let id = session_add_view(mut s, role, text, tag, role == "button")
+            return vm_core.Val.Int(id.to_i32())
+        }
+        if method_name == "setText" {
+            let nid = if args.len() > 0u64 { vm_core.val_as_int(args[0]).to_u32() } else { 0u32 }
+            let text = if args.len() > 1u64 { vm_core.get_string(s.vm.heap, vm_core.val_as_ref(args[1])) } else { "" }
+            session_set_view_text(mut s, nid, text)
+            return vm_core.Val.Int(0)
+        }
+        if method_name == "tapNode" && args.len() >= 1u64 {
+            let nid = vm_core.val_as_int(args[0]).to_u32()
+            s.logs.push(LogEntry {
+                level: "I",
+                tag: "ViewHost",
+                message: "tap n_${nid}",
+                uptime_ms: s.vm.scheduler.clock.uptime_ns / vm_core.NS_PER_MS,
+            })
+            return vm_core.Val.Int(1)
+        }
     }
-    if class_name == "Landroid/view/ViewHost;" && method_name == "addNode" {
-        let role = if args.len() > 0u64 { vm_core.get_string(s.vm.heap, vm_core.val_as_ref(args[0])) } else { "text" }
-        let text = if args.len() > 1u64 { vm_core.get_string(s.vm.heap, vm_core.val_as_ref(args[1])) } else { "" }
-        let tag = if args.len() > 2u64 { vm_core.get_string(s.vm.heap, vm_core.val_as_ref(args[2])) } else { "" }
-        let id = session_add_view(mut s, role, text, tag, role == "button")
-        return vm_core.Val.Int(id.to_i32())
+
+    // ---------- invoke-polymorphic / invoke-custom ----------
+    if class_name == "Ljava/lang/invoke/MethodHandle;" || class_name == "Ljava/lang/invoke/CallSite;" {
+        if args.len() == 0u64 {
+            return vm_core.Val.Int(0)
+        }
+        let out = std.bytes.Bytes.new()
+        let i: u64 = 0u64
+        while i < args.len() {
+            out.push_str(format_val_for_str(s, args[i]))
+            i += 1u64
+        }
+        return vm_core.Val.Ref(vm_core.alloc_string(mut s.vm.heap, out.into_str_lossy()))
     }
-    if class_name == "Landroid/view/ViewHost;" && method_name == "setText" {
-        let nid = if args.len() > 0u64 { vm_core.val_as_int(args[0]).to_u32() } else { 0u32 }
-        let text = if args.len() > 1u64 { vm_core.get_string(s.vm.heap, vm_core.val_as_ref(args[1])) } else { "" }
-        session_set_view_text(mut s, nid, text)
-        return vm_core.Val.Int(0)
-    }
+
     vm_core.Val.Int(0)
 }
 
@@ -211,8 +805,8 @@ pub fn session_invoke(
                 result = vm_core.Val.Ref(exc)
                 done = true
             },
-            .NativeCall { class_name: cn, method_name: mn, proto: _p, args: nargs } => {
-                let nret = handle_native_call(mut s, cn, mn, nargs)?
+            .NativeCall { class_name: cn, method_name: mn, proto: p, args: nargs } => {
+                let nret = handle_native_call(mut s, cn, mn, p, nargs)?
                 vm_core.vm_resume_native(mut s.vm, nret)
             },
         }
@@ -258,5 +852,7 @@ pub fn session_state_digest(s: SimSession) -> u64 {
     h = (h ^ s.views.len()) * prime
     h = (h ^ s.logs.len()) * prime
     h = (h ^ s.vm.scheduler.clock.uptime_ns) * prime
+    h = (h ^ simfs_digest(s.sim_fs)) * prime
+    h = (h ^ simnet_digest(s.sim_net)) * prime
     h
 }

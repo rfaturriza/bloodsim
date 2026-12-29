@@ -78,6 +78,7 @@ pub struct DexClassDef {
     pub class_idx: u32,
     pub access_flags: u32,
     pub superclass_idx: u32,
+    pub interfaces: Vec<u32>,
     pub static_fields: Vec<DexEncodedField>,
     pub instance_fields: Vec<DexEncodedField>,
     pub direct_methods: Vec<DexEncodedMethod>,
@@ -392,7 +393,18 @@ pub fn parse_dex(b: [u8]) -> DexFile fails { DexError } {
         let class_idx = read_u32_le(b, coff)?
         let access_flags = read_u32_le(b, coff + 4u64)?
         let superclass_idx = read_u32_le(b, coff + 8u64)?
+        let interfaces_off = read_u32_le(b, coff + 12u64)?.to_u64()
         let class_data_off = read_u32_le(b, coff + 24u64)?.to_u64()
+
+        let interfaces: Vec<u32> = Vec.new()
+        if interfaces_off != 0u64 {
+            let icount = read_u32_le(b, interfaces_off)?.to_u64()
+            let j: u64 = 0u64
+            while j < icount {
+                interfaces.push(read_u16_le(b, interfaces_off + 4u64 + j * 2u64)?.to_u32())
+                j += 1u64
+            }
+        }
 
         let static_fields: Vec<DexEncodedField> = Vec.new()
         let instance_fields: Vec<DexEncodedField> = Vec.new()
@@ -456,6 +468,7 @@ pub fn parse_dex(b: [u8]) -> DexFile fails { DexError } {
             class_idx: class_idx,
             access_flags: access_flags,
             superclass_idx: superclass_idx,
+            interfaces: interfaces,
             static_fields: static_fields,
             instance_fields: instance_fields,
             direct_methods: direct_methods,

@@ -1,0 +1,50 @@
+{
+  "testArraysAndBoundsCatch": {
+    "kind": "int",
+    "value": 126
+  },
+  "testCheckCastAndInstanceOf": {
+    "kind": "int",
+    "value": 63
+  },
+  "testClinitStaticFields": {
+    "kind": "int",
+    "value": 42
+  },
+  "testDivByZeroCatch": {
+    "kind": "int",
+    "value": 202
+  },
+  "testIntOverflowWrap": {
+    "kind": "int",
+    "value": 101
+  },
+  "testLongArithmetic": {
+    "kind": "long",
+    "value": 1134567890130
+  },
+  "testLoopHotIc": {
+    "kind": "int",
+    "value": 750
+  },
+  "testReflectionAndSystemArraycopy": {
+    "kind": "int",
+    "value": 26
+  },
+  "testReturnInsideTry": {
+    "kind": "int",
+    "value": 404
+  },
+  "testSwitches": {
+    "kind": "int",
+    "value": 160
+  },
+  "testTypedCatchHierarchy": {
+    "kind": "int",
+    "value": 303
+  },
+  "testVirtualAndInterfaceDispatch": {
+    "kind": "int",
+    "value": 66
+  }
+}

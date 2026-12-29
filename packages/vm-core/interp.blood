@@ -1,8 +1,13 @@
 // Tier-0 Register-Threaded DEX Interpreter (`blood-art` VM Core).
 // Pure Blood, caps: [], zero std.Unsafe.
-// Uses a sans-I/O resumable execution loop so `aosp-bridge` handles native JNI
-// calls cleanly without mut-borrowing closures or circular dependencies.
+// Supports DEX 035..041, classloader tiers, inherited field layout, vtables,
+// 16-slot Interface Method Tables (IMT), monomorphic Inline Caches (ICs),
+// 4 fused superinstructions, lazy <clinit>, typed exception dispatch,
+// Dalvik wrapping arithmetic, and sans-I/O NativeCall resume.
 namespace vm_core
+
+pub const IMT_SIZE: u64 = 16u64
+pub const IMT_CONFLICT: u32 = 0xFFFFFFFEu32
 
 @derive(Eq, Show)
 pub enum VmError {
@@ -12,6 +17,21 @@ pub enum VmError {
     StackOverflow,
     StepLimitExceeded,
     NoSuchCheckpoint,
+}
+
+@derive(Copy)
+pub struct CallSiteIc {
+    pub pc: u32,
+    pub expected_cid: u32,
+    pub target_cid: u32,
+    pub target_slot: u32,
+}
+
+@derive(Copy)
+pub struct FieldIc {
+    pub pc: u32,
+    pub expected_cid: u32,
+    pub slot_offset: u64,
 }
 
 pub struct FieldSlot {
@@ -32,18 +52,25 @@ pub struct MethodSlot {
     pub vtable_idx: u32,
     pub code: Option<DexCodeItem>,
     pub verified: Option<VerifiedMethod>,
+    pub call_ics: Vec<CallSiteIc>,
+    pub field_ics: Vec<FieldIc>,
 }
 
 pub struct ClassMeta {
     pub class_id: u32,
+    pub loader_tier: u8,
     pub name: str,
     pub super_name: str,
     pub super_id: u32,
+    pub interface_names: Vec<str>,
+    pub interfaces: Vec<u32>,
+    pub field_layout_done: bool,
     pub instance_field_count: u64,
     pub ref_field_mask: u64,
     pub fields: Vec<FieldSlot>,
     pub methods: Vec<MethodSlot>,
     pub vtable: Vec<u32>, // packed (class_id << 16 | method_slot_idx)
+    pub imt: Vec<u32>,    // IMT_SIZE slots: packed, NO_INDEX, or IMT_CONFLICT
 }
 
 pub struct CallFrame {
@@ -54,6 +81,7 @@ pub struct CallFrame {
     pub last_result: Val,
     pub last_exception: u32,
     pub awaiting_native_dst: bool,
+    pub fused_ret_dst: i32,
 }
 
 pub enum StepOutcome {
@@ -78,7 +106,66 @@ pub struct Vm {
     pub pending_result: Val,
     pub has_pending_result: bool,
     pub ref_masks_cache: Vec<u64>,
+    pub clinit_done: Vec<u8>,
+    pub clinit_snapshots: Vec<Vec<u8>>,
+    pub class_objects: Vec<(u32, u32)>,
+    pub ic_hits: u64,
+    pub ic_misses: u64,
+    pub superop_hits: u64,
 }
+
+// ---------- Wrapping Dalvik arithmetic helpers ----------
+
+@overflow(wrap)
+fn hash_str_fnv1a(s: str, seed: u64) -> u64 {
+    let h = seed
+    let prime = 1099511628211u64
+    let i: u64 = 0u64
+    while i < s.len() {
+        h = (h ^ s.byte(i).to_u64()) * prime
+        i += 1u64
+    }
+    h
+}
+
+fn imt_slot_for(name: str, proto: str) -> u64 {
+    let h = hash_str_fnv1a(name, 14695981039346656037u64)
+    let h2 = hash_str_fnv1a(proto, h)
+    h2 & (IMT_SIZE - 1u64)
+}
+
+@overflow(wrap)
+fn i32_add(a: i32, b: i32) -> i32 { a + b }
+@overflow(wrap)
+fn i32_sub(a: i32, b: i32) -> i32 { a - b }
+@overflow(wrap)
+fn i32_mul(a: i32, b: i32) -> i32 { a * b }
+@overflow(wrap)
+fn i32_neg(a: i32) -> i32 { -a }
+@overflow(wrap)
+fn i32_shl(a: i32, b: i32) -> i32 { a << (b & 31) }
+@overflow(wrap)
+fn i32_shr(a: i32, b: i32) -> i32 { a >> (b & 31) }
+@overflow(wrap)
+fn i32_ushr(a: i32, b: i32) -> i32 { (a.to_u32() >> (b & 31).to_u32()).to_i32() }
+
+@overflow(wrap)
+fn i64_add(a: i64, b: i64) -> i64 { a + b }
+@overflow(wrap)
+fn i64_sub(a: i64, b: i64) -> i64 { a - b }
+@overflow(wrap)
+fn i64_mul(a: i64, b: i64) -> i64 { a * b }
+@overflow(wrap)
+fn i64_neg(a: i64) -> i64 { -a }
+@overflow(wrap)
+fn i64_shl(a: i64, b: i32) -> i64 { a << (b & 63).to_i64() }
+@overflow(wrap)
+fn i64_shr(a: i64, b: i32) -> i64 { a >> (b & 63).to_i64() }
+@overflow(wrap)
+fn i64_ushr(a: i64, b: i32) -> i64 { (a.to_u64() >> (b & 63).to_u64()).to_i64() }
+
+fn i32_min_val() -> i32 { (0x80000000u32).to_i32() }
+fn i64_min_val() -> i64 { (0x8000000000000000u64).to_i64() }
 
 fn is_ref_type_desc(desc: str) -> bool {
     if desc.len() == 0u64 {
@@ -88,22 +175,39 @@ fn is_ref_type_desc(desc: str) -> bool {
     ch == 76u8 || ch == 91u8 // 'L' or '['
 }
 
+fn empty_imt() -> Vec<u32> {
+    let imt: Vec<u32> = Vec.with_capacity(IMT_SIZE)
+    let i: u64 = 0u64
+    while i < IMT_SIZE {
+        imt.push(NO_INDEX)
+        i += 1u64
+    }
+    imt
+}
+
 pub fn new_vm(initial_wall_ns: u64) -> Vm {
     let classes: Vec<ClassMeta> = Vec.new()
     // Reserve class_id 0 as java/lang/Object placeholder
     classes.push(ClassMeta {
         class_id: 0u32,
+        loader_tier: 0u8,
         name: "Ljava/lang/Object;",
         super_name: "",
         super_id: NO_INDEX,
+        interface_names: Vec.new(),
+        interfaces: Vec.new(),
+        field_layout_done: true,
         instance_field_count: 0u64,
         ref_field_mask: 0u64,
         fields: Vec.new(),
         methods: Vec.new(),
         vtable: Vec.new(),
+        imt: empty_imt(),
     })
     let masks: Vec<u64> = Vec.new()
     masks.push(0u64)
+    let clinit_done: Vec<u8> = Vec.new()
+    clinit_done.push(1u8)
     Vm {
         dex_files: Vec.new(),
         classes: classes,
@@ -115,6 +219,12 @@ pub fn new_vm(initial_wall_ns: u64) -> Vm {
         pending_result: Val.Int(0),
         has_pending_result: false,
         ref_masks_cache: masks,
+        clinit_done: clinit_done,
+        clinit_snapshots: Vec.new(),
+        class_objects: Vec.new(),
+        ic_hits: 0u64,
+        ic_misses: 0u64,
+        superop_hits: 0u64,
     }
 }
 
@@ -129,7 +239,168 @@ pub fn vm_find_class_id(vm: Vm, name: str) -> Option<u32> {
     Option.None
 }
 
-fn rebuild_vtable(mut vm: Vm, cid: u32) {
+pub fn vm_ensure_class_id(mut vm: Vm, name: str, loader_tier: u8) -> u32 {
+    match vm_find_class_id(vm, name) {
+        .Some(cid) => cid,
+        .None => {
+            let cid = vm.classes.len().to_u32()
+            let super_id = if name == "Ljava/lang/Object;" { NO_INDEX } else { 0u32 }
+            let super_name = if name == "Ljava/lang/Object;" { "" } else { "Ljava/lang/Object;" }
+            vm.classes.push(ClassMeta {
+                class_id: cid,
+                loader_tier: loader_tier,
+                name: name.clone(),
+                super_name: super_name,
+                super_id: super_id,
+                interface_names: Vec.new(),
+                interfaces: Vec.new(),
+                field_layout_done: true,
+                instance_field_count: 0u64,
+                ref_field_mask: 0u64,
+                fields: Vec.new(),
+                methods: Vec.new(),
+                vtable: Vec.new(),
+                imt: empty_imt(),
+            })
+            vm.ref_masks_cache.push(0u64)
+            vm.clinit_done.push(1u8)
+            cid
+        },
+    }
+}
+
+fn is_builtin_exception_name(name: str) -> bool {
+    name == "Ljava/lang/ArithmeticException;"
+        || name == "Ljava/lang/NullPointerException;"
+        || name == "Ljava/lang/ClassCastException;"
+        || name == "Ljava/lang/ArrayIndexOutOfBoundsException;"
+        || name == "Ljava/lang/IndexOutOfBoundsException;"
+        || name == "Ljava/lang/RuntimeException;"
+        || name == "Ljava/lang/Exception;"
+        || name == "Ljava/lang/Throwable;"
+}
+
+fn ensure_exception_hierarchy(mut vm: Vm) {
+    let throwable = vm_ensure_class_id(mut vm, "Ljava/lang/Throwable;", 0u8)
+    let exc = vm_ensure_class_id(mut vm, "Ljava/lang/Exception;", 0u8)
+    let runtime = vm_ensure_class_id(mut vm, "Ljava/lang/RuntimeException;", 0u8)
+    let iobe = vm_ensure_class_id(mut vm, "Ljava/lang/IndexOutOfBoundsException;", 0u8)
+    let aiobe = vm_ensure_class_id(mut vm, "Ljava/lang/ArrayIndexOutOfBoundsException;", 0u8)
+    let arith = vm_ensure_class_id(mut vm, "Ljava/lang/ArithmeticException;", 0u8)
+    let npe = vm_ensure_class_id(mut vm, "Ljava/lang/NullPointerException;", 0u8)
+    let cce = vm_ensure_class_id(mut vm, "Ljava/lang/ClassCastException;", 0u8)
+    vm.classes[exc.to_u64()].super_id = throwable
+    vm.classes[runtime.to_u64()].super_id = exc
+    vm.classes[iobe.to_u64()].super_id = runtime
+    vm.classes[aiobe.to_u64()].super_id = iobe
+    vm.classes[arith.to_u64()].super_id = runtime
+    vm.classes[npe.to_u64()].super_id = runtime
+    vm.classes[cce.to_u64()].super_id = runtime
+}
+
+pub fn alloc_builtin_exception(mut vm: Vm, desc: str) -> u32 {
+    if is_builtin_exception_name(desc) {
+        ensure_exception_hierarchy(mut vm)
+    }
+    let cid = vm_ensure_class_id(mut vm, desc, 0u8)
+    alloc_object(mut vm.heap, cid, 1u64)
+}
+
+pub fn vm_get_or_alloc_class_obj(mut vm: Vm, target_cid: u32) -> u32 {
+    let i: u64 = 0u64
+    while i < vm.class_objects.len() {
+        let (cid, obj_ref) = vm.class_objects[i]
+        if cid == target_cid {
+            return obj_ref
+        }
+        i += 1u64
+    }
+    let cls_cid = vm_ensure_class_id(mut vm, "Ljava/lang/Class;", 0u8)
+    let obj_ref = alloc_object(mut vm.heap, cls_cid, 1u64)
+    write_word(mut vm.heap, obj_ref.to_u64() + HEADER_WORDS, target_cid.to_u64())
+    vm.class_objects.push((target_cid, obj_ref))
+    obj_ref
+}
+
+fn class_implements_interface(vm: Vm, cid: u32, target_cid: u32, depth: u32) -> bool {
+    if depth >= 32u32 || cid == NO_INDEX || cid.to_u64() >= vm.classes.len() {
+        return false
+    }
+    let cidx = cid.to_u64()
+    let i: u64 = 0u64
+    while i < vm.classes[cidx].interfaces.len() {
+        let icid = vm.classes[cidx].interfaces[i]
+        if icid == target_cid {
+            return true
+        }
+        if class_implements_interface(vm, icid, target_cid, depth + 1u32) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+pub fn vm_is_assignable_from(vm: Vm, sub_cid: u32, target_cid: u32) -> bool {
+    if sub_cid == target_cid {
+        return true
+    }
+    if target_cid == 0u32 {
+        return true // Ljava/lang/Object;
+    }
+    let cur = sub_cid
+    let hops: u32 = 0u32
+    while cur != NO_INDEX && cur.to_u64() < vm.classes.len() && hops < 64u32 {
+        if cur == target_cid {
+            return true
+        }
+        if class_implements_interface(vm, cur, target_cid, 0u32) {
+            return true
+        }
+        cur = vm.classes[cur.to_u64()].super_id
+        hops += 1u32
+    }
+    false
+}
+
+fn compute_inherited_field_layout(mut vm: Vm, cid: u32, depth: u32) {
+    if depth >= 64u32 || cid == NO_INDEX || cid.to_u64() >= vm.classes.len() {
+        return
+    }
+    let cidx = cid.to_u64()
+    if vm.classes[cidx].field_layout_done {
+        return
+    }
+    let super_id = vm.classes[cidx].super_id
+    let base_count: u64 = 0u64
+    let base_mask: u64 = 0u64
+    if super_id != NO_INDEX && super_id != cid && super_id.to_u64() < vm.classes.len() {
+        compute_inherited_field_layout(mut vm, super_id, depth + 1u32)
+        base_count = vm.classes[super_id.to_u64()].instance_field_count
+        base_mask = vm.classes[super_id.to_u64()].ref_field_mask
+    }
+    let cur_count = base_count
+    let cur_mask = base_mask
+    let i: u64 = 0u64
+    while i < vm.classes[cidx].fields.len() {
+        if !vm.classes[cidx].fields[i].is_static {
+            vm.classes[cidx].fields[i].slot_offset = cur_count
+            if vm.classes[cidx].fields[i].is_ref && cur_count < 64u64 {
+                cur_mask = cur_mask | (1u64 << cur_count)
+            }
+            cur_count += 1u64
+        }
+        i += 1u64
+    }
+    vm.classes[cidx].instance_field_count = cur_count
+    vm.classes[cidx].ref_field_mask = cur_mask
+    vm.classes[cidx].field_layout_done = true
+    if cidx < vm.ref_masks_cache.len() {
+        vm.ref_masks_cache[cidx] = cur_mask
+    }
+}
+
+fn rebuild_vtable_and_imt(mut vm: Vm, cid: u32) {
     let cidx = cid.to_u64()
     let vtable: Vec<u32> = Vec.new()
     let super_id = vm.classes[cidx].super_id
@@ -168,12 +439,32 @@ fn rebuild_vtable(mut vm: Vm, cid: u32) {
         }
         m += 1u64
     }
+
+    // Build compact 16-slot Interface Method Table (IMT) from resolved vtable entries
+    let imt = empty_imt()
+    let v: u64 = 0u64
+    while v < vtable.len() {
+        let entry = vtable[v]
+        let ecid = (entry >> 16u32).to_u64()
+        let emid = (entry & 0xFFFFu32).to_u64()
+        let mname = vm.classes[ecid].methods[emid].name
+        let mproto = vm.classes[ecid].methods[emid].proto
+        let slot = imt_slot_for(mname, mproto)
+        if imt[slot] == NO_INDEX {
+            imt[slot] = entry
+        } else if imt[slot] != entry {
+            imt[slot] = IMT_CONFLICT
+        }
+        v += 1u64
+    }
+
     vm.classes[cidx].vtable = vtable
+    vm.classes[cidx].imt = imt
 }
 
-pub fn vm_load_dex(mut vm: Vm, dex: DexFile) {
+pub fn vm_load_dex_with_tier(mut vm: Vm, dex: DexFile, loader_tier: u8) {
     let dex_idx = vm.dex_files.len().to_u32()
-    // First pass: register all classes and their fields/methods
+    // First pass: register all classes and their raw fields/methods/interface names
     let c: u64 = 0u64
     while c < dex.classes.len() {
         let cdef = dex.classes[c]
@@ -183,6 +474,13 @@ pub fn vm_load_dex(mut vm: Vm, dex: DexFile) {
         } else {
             ""
         }
+        let iface_names: Vec<str> = Vec.new()
+        let ii: u64 = 0u64
+        while ii < cdef.interfaces.len() {
+            iface_names.push(dex_type_name(dex, cdef.interfaces[ii]))
+            ii += 1u64
+        }
+
         let cid = vm.classes.len().to_u32()
         let fields: Vec<FieldSlot> = Vec.new()
         let inst_count: u64 = 0u64
@@ -228,12 +526,16 @@ pub fn vm_load_dex(mut vm: Vm, dex: DexFile) {
         }
 
         let methods: Vec<MethodSlot> = Vec.new()
+        let has_clinit = false
         i = 0u64
         while i < cdef.direct_methods.len() {
             let dm = cdef.direct_methods[i]
             let mid = dex.methods[dm.method_idx.to_u64()]
             let mname = dex_string(dex, mid.name_idx)
             let mproto = dex_method_proto_str(dex, mid.proto_idx)
+            if mname == "<clinit>" {
+                has_clinit = true
+            }
             methods.push(MethodSlot {
                 dex_idx: dex_idx,
                 method_idx: dm.method_idx,
@@ -244,6 +546,8 @@ pub fn vm_load_dex(mut vm: Vm, dex: DexFile) {
                 vtable_idx: NO_INDEX,
                 code: dm.code.clone(),
                 verified: Option.None,
+                call_ics: Vec.new(),
+                field_ics: Vec.new(),
             })
             i += 1u64
         }
@@ -263,44 +567,74 @@ pub fn vm_load_dex(mut vm: Vm, dex: DexFile) {
                 vtable_idx: NO_INDEX,
                 code: vmeth.code.clone(),
                 verified: Option.None,
+                call_ics: Vec.new(),
+                field_ics: Vec.new(),
             })
             i += 1u64
         }
 
         vm.classes.push(ClassMeta {
             class_id: cid,
+            loader_tier: loader_tier,
             name: cname,
             super_name: sname,
             super_id: NO_INDEX,
+            interface_names: iface_names,
+            interfaces: Vec.new(),
+            field_layout_done: false,
             instance_field_count: inst_count,
             ref_field_mask: ref_mask,
             fields: fields,
             methods: methods,
             vtable: Vec.new(),
+            imt: empty_imt(),
         })
         vm.ref_masks_cache.push(ref_mask)
+        vm.clinit_done.push(if has_clinit { 0u8 } else { 1u8 })
         c += 1u64
     }
     vm.dex_files.push(dex.clone())
 
-    // Second pass: resolve super_id and build vtables for all classes
+    // Second pass: resolve super_id and interfaces (creating placeholders for missing types)
+    let initial_len = vm.classes.len()
     let ci: u64 = 1u64
-    while ci < vm.classes.len() {
-        let sname = vm.classes[ci].super_name
+    while ci < initial_len {
+        let sname = vm.classes[ci].super_name.clone()
         if sname.len() > 0u64 {
-            match vm_find_class_id(vm, sname) {
-                .Some(sid) => {
-                    vm.classes[ci].super_id = sid
-                },
-                .None => {},
-            }
+            let sid = vm_ensure_class_id(mut vm, sname, loader_tier)
+            vm.classes[ci].super_id = sid
         }
+        let iname_count = vm.classes[ci].interface_names.len()
+        let ifaces: Vec<u32> = Vec.with_capacity(iname_count)
+        let ii: u64 = 0u64
+        while ii < iname_count {
+            let iname = vm.classes[ci].interface_names[ii].clone()
+            let icid = vm_ensure_class_id(mut vm, iname, loader_tier)
+            ifaces.push(icid)
+            ii += 1u64
+        }
+        vm.classes[ci].interfaces = ifaces
         ci += 1u64
     }
+
+    // Third pass: inherited field layout (parent before child), vtable, and IMT
     ci = 1u64
     while ci < vm.classes.len() {
-        rebuild_vtable(mut vm, ci.to_u32())
+        compute_inherited_field_layout(mut vm, ci.to_u32(), 0u32)
+        rebuild_vtable_and_imt(mut vm, ci.to_u32())
         ci += 1u64
+    }
+}
+
+pub fn vm_load_dex(mut vm: Vm, dex: DexFile) {
+    vm_load_dex_with_tier(mut vm, dex, 1u8)
+}
+
+pub fn vm_load_apk(mut vm: Vm, apk: ApkArchive, loader_tier: u8) {
+    let i: u64 = 0u64
+    while i < apk.dex_files.len() {
+        vm_load_dex_with_tier(mut vm, apk.dex_files[i], loader_tier)
+        i += 1u64
     }
 }
 
@@ -323,6 +657,23 @@ fn find_method_in_class(vm: Vm, cid: u32, name: str, proto: str) -> Option<(u32,
     Option.None
 }
 
+fn lookup_method_via_imt(vm: Vm, recv_cid: u32, name: str, proto: str) -> Option<(u32, u32)> {
+    let cidx = recv_cid.to_u64()
+    if cidx >= vm.classes.len() {
+        return Option.None
+    }
+    let slot = imt_slot_for(name, proto)
+    let entry = vm.classes[cidx].imt[slot]
+    if entry != NO_INDEX && entry != IMT_CONFLICT {
+        let ecid = (entry >> 16u32).to_u64()
+        let emid = (entry & 0xFFFFu32).to_u64()
+        if vm.classes[ecid].methods[emid].name == name && (proto.len() == 0u64 || vm.classes[ecid].methods[emid].proto == proto) {
+            return Option.Some((ecid.to_u32(), emid.to_u32()))
+        }
+    }
+    find_method_in_class(vm, recv_cid, name, proto)
+}
+
 fn find_field_slot(vm: Vm, cid: u32, fname: str, want_static: bool) -> Option<u64> {
     let cur = cid
     let hops: u32 = 0u32
@@ -342,7 +693,67 @@ fn find_field_slot(vm: Vm, cid: u32, fname: str, want_static: bool) -> Option<u6
     Option.None
 }
 
-fn push_call_frame(mut vm: Vm, cid: u32, mslot: u32, args: [Val]) fails { VmError } {
+fn lookup_call_ic(vm: Vm, cid: u64, mslot: u64, pc: u32, recv_cid: u32) -> Option<(u32, u32)> {
+    let len = vm.classes[cid].methods[mslot].call_ics.len()
+    let i: u64 = 0u64
+    while i < len {
+        let ic = vm.classes[cid].methods[mslot].call_ics[i]
+        if ic.pc == pc && ic.expected_cid == recv_cid {
+            return Option.Some((ic.target_cid, ic.target_slot))
+        }
+        i += 1u64
+    }
+    Option.None
+}
+
+fn update_call_ic(mut vm: Vm, cid: u64, mslot: u64, pc: u32, recv_cid: u32, tcid: u32, tslot: u32) {
+    let len = vm.classes[cid].methods[mslot].call_ics.len()
+    let i: u64 = 0u64
+    while i < len {
+        if vm.classes[cid].methods[mslot].call_ics[i].pc == pc {
+            vm.classes[cid].methods[mslot].call_ics[i] = CallSiteIc {
+                pc: pc, expected_cid: recv_cid, target_cid: tcid, target_slot: tslot,
+            }
+            return
+        }
+        i += 1u64
+    }
+    vm.classes[cid].methods[mslot].call_ics.push(CallSiteIc {
+        pc: pc, expected_cid: recv_cid, target_cid: tcid, target_slot: tslot,
+    })
+}
+
+fn lookup_field_ic(vm: Vm, cid: u64, mslot: u64, pc: u32, obj_cid: u32) -> Option<u64> {
+    let len = vm.classes[cid].methods[mslot].field_ics.len()
+    let i: u64 = 0u64
+    while i < len {
+        let ic = vm.classes[cid].methods[mslot].field_ics[i]
+        if ic.pc == pc && ic.expected_cid == obj_cid {
+            return Option.Some(ic.slot_offset)
+        }
+        i += 1u64
+    }
+    Option.None
+}
+
+fn update_field_ic(mut vm: Vm, cid: u64, mslot: u64, pc: u32, obj_cid: u32, slot_off: u64) {
+    let len = vm.classes[cid].methods[mslot].field_ics.len()
+    let i: u64 = 0u64
+    while i < len {
+        if vm.classes[cid].methods[mslot].field_ics[i].pc == pc {
+            vm.classes[cid].methods[mslot].field_ics[i] = FieldIc {
+                pc: pc, expected_cid: obj_cid, slot_offset: slot_off,
+            }
+            return
+        }
+        i += 1u64
+    }
+    vm.classes[cid].methods[mslot].field_ics.push(FieldIc {
+        pc: pc, expected_cid: obj_cid, slot_offset: slot_off,
+    })
+}
+
+fn push_call_frame(mut vm: Vm, cid: u32, mslot: u32, args: [Val], fused_ret_dst: i32) fails { VmError } {
     if vm.frames.len() >= 128u64 {
         fail VmError.StackOverflow
     }
@@ -390,7 +801,26 @@ fn push_call_frame(mut vm: Vm, cid: u32, mslot: u32, args: [Val]) fails { VmErro
         last_result: Val.Int(0),
         last_exception: NULL_REF,
         awaiting_native_dst: false,
+        fused_ret_dst: fused_ret_dst,
     })
+}
+
+fn maybe_trigger_clinit(mut vm: Vm, target_cid: u32) -> bool fails { VmError } {
+    let cidx = target_cid.to_u64()
+    if cidx >= vm.clinit_done.len() || vm.clinit_done[cidx] != 0u8 {
+        return false
+    }
+    vm.clinit_done[cidx] = 1u8
+    let m: u64 = 0u64
+    while m < vm.classes[cidx].methods.len() {
+        let ms = vm.classes[cidx].methods[m]
+        if ms.name == "<clinit>" && ms.code is .Some(_) {
+            push_call_frame(mut vm, target_cid, m.to_u32(), [], -1)?
+            return true
+        }
+        m += 1u64
+    }
+    false
 }
 
 pub fn vm_prepare_call(mut vm: Vm, class_name: str, method_name: str, proto: str, args: [Val]) fails { VmError } {
@@ -398,7 +828,8 @@ pub fn vm_prepare_call(mut vm: Vm, class_name: str, method_name: str, proto: str
     let (mcid, mslot) = match find_method_in_class(vm, cid, method_name, proto) { .Some(x) => x, .None => fail VmError.MethodNotFound(method_name.clone()) }
     vm.frames.clear()
     vm.has_pending_result = false
-    push_call_frame(mut vm, mcid, mslot, args)?
+    push_call_frame(mut vm, mcid, mslot, args, -1)?
+    let _ = maybe_trigger_clinit(mut vm, cid)?
 }
 
 pub fn vm_resume_native(mut vm: Vm, ret: Val) {
@@ -406,7 +837,7 @@ pub fn vm_resume_native(mut vm: Vm, ret: Val) {
     vm.has_pending_result = true
 }
 
-fn find_catch_handler(code: DexCodeItem, pc: u64) -> Option<u64> {
+fn find_catch_handler(vm: Vm, dex_idx: u64, code: DexCodeItem, pc: u64, exc_cid: u32) -> Option<u64> {
     let t: u64 = 0u64
     while t < code.tries.len() {
         let tr = code.tries[t]
@@ -414,8 +845,24 @@ fn find_catch_handler(code: DexCodeItem, pc: u64) -> Option<u64> {
         let end = start + tr.insn_count.to_u64()
         if pc >= start && pc < end {
             let h = code.handlers[tr.handler_idx.to_u64()]
-            if h.pairs.len() > 0u64 {
-                return Option.Some(h.pairs[0].handler_addr.to_u64())
+            let p: u64 = 0u64
+            while p < h.pairs.len() {
+                let pair = h.pairs[p]
+                let catch_name = dex_type_name(vm.dex_files[dex_idx], pair.type_idx)
+                match vm_find_class_id(vm, catch_name) {
+                    .Some(catch_cid) => {
+                        if vm_is_assignable_from(vm, exc_cid, catch_cid) {
+                            return Option.Some(pair.handler_addr.to_u64())
+                        }
+                    },
+                    .None => {
+                        // Catching java/lang/Throwable or java/lang/Exception matches built-ins
+                        if catch_name == "Ljava/lang/Throwable;" || catch_name == "Ljava/lang/Exception;" || catch_name == "Ljava/lang/RuntimeException;" {
+                            return Option.Some(pair.handler_addr.to_u64())
+                        }
+                    },
+                }
+                p += 1u64
             }
             match h.catch_all_addr {
                 .Some(ca) => return Option.Some(ca.to_u64()),
@@ -428,14 +875,22 @@ fn find_catch_handler(code: DexCodeItem, pc: u64) -> Option<u64> {
 }
 
 fn unwind_exception(mut vm: Vm, exc_ref: u32) -> Option<u32> {
+    let exc_cid = if exc_ref == NULL_REF {
+        0u32
+    } else if is_string_ref(exc_ref) {
+        vm_find_class_id(vm, "Ljava/lang/String;") ?? 0u32
+    } else {
+        obj_class_id(vm.heap, exc_ref)
+    }
     while vm.frames.len() > 0u64 {
         let fi = vm.frames.len() - 1u64
         let cid = vm.frames[fi].class_id.to_u64()
         let mslot = vm.frames[fi].method_slot.to_u64()
+        let dex_idx = vm.classes[cid].methods[mslot].dex_idx.to_u64()
         let throw_pc = vm.frames[fi].pc
         match vm.classes[cid].methods[mslot].code {
             .Some(code) => {
-                match find_catch_handler(code, throw_pc) {
+                match find_catch_handler(vm, dex_idx, code, throw_pc, exc_cid) {
                     .Some(haddr) => {
                         vm.frames[fi].pc = haddr
                         vm.frames[fi].last_exception = exc_ref
@@ -449,6 +904,11 @@ fn unwind_exception(mut vm: Vm, exc_ref: u32) -> Option<u32> {
         try { let _ = vm.frames.pop()? } catch { std.NotFound => {} }
     }
     Option.Some(exc_ref)
+}
+
+fn throw_builtin(mut vm: Vm, desc: str) -> Option<u32> {
+    let exc = alloc_builtin_exception(mut vm, desc)
+    unwind_exception(mut vm, exc)
 }
 
 fn decode_invoke_args(frame: CallFrame, u0: u16, u2: u16, is_range: bool) -> Vec<Val> {
@@ -480,6 +940,28 @@ fn insn_at(vm: Vm, cid: u64, mslot: u64, idx: u64) -> u16 {
     }
 }
 
+fn read_s32_pair(vm: Vm, cid: u64, mslot: u64, idx: u64) -> i32 {
+    let lo = insn_at(vm, cid, mslot, idx).to_u32()
+    let hi = insn_at(vm, cid, mslot, idx + 1u64).to_u32()
+    (lo | (hi << 16u32)).to_i32()
+}
+
+fn read_u64_quad(vm: Vm, cid: u64, mslot: u64, idx: u64) -> u64 {
+    let w0 = insn_at(vm, cid, mslot, idx).to_u64()
+    let w1 = insn_at(vm, cid, mslot, idx + 1u64).to_u64()
+    let w2 = insn_at(vm, cid, mslot, idx + 2u64).to_u64()
+    let w3 = insn_at(vm, cid, mslot, idx + 3u64).to_u64()
+    w0 | (w1 << 16u64) | (w2 << 32u64) | (w3 << 48u64)
+}
+
+fn deliver_return_value(mut vm: Vm, rval: Val, fused_dst: i32) {
+    let top = vm.frames.len() - 1u64
+    vm.frames[top].last_result = rval
+    if fused_dst >= 0 && fused_dst.to_u64() < vm.frames[top].regs.len() {
+        vm.frames[top].regs[fused_dst.to_u64()] = rval
+    }
+}
+
 pub fn vm_step(mut vm: Vm) -> StepOutcome fails { VmError } {
     if vm.has_pending_result {
         vm.has_pending_result = false
@@ -508,31 +990,38 @@ pub fn vm_step(mut vm: Vm) -> StepOutcome fails { VmError } {
         let op = u0 & 0x00FFu16
         let width = opcode_width(u0)
 
-        // Check return ops first
+        // Return ops
         if op == 0x0Eu16 { // return-void
+            let fdst = vm.frames[fi].fused_ret_dst
             try { let _ = vm.frames.pop()? } catch { std.NotFound => {} }
             if vm.frames.len() == 0u64 {
                 return StepOutcome.Returned(Val.Int(0))
             }
-            vm.frames[vm.frames.len() - 1u64].last_result = Val.Int(0)
+            deliver_return_value(mut vm, Val.Int(0), fdst)
         } else if op == 0x0Fu16 || op == 0x10u16 || op == 0x11u16 { // return / wide / object
             let vreg = ((u0 >> 8u16) & 0xFFu16).to_u64()
             let rval = vm.frames[fi].regs[vreg]
+            let fdst = vm.frames[fi].fused_ret_dst
             try { let _ = vm.frames.pop()? } catch { std.NotFound => {} }
             if vm.frames.len() == 0u64 {
                 return StepOutcome.Returned(rval)
             }
-            vm.frames[vm.frames.len() - 1u64].last_result = rval
+            deliver_return_value(mut vm, rval, fdst)
         } else if op == 0x00u16 { // nop
             vm.frames[fi].pc = pc + width
-        } else if op == 0x01u16 || op == 0x07u16 { // move / move-object
+        } else if op == 0x01u16 || op == 0x07u16 || op == 0x04u16 { // move / move-object / move-wide
             let dst = ((u0 >> 8u16) & 0x0Fu16).to_u64()
             let src = ((u0 >> 12u16) & 0x0Fu16).to_u64()
             vm.frames[fi].regs[dst] = vm.frames[fi].regs[src]
             vm.frames[fi].pc = pc + width
-        } else if op == 0x02u16 || op == 0x08u16 { // move/from16 / move-object/from16
+        } else if op == 0x02u16 || op == 0x08u16 || op == 0x05u16 { // move*/from16
             let dst = ((u0 >> 8u16) & 0xFFu16).to_u64()
             let src = insn_at(vm, cid, mslot, pc + 1u64).to_u64()
+            vm.frames[fi].regs[dst] = vm.frames[fi].regs[src]
+            vm.frames[fi].pc = pc + width
+        } else if op == 0x03u16 || op == 0x09u16 || op == 0x06u16 { // move*/16
+            let dst = insn_at(vm, cid, mslot, pc + 1u64).to_u64()
+            let src = insn_at(vm, cid, mslot, pc + 2u64).to_u64()
             vm.frames[fi].regs[dst] = vm.frames[fi].regs[src]
             vm.frames[fi].pc = pc + width
         } else if op == 0x0Au16 || op == 0x0Bu16 || op == 0x0Cu16 { // move-result*
@@ -543,12 +1032,25 @@ pub fn vm_step(mut vm: Vm) -> StepOutcome fails { VmError } {
             let dst = ((u0 >> 8u16) & 0xFFu16).to_u64()
             vm.frames[fi].regs[dst] = Val.Ref(vm.frames[fi].last_exception)
             vm.frames[fi].pc = pc + width
-        } else if op == 0x12u16 { // const/4
+        } else if op == 0x12u16 { // const/4 (+ superinstruction: const/4 + if-eq/if-ne)
             let dst = ((u0 >> 8u16) & 0x0Fu16).to_u64()
             let imm_nib = ((u0 >> 12u16) & 0x0Fu16).to_i32()
             let imm = if imm_nib >= 8 { imm_nib - 16 } else { imm_nib }
             vm.frames[fi].regs[dst] = Val.Int(imm)
-            vm.frames[fi].pc = pc + width
+            let next_u0 = insn_at(vm, cid, mslot, pc + 1u64)
+            let next_op = next_u0 & 0x00FFu16
+            if next_op == 0x32u16 || next_op == 0x33u16 {
+                let ra = ((next_u0 >> 8u16) & 0x0Fu16).to_u64()
+                let rb = ((next_u0 >> 12u16) & 0x0Fu16).to_u64()
+                let off = insn_at(vm, cid, mslot, pc + 2u64).to_i16().to_i64()
+                let a = val_as_int(vm.frames[fi].regs[ra])
+                let b = val_as_int(vm.frames[fi].regs[rb])
+                let take = if next_op == 0x32u16 { a == b } else { a != b }
+                vm.superop_hits += 1u64
+                vm.frames[fi].pc = if take { ((pc + 1u64).to_i64() + off).to_u64() } else { pc + 3u64 }
+            } else {
+                vm.frames[fi].pc = pc + width
+            }
         } else if op == 0x13u16 { // const/16
             let dst = ((u0 >> 8u16) & 0xFFu16).to_u64()
             let imm = insn_at(vm, cid, mslot, pc + 1u64).to_i16().to_i32()
@@ -556,9 +1058,7 @@ pub fn vm_step(mut vm: Vm) -> StepOutcome fails { VmError } {
             vm.frames[fi].pc = pc + width
         } else if op == 0x14u16 { // const
             let dst = ((u0 >> 8u16) & 0xFFu16).to_u64()
-            let lo = insn_at(vm, cid, mslot, pc + 1u64).to_u32()
-            let hi = insn_at(vm, cid, mslot, pc + 2u64).to_u32()
-            vm.frames[fi].regs[dst] = Val.Int((lo | (hi << 16u32)).to_i32())
+            vm.frames[fi].regs[dst] = Val.Int(read_s32_pair(vm, cid, mslot, pc + 1u64))
             vm.frames[fi].pc = pc + width
         } else if op == 0x15u16 { // const/high16
             let dst = ((u0 >> 8u16) & 0xFFu16).to_u64()
@@ -570,6 +1070,21 @@ pub fn vm_step(mut vm: Vm) -> StepOutcome fails { VmError } {
             let imm = insn_at(vm, cid, mslot, pc + 1u64).to_i16().to_i64()
             vm.frames[fi].regs[dst] = Val.Long(imm)
             vm.frames[fi].pc = pc + width
+        } else if op == 0x17u16 { // const-wide/32
+            let dst = ((u0 >> 8u16) & 0xFFu16).to_u64()
+            let imm = read_s32_pair(vm, cid, mslot, pc + 1u64).to_i64()
+            vm.frames[fi].regs[dst] = Val.Long(imm)
+            vm.frames[fi].pc = pc + width
+        } else if op == 0x18u16 { // const-wide
+            let dst = ((u0 >> 8u16) & 0xFFu16).to_u64()
+            let raw = read_u64_quad(vm, cid, mslot, pc + 1u64)
+            vm.frames[fi].regs[dst] = Val.Long(raw.to_i64())
+            vm.frames[fi].pc = pc + width
+        } else if op == 0x19u16 { // const-wide/high16
+            let dst = ((u0 >> 8u16) & 0xFFu16).to_u64()
+            let hi = insn_at(vm, cid, mslot, pc + 1u64).to_u64()
+            vm.frames[fi].regs[dst] = Val.Long((hi << 48u64).to_i64())
+            vm.frames[fi].pc = pc + width
         } else if op == 0x1Au16 { // const-string
             let dst = ((u0 >> 8u16) & 0xFFu16).to_u64()
             let sidx = insn_at(vm, cid, mslot, pc + 1u64).to_u32()
@@ -577,15 +1092,86 @@ pub fn vm_step(mut vm: Vm) -> StepOutcome fails { VmError } {
             let sref = alloc_string(mut vm.heap, s)
             vm.frames[fi].regs[dst] = Val.Ref(sref)
             vm.frames[fi].pc = pc + width
+        } else if op == 0x1Bu16 { // const-string/jumbo
+            let dst = ((u0 >> 8u16) & 0xFFu16).to_u64()
+            let sidx = read_s32_pair(vm, cid, mslot, pc + 1u64).to_u32()
+            let s = dex_string(vm.dex_files[dex_idx], sidx)
+            let sref = alloc_string(mut vm.heap, s)
+            vm.frames[fi].regs[dst] = Val.Ref(sref)
+            vm.frames[fi].pc = pc + width
+        } else if op == 0x1Cu16 { // const-class
+            let dst = ((u0 >> 8u16) & 0xFFu16).to_u64()
+            let tidx = insn_at(vm, cid, mslot, pc + 1u64).to_u32()
+            let tname = dex_type_name(vm.dex_files[dex_idx], tidx)
+            let target_cid = vm_ensure_class_id(mut vm, tname, 1u8)
+            let cls_obj = vm_get_or_alloc_class_obj(mut vm, target_cid)
+            vm.frames[fi].regs[dst] = Val.Ref(cls_obj)
+            vm.frames[fi].pc = pc + width
+        } else if op == 0x1Du16 || op == 0x1Eu16 { // monitor-enter / monitor-exit (Mode A thin lock)
+            let reg = ((u0 >> 8u16) & 0xFFu16).to_u64()
+            let obj_ref = val_as_ref(vm.frames[fi].regs[reg])
+            if obj_ref == NULL_REF {
+                match throw_builtin(mut vm, "Ljava/lang/NullPointerException;") {
+                    .Some(u) => return StepOutcome.Thrown(u),
+                    .None => {},
+                }
+            } else {
+                vm.frames[fi].pc = pc + width
+            }
+        } else if op == 0x1Fu16 { // check-cast
+            let reg = ((u0 >> 8u16) & 0xFFu16).to_u64()
+            let tidx = insn_at(vm, cid, mslot, pc + 1u64).to_u32()
+            let obj_ref = val_as_ref(vm.frames[fi].regs[reg])
+            if obj_ref == NULL_REF {
+                vm.frames[fi].pc = pc + width
+            } else {
+                let tname = dex_type_name(vm.dex_files[dex_idx], tidx)
+                let target_cid = vm_ensure_class_id(mut vm, tname, 1u8)
+                let actual_cid = if is_string_ref(obj_ref) {
+                    vm_ensure_class_id(mut vm, "Ljava/lang/String;", 0u8)
+                } else {
+                    obj_class_id(vm.heap, obj_ref)
+                }
+                if vm_is_assignable_from(vm, actual_cid, target_cid) {
+                    vm.frames[fi].pc = pc + width
+                } else {
+                    match throw_builtin(mut vm, "Ljava/lang/ClassCastException;") {
+                        .Some(u) => return StepOutcome.Thrown(u),
+                        .None => {},
+                    }
+                }
+            }
+        } else if op == 0x20u16 { // instance-of
+            let dst = ((u0 >> 8u16) & 0x0Fu16).to_u64()
+            let obj_reg = ((u0 >> 12u16) & 0x0Fu16).to_u64()
+            let tidx = insn_at(vm, cid, mslot, pc + 1u64).to_u32()
+            let obj_ref = val_as_ref(vm.frames[fi].regs[obj_reg])
+            if obj_ref == NULL_REF {
+                vm.frames[fi].regs[dst] = Val.Int(0)
+            } else {
+                let tname = dex_type_name(vm.dex_files[dex_idx], tidx)
+                let target_cid = vm_ensure_class_id(mut vm, tname, 1u8)
+                let actual_cid = if is_string_ref(obj_ref) {
+                    vm_ensure_class_id(mut vm, "Ljava/lang/String;", 0u8)
+                } else {
+                    obj_class_id(vm.heap, obj_ref)
+                }
+                vm.frames[fi].regs[dst] = Val.Int(if vm_is_assignable_from(vm, actual_cid, target_cid) { 1 } else { 0 })
+            }
+            vm.frames[fi].pc = pc + width
         } else if op == 0x22u16 { // new-instance
             let dst = ((u0 >> 8u16) & 0xFFu16).to_u64()
             let tidx = insn_at(vm, cid, mslot, pc + 1u64).to_u32()
             let tname = dex_type_name(vm.dex_files[dex_idx], tidx)
-            let target_cid = vm_find_class_id(vm, tname) ?? 0u32
-            let fcount = vm.classes[target_cid.to_u64()].instance_field_count
-            let obj_ref = alloc_object(mut vm.heap, target_cid, fcount)
-            vm.frames[fi].regs[dst] = Val.Ref(obj_ref)
-            vm.frames[fi].pc = pc + width
+            let target_cid = vm_ensure_class_id(mut vm, tname, 1u8)
+            if maybe_trigger_clinit(mut vm, target_cid)? {
+                // Re-execute new-instance after <clinit> completes
+            } else {
+                let fcount = vm.classes[target_cid.to_u64()].instance_field_count
+                let obj_ref = alloc_object(mut vm.heap, target_cid, fcount)
+                vm.frames[fi].regs[dst] = Val.Ref(obj_ref)
+                vm.frames[fi].pc = pc + width
+            }
         } else if op == 0x23u16 { // new-array
             let dst = ((u0 >> 8u16) & 0x0Fu16).to_u64()
             let len_reg = ((u0 >> 12u16) & 0x0Fu16).to_u64()
@@ -596,18 +1182,81 @@ pub fn vm_step(mut vm: Vm) -> StepOutcome fails { VmError } {
             let arr_ref = alloc_array(mut vm.heap, 0u32, len, is_ref)
             vm.frames[fi].regs[dst] = Val.Ref(arr_ref)
             vm.frames[fi].pc = pc + width
+        } else if op == 0x24u16 || op == 0x25u16 { // filled-new-array / range
+            let tidx = insn_at(vm, cid, mslot, pc + 1u64).to_u32()
+            let u2 = insn_at(vm, cid, mslot, pc + 2u64)
+            let elems = decode_invoke_args(vm.frames[fi], u0, u2, op == 0x25u16)
+            let tname = dex_type_name(vm.dex_files[dex_idx], tidx)
+            let is_ref = tname.len() > 1u64 && (tname.byte(1u64) == 76u8 || tname.byte(1u64) == 91u8)
+            let arr_ref = alloc_array(mut vm.heap, 0u32, elems.len(), is_ref)
+            let k: u64 = 0u64
+            while k < elems.len() {
+                let w = if is_ref { val_as_ref(elems[k]).to_u64() } else { val_as_int(elems[k]).to_u64() }
+                write_word(mut vm.heap, arr_ref.to_u64() + HEADER_WORDS + k, w)
+                k += 1u64
+            }
+            vm.frames[fi].last_result = Val.Ref(arr_ref)
+            vm.frames[fi].pc = pc + width
+        } else if op == 0x26u16 { // fill-array-data
+            let reg = ((u0 >> 8u16) & 0xFFu16).to_u64()
+            let arr_ref = val_as_ref(vm.frames[fi].regs[reg])
+            let off = read_s32_pair(vm, cid, mslot, pc + 1u64).to_i64()
+            let p_pc = (pc.to_i64() + off).to_u64()
+            if arr_ref == NULL_REF {
+                match throw_builtin(mut vm, "Ljava/lang/NullPointerException;") {
+                    .Some(u) => return StepOutcome.Thrown(u),
+                    .None => {},
+                }
+            } else {
+                let ew = insn_at(vm, cid, mslot, p_pc + 1u64).to_u64()
+                let sz = read_s32_pair(vm, cid, mslot, p_pc + 2u64).to_u64()
+                let data_base = p_pc + 4u64
+                let k: u64 = 0u64
+                while k < sz {
+                    let w: u64 = if ew == 1u64 {
+                        let unit = insn_at(vm, cid, mslot, data_base + k / 2u64)
+                        let b = if (k & 1u64) == 0u64 { unit & 0xFFu16 } else { (unit >> 8u16) & 0xFFu16 }
+                        b.to_u8().to_i8().to_i32().to_u64()
+                    } else if ew == 2u64 {
+                        insn_at(vm, cid, mslot, data_base + k).to_i16().to_i32().to_u64()
+                    } else if ew == 4u64 {
+                        read_s32_pair(vm, cid, mslot, data_base + k * 2u64).to_u64()
+                    } else if ew == 8u64 {
+                        read_u64_quad(vm, cid, mslot, data_base + k * 4u64)
+                    } else {
+                        0u64
+                    }
+                    write_word(mut vm.heap, arr_ref.to_u64() + HEADER_WORDS + k, w)
+                    k += 1u64
+                }
+                vm.frames[fi].pc = pc + width
+            }
         } else if op == 0x21u16 { // array-length
             let dst = ((u0 >> 8u16) & 0x0Fu16).to_u64()
             let arr_reg = ((u0 >> 12u16) & 0x0Fu16).to_u64()
             let arr_ref = val_as_ref(vm.frames[fi].regs[arr_reg])
-            vm.frames[fi].regs[dst] = Val.Int(array_length(vm.heap, arr_ref))
-            vm.frames[fi].pc = pc + width
+            if arr_ref == NULL_REF {
+                match throw_builtin(mut vm, "Ljava/lang/NullPointerException;") {
+                    .Some(u) => return StepOutcome.Thrown(u),
+                    .None => {},
+                }
+            } else {
+                vm.frames[fi].regs[dst] = Val.Int(array_length(vm.heap, arr_ref))
+                vm.frames[fi].pc = pc + width
+            }
         } else if op == 0x27u16 { // throw
             let ex_reg = ((u0 >> 8u16) & 0xFFu16).to_u64()
             let ex_ref = val_as_ref(vm.frames[fi].regs[ex_reg])
-            match unwind_exception(mut vm, ex_ref) {
-                .Some(uncaught) => return StepOutcome.Thrown(uncaught),
-                .None => {},
+            if ex_ref == NULL_REF {
+                match throw_builtin(mut vm, "Ljava/lang/NullPointerException;") {
+                    .Some(u) => return StepOutcome.Thrown(u),
+                    .None => {},
+                }
+            } else {
+                match unwind_exception(mut vm, ex_ref) {
+                    .Some(uncaught) => return StepOutcome.Thrown(uncaught),
+                    .None => {},
+                }
             }
         } else if op == 0x28u16 { // goto
             let off = (u0 >> 8u16).to_u8().to_i8().to_i64()
@@ -615,6 +1264,61 @@ pub fn vm_step(mut vm: Vm) -> StepOutcome fails { VmError } {
         } else if op == 0x29u16 { // goto/16
             let off = insn_at(vm, cid, mslot, pc + 1u64).to_i16().to_i64()
             vm.frames[fi].pc = (pc.to_i64() + off).to_u64()
+        } else if op == 0x2Au16 { // goto/32
+            let off = read_s32_pair(vm, cid, mslot, pc + 1u64).to_i64()
+            vm.frames[fi].pc = (pc.to_i64() + off).to_u64()
+        } else if op == 0x2Bu16 { // packed-switch
+            let reg = ((u0 >> 8u16) & 0xFFu16).to_u64()
+            let key = val_as_int(vm.frames[fi].regs[reg])
+            let off = read_s32_pair(vm, cid, mslot, pc + 1u64).to_i64()
+            let p_pc = (pc.to_i64() + off).to_u64()
+            let sz = insn_at(vm, cid, mslot, p_pc + 1u64).to_u64()
+            let first_key = read_s32_pair(vm, cid, mslot, p_pc + 2u64)
+            let rel = i32_sub(key, first_key)
+            if rel >= 0 && rel.to_u64() < sz {
+                let target_off = read_s32_pair(vm, cid, mslot, p_pc + 4u64 + rel.to_u64() * 2u64).to_i64()
+                vm.frames[fi].pc = (pc.to_i64() + target_off).to_u64()
+            } else {
+                vm.frames[fi].pc = pc + width
+            }
+        } else if op == 0x2Cu16 { // sparse-switch
+            let reg = ((u0 >> 8u16) & 0xFFu16).to_u64()
+            let key = val_as_int(vm.frames[fi].regs[reg])
+            let off = read_s32_pair(vm, cid, mslot, pc + 1u64).to_i64()
+            let p_pc = (pc.to_i64() + off).to_u64()
+            let sz = insn_at(vm, cid, mslot, p_pc + 1u64).to_u64()
+            let keys_base = p_pc + 2u64
+            let tgts_base = keys_base + sz * 2u64
+            let matched = false
+            let k: u64 = 0u64
+            while k < sz && !matched {
+                let entry_key = read_s32_pair(vm, cid, mslot, keys_base + k * 2u64)
+                if entry_key == key {
+                    let target_off = read_s32_pair(vm, cid, mslot, tgts_base + k * 2u64).to_i64()
+                    vm.frames[fi].pc = (pc.to_i64() + target_off).to_u64()
+                    matched = true
+                }
+                k += 1u64
+            }
+            if !matched {
+                vm.frames[fi].pc = pc + width
+            }
+        } else if op == 0x31u16 { // cmp-long
+            let dst = ((u0 >> 8u16) & 0xFFu16).to_u64()
+            let u1 = insn_at(vm, cid, mslot, pc + 1u64)
+            let a = val_as_long(vm.frames[fi].regs[(u1 & 0xFFu16).to_u64()])
+            let b = val_as_long(vm.frames[fi].regs[((u1 >> 8u16) & 0xFFu16).to_u64()])
+            let res = if a < b { -1 } else if a > b { 1 } else { 0 }
+            vm.frames[fi].regs[dst] = Val.Int(res)
+            vm.frames[fi].pc = pc + width
+        } else if op >= 0x2Du16 && op <= 0x30u16 { // cmpl/cmpg-float/double (ordered placeholder)
+            let dst = ((u0 >> 8u16) & 0xFFu16).to_u64()
+            let u1 = insn_at(vm, cid, mslot, pc + 1u64)
+            let a = val_as_long(vm.frames[fi].regs[(u1 & 0xFFu16).to_u64()])
+            let b = val_as_long(vm.frames[fi].regs[((u1 >> 8u16) & 0xFFu16).to_u64()])
+            let res = if a < b { -1 } else if a > b { 1 } else { 0 }
+            vm.frames[fi].regs[dst] = Val.Int(res)
+            vm.frames[fi].pc = pc + width
         } else if op >= 0x32u16 && op <= 0x37u16 { // if-eq/ne/lt/ge/gt/le
             let ra = ((u0 >> 8u16) & 0x0Fu16).to_u64()
             let rb = ((u0 >> 12u16) & 0x0Fu16).to_u64()
@@ -643,83 +1347,210 @@ pub fn vm_step(mut vm: Vm) -> StepOutcome fails { VmError } {
                 _ => a <= 0,
             }
             vm.frames[fi].pc = if take { (pc.to_i64() + off).to_u64() } else { pc + width }
-        } else if op == 0x44u16 || op == 0x46u16 { // aget / aget-object
+        } else if op >= 0x44u16 && op <= 0x4Au16 { // aget*
             let dst = ((u0 >> 8u16) & 0xFFu16).to_u64()
             let u1 = insn_at(vm, cid, mslot, pc + 1u64)
             let arr_ref = val_as_ref(vm.frames[fi].regs[(u1 & 0xFFu16).to_u64()])
-            let idx = val_as_int(vm.frames[fi].regs[((u1 >> 8u16) & 0xFFu16).to_u64()]).to_u64()
-            let w = read_word(vm.heap, arr_ref.to_u64() + HEADER_WORDS + idx)
-            vm.frames[fi].regs[dst] = if op == 0x46u16 { Val.Ref(w.to_u32()) } else { Val.Int(w.to_i32()) }
-            vm.frames[fi].pc = pc + width
-        } else if op == 0x4Bu16 || op == 0x4Du16 { // aput / aput-object
+            let idx = val_as_int(vm.frames[fi].regs[((u1 >> 8u16) & 0xFFu16).to_u64()])
+            if arr_ref == NULL_REF {
+                match throw_builtin(mut vm, "Ljava/lang/NullPointerException;") {
+                    .Some(u) => return StepOutcome.Thrown(u),
+                    .None => {},
+                }
+            } else if idx < 0 || idx >= array_length(vm.heap, arr_ref) {
+                match throw_builtin(mut vm, "Ljava/lang/ArrayIndexOutOfBoundsException;") {
+                    .Some(u) => return StepOutcome.Thrown(u),
+                    .None => {},
+                }
+            } else {
+                let w = read_word(vm.heap, arr_ref.to_u64() + HEADER_WORDS + idx.to_u64())
+                vm.frames[fi].regs[dst] = if op == 0x46u16 {
+                    Val.Ref(w.to_u32())
+                } else if op == 0x45u16 {
+                    Val.Long(w.to_i64())
+                } else {
+                    Val.Int(w.to_i32())
+                }
+                vm.frames[fi].pc = pc + width
+            }
+        } else if op >= 0x4Bu16 && op <= 0x51u16 { // aput*
             let src = ((u0 >> 8u16) & 0xFFu16).to_u64()
             let u1 = insn_at(vm, cid, mslot, pc + 1u64)
             let arr_ref = val_as_ref(vm.frames[fi].regs[(u1 & 0xFFu16).to_u64()])
-            let idx = val_as_int(vm.frames[fi].regs[((u1 >> 8u16) & 0xFFu16).to_u64()]).to_u64()
-            let v = if op == 0x4Du16 { val_as_ref(vm.frames[fi].regs[src]).to_u64() } else { val_as_int(vm.frames[fi].regs[src]).to_u64() }
-            write_word(mut vm.heap, arr_ref.to_u64() + HEADER_WORDS + idx, v)
-            vm.frames[fi].pc = pc + width
-        } else if op >= 0x52u16 && op <= 0x58u16 { // iget*
+            let idx = val_as_int(vm.frames[fi].regs[((u1 >> 8u16) & 0xFFu16).to_u64()])
+            if arr_ref == NULL_REF {
+                match throw_builtin(mut vm, "Ljava/lang/NullPointerException;") {
+                    .Some(u) => return StepOutcome.Thrown(u),
+                    .None => {},
+                }
+            } else if idx < 0 || idx >= array_length(vm.heap, arr_ref) {
+                match throw_builtin(mut vm, "Ljava/lang/ArrayIndexOutOfBoundsException;") {
+                    .Some(u) => return StepOutcome.Thrown(u),
+                    .None => {},
+                }
+            } else {
+                let v = if op == 0x4Du16 {
+                    val_as_ref(vm.frames[fi].regs[src]).to_u64()
+                } else if op == 0x4Cu16 {
+                    val_as_long(vm.frames[fi].regs[src]).to_u64()
+                } else {
+                    val_as_int(vm.frames[fi].regs[src]).to_u64()
+                }
+                write_word(mut vm.heap, arr_ref.to_u64() + HEADER_WORDS + idx.to_u64(), v)
+                vm.frames[fi].pc = pc + width
+            }
+        } else if op >= 0x52u16 && op <= 0x58u16 { // iget* (+ IC + superinstruction: iget-object + check-cast)
             let dst = ((u0 >> 8u16) & 0x0Fu16).to_u64()
             let obj_reg = ((u0 >> 12u16) & 0x0Fu16).to_u64()
-            let fidx = insn_at(vm, cid, mslot, pc + 1u64).to_u32()
             let obj_ref = val_as_ref(vm.frames[fi].regs[obj_reg])
-            let fid = vm.dex_files[dex_idx].fields[fidx.to_u64()]
-            let cname = dex_type_name(vm.dex_files[dex_idx], fid.class_idx)
-            let fname = dex_string(vm.dex_files[dex_idx], fid.name_idx)
-            let target_cid = vm_find_class_id(vm, cname) ?? obj_class_id(vm.heap, obj_ref)
-            let slot_off = match find_field_slot(vm, target_cid, fname, false) {
-                .Some(off) => off,
-                .None => 0u64,
+            if obj_ref == NULL_REF {
+                match throw_builtin(mut vm, "Ljava/lang/NullPointerException;") {
+                    .Some(u) => return StepOutcome.Thrown(u),
+                    .None => {},
+                }
+            } else {
+                let obj_cid = obj_class_id(vm.heap, obj_ref)
+                let slot_off = match lookup_field_ic(vm, cid, mslot, pc.to_u32(), obj_cid) {
+                    .Some(cached) => {
+                        vm.ic_hits += 1u64
+                        cached
+                    },
+                    .None => {
+                        vm.ic_misses += 1u64
+                        let fidx = insn_at(vm, cid, mslot, pc + 1u64).to_u32()
+                        let fid = vm.dex_files[dex_idx].fields[fidx.to_u64()]
+                        let cname = dex_type_name(vm.dex_files[dex_idx], fid.class_idx)
+                        let fname = dex_string(vm.dex_files[dex_idx], fid.name_idx)
+                        let target_cid = vm_find_class_id(vm, cname) ?? obj_cid
+                        let off = find_field_slot(vm, target_cid, fname, false) ?? 0u64
+                        update_field_ic(mut vm, cid, mslot, pc.to_u32(), obj_cid, off)
+                        off
+                    },
+                }
+                let w = read_word(vm.heap, obj_ref.to_u64() + HEADER_WORDS + slot_off)
+                vm.frames[fi].regs[dst] = if op == 0x54u16 {
+                    Val.Ref(w.to_u32())
+                } else if op == 0x53u16 {
+                    Val.Long(w.to_i64())
+                } else {
+                    Val.Int(w.to_i32())
+                }
+                // Superinstruction: iget-object + check-cast on same register
+                let next_u0 = insn_at(vm, cid, mslot, pc + 2u64)
+                if op == 0x54u16 && (next_u0 & 0x00FFu16) == 0x1Fu16 && ((next_u0 >> 8u16) & 0xFFu16).to_u64() == dst {
+                    vm.superop_hits += 1u64
+                    let val_ref = w.to_u32()
+                    if val_ref == NULL_REF {
+                        vm.frames[fi].pc = pc + 4u64
+                    } else {
+                        let tidx = insn_at(vm, cid, mslot, pc + 3u64).to_u32()
+                        let tname = dex_type_name(vm.dex_files[dex_idx], tidx)
+                        let target_cid = vm_ensure_class_id(mut vm, tname, 1u8)
+                        let actual_cid = if is_string_ref(val_ref) {
+                            vm_ensure_class_id(mut vm, "Ljava/lang/String;", 0u8)
+                        } else {
+                            obj_class_id(vm.heap, val_ref)
+                        }
+                        if vm_is_assignable_from(vm, actual_cid, target_cid) {
+                            vm.frames[fi].pc = pc + 4u64
+                        } else {
+                            match throw_builtin(mut vm, "Ljava/lang/ClassCastException;") {
+                                .Some(u) => return StepOutcome.Thrown(u),
+                                .None => {},
+                            }
+                        }
+                    }
+                } else {
+                    vm.frames[fi].pc = pc + width
+                }
             }
-            let w = read_word(vm.heap, obj_ref.to_u64() + HEADER_WORDS + slot_off)
-            vm.frames[fi].regs[dst] = if op == 0x54u16 { Val.Ref(w.to_u32()) } else if op == 0x53u16 { Val.Long(w.to_i64()) } else { Val.Int(w.to_i32()) }
-            vm.frames[fi].pc = pc + width
-        } else if op >= 0x59u16 && op <= 0x5Fu16 { // iput*
+        } else if op >= 0x59u16 && op <= 0x5Fu16 { // iput* (+ FieldIc)
             let src = ((u0 >> 8u16) & 0x0Fu16).to_u64()
             let obj_reg = ((u0 >> 12u16) & 0x0Fu16).to_u64()
-            let fidx = insn_at(vm, cid, mslot, pc + 1u64).to_u32()
             let obj_ref = val_as_ref(vm.frames[fi].regs[obj_reg])
-            let fid = vm.dex_files[dex_idx].fields[fidx.to_u64()]
-            let cname = dex_type_name(vm.dex_files[dex_idx], fid.class_idx)
-            let fname = dex_string(vm.dex_files[dex_idx], fid.name_idx)
-            let target_cid = vm_find_class_id(vm, cname) ?? obj_class_id(vm.heap, obj_ref)
-            let slot_off = match find_field_slot(vm, target_cid, fname, false) {
-                .Some(off) => off,
-                .None => 0u64,
+            if obj_ref == NULL_REF {
+                match throw_builtin(mut vm, "Ljava/lang/NullPointerException;") {
+                    .Some(u) => return StepOutcome.Thrown(u),
+                    .None => {},
+                }
+            } else {
+                let obj_cid = obj_class_id(vm.heap, obj_ref)
+                let slot_off = match lookup_field_ic(vm, cid, mslot, pc.to_u32(), obj_cid) {
+                    .Some(cached) => {
+                        vm.ic_hits += 1u64
+                        cached
+                    },
+                    .None => {
+                        vm.ic_misses += 1u64
+                        let fidx = insn_at(vm, cid, mslot, pc + 1u64).to_u32()
+                        let fid = vm.dex_files[dex_idx].fields[fidx.to_u64()]
+                        let cname = dex_type_name(vm.dex_files[dex_idx], fid.class_idx)
+                        let fname = dex_string(vm.dex_files[dex_idx], fid.name_idx)
+                        let target_cid = vm_find_class_id(vm, cname) ?? obj_cid
+                        let off = find_field_slot(vm, target_cid, fname, false) ?? 0u64
+                        update_field_ic(mut vm, cid, mslot, pc.to_u32(), obj_cid, off)
+                        off
+                    },
+                }
+                let w = if op == 0x5Bu16 {
+                    val_as_ref(vm.frames[fi].regs[src]).to_u64()
+                } else if op == 0x5Au16 {
+                    val_as_long(vm.frames[fi].regs[src]).to_u64()
+                } else {
+                    val_as_int(vm.frames[fi].regs[src]).to_u64()
+                }
+                write_word(mut vm.heap, obj_ref.to_u64() + HEADER_WORDS + slot_off, w)
+                vm.frames[fi].pc = pc + width
             }
-            let w = if op == 0x5Bu16 { val_as_ref(vm.frames[fi].regs[src]).to_u64() } else if op == 0x5Au16 { val_as_long(vm.frames[fi].regs[src]).to_u64() } else { val_as_int(vm.frames[fi].regs[src]).to_u64() }
-            write_word(mut vm.heap, obj_ref.to_u64() + HEADER_WORDS + slot_off, w)
-            vm.frames[fi].pc = pc + width
-        } else if op >= 0x60u16 && op <= 0x66u16 { // sget*
+        } else if op >= 0x60u16 && op <= 0x66u16 { // sget* (+ lazy <clinit>)
             let dst = ((u0 >> 8u16) & 0xFFu16).to_u64()
             let fidx = insn_at(vm, cid, mslot, pc + 1u64).to_u32()
             let fid = vm.dex_files[dex_idx].fields[fidx.to_u64()]
             let cname = dex_type_name(vm.dex_files[dex_idx], fid.class_idx)
             let fname = dex_string(vm.dex_files[dex_idx], fid.name_idx)
             let target_cid = vm_find_class_id(vm, cname) ?? 0u32
-            let w = match find_field_slot(vm, target_cid, fname, true) {
-                .Some(off) => vm.heap.static_words[off],
-                .None => 0u64,
+            if maybe_trigger_clinit(mut vm, target_cid)? {
+                // Re-execute sget* after <clinit>
+            } else {
+                let w = match find_field_slot(vm, target_cid, fname, true) {
+                    .Some(off) => vm.heap.static_words[off],
+                    .None => 0u64,
+                }
+                vm.frames[fi].regs[dst] = if op == 0x62u16 {
+                    Val.Ref(w.to_u32())
+                } else if op == 0x61u16 {
+                    Val.Long(w.to_i64())
+                } else {
+                    Val.Int(w.to_i32())
+                }
+                vm.frames[fi].pc = pc + width
             }
-            vm.frames[fi].regs[dst] = if op == 0x62u16 { Val.Ref(w.to_u32()) } else if op == 0x61u16 { Val.Long(w.to_i64()) } else { Val.Int(w.to_i32()) }
-            vm.frames[fi].pc = pc + width
-        } else if op >= 0x67u16 && op <= 0x6Du16 { // sput*
+        } else if op >= 0x67u16 && op <= 0x6Du16 { // sput* (+ lazy <clinit>)
             let src = ((u0 >> 8u16) & 0xFFu16).to_u64()
             let fidx = insn_at(vm, cid, mslot, pc + 1u64).to_u32()
             let fid = vm.dex_files[dex_idx].fields[fidx.to_u64()]
             let cname = dex_type_name(vm.dex_files[dex_idx], fid.class_idx)
             let fname = dex_string(vm.dex_files[dex_idx], fid.name_idx)
             let target_cid = vm_find_class_id(vm, cname) ?? 0u32
-            let w = if op == 0x69u16 { val_as_ref(vm.frames[fi].regs[src]).to_u64() } else if op == 0x68u16 { val_as_long(vm.frames[fi].regs[src]).to_u64() } else { val_as_int(vm.frames[fi].regs[src]).to_u64() }
-            match find_field_slot(vm, target_cid, fname, true) {
-                .Some(off) => {
-                    vm.heap.static_words[off] = w
-                },
-                .None => {},
+            if maybe_trigger_clinit(mut vm, target_cid)? {
+                // Re-execute sput* after <clinit>
+            } else {
+                let w = if op == 0x69u16 {
+                    val_as_ref(vm.frames[fi].regs[src]).to_u64()
+                } else if op == 0x68u16 {
+                    val_as_long(vm.frames[fi].regs[src]).to_u64()
+                } else {
+                    val_as_int(vm.frames[fi].regs[src]).to_u64()
+                }
+                match find_field_slot(vm, target_cid, fname, true) {
+                    .Some(off) => {
+                        vm.heap.static_words[off] = w
+                    },
+                    .None => {},
+                }
+                vm.frames[fi].pc = pc + width
             }
-            vm.frames[fi].pc = pc + width
-        } else if op >= 0x6Eu16 && op <= 0x78u16 { // invoke-* and invoke-*/range
+        } else if op >= 0x6Eu16 && op <= 0x78u16 { // invoke-* and invoke-*/range (+ IC + IMT + <clinit>)
             let is_range = op >= 0x74u16
             let base_op = if is_range { op - 6u16 } else { op }
             let midx = insn_at(vm, cid, mslot, pc + 1u64).to_u32()
@@ -730,131 +1561,333 @@ pub fn vm_step(mut vm: Vm) -> StepOutcome fails { VmError } {
             let target_mname = dex_string(vm.dex_files[dex_idx], mid.name_idx)
             let target_proto = dex_method_proto_str(vm.dex_files[dex_idx], mid.proto_idx)
 
-            vm.frames[fi].pc = pc + width
-
-            let resolved: Option<(u32, u32)> = if base_op == 0x6Eu16 || base_op == 0x72u16 {
-                // Virtual / interface dispatch uses runtime receiver's class vtable
-                if args.len() > 0u64 {
-                    let recv_cid = obj_class_id(vm.heap, val_as_ref(args[0]))
-                    find_method_in_class(vm, recv_cid, target_mname, target_proto)
-                } else {
-                    Option.None
-                }
-            } else {
+            let clinit_pushed = false
+            if base_op == 0x71u16 { // invoke-static triggers lazy <clinit>
                 match vm_find_class_id(vm, target_cname) {
-                    .Some(tcid) => find_method_in_class(vm, tcid, target_mname, target_proto),
-                    .None => Option.None,
+                    .Some(tcid) => {
+                        clinit_pushed = maybe_trigger_clinit(mut vm, tcid)?
+                    },
+                    .None => {},
                 }
             }
 
-            match resolved {
-                .Some((rcid, rmslot)) => {
-                    let rmethod = vm.classes[rcid.to_u64()].methods[rmslot.to_u64()]
-                    if (rmethod.access_flags & ACC_NATIVE) != 0u32 || rmethod.code is .None {
+            if !clinit_pushed {
+                let next_u0 = insn_at(vm, cid, mslot, pc + 3u64)
+                let next_op = next_u0 & 0x00FFu16
+                let is_move_res = next_op == 0x0Au16 || next_op == 0x0Bu16 || next_op == 0x0Cu16
+
+                let resolved: Option<(u32, u32)> = if base_op == 0x6Eu16 || base_op == 0x72u16 {
+                    if args.len() > 0u64 {
+                        let recv_ref = val_as_ref(args[0])
+                        if recv_ref != NULL_REF && !is_string_ref(recv_ref) {
+                            let recv_cid = obj_class_id(vm.heap, recv_ref)
+                            match lookup_call_ic(vm, cid, mslot, pc.to_u32(), recv_cid) {
+                                .Some(hit) => {
+                                    vm.ic_hits += 1u64
+                                    Option.Some(hit)
+                                },
+                                .None => {
+                                    vm.ic_misses += 1u64
+                                    let r = if base_op == 0x72u16 {
+                                        lookup_method_via_imt(vm, recv_cid, target_mname, target_proto)
+                                    } else {
+                                        find_method_in_class(vm, recv_cid, target_mname, target_proto)
+                                    }
+                                    match r {
+                                        .Some((tc, ts)) => update_call_ic(mut vm, cid, mslot, pc.to_u32(), recv_cid, tc, ts),
+                                        .None => {},
+                                    }
+                                    r
+                                },
+                            }
+                        } else {
+                            Option.None
+                        }
+                    } else {
+                        Option.None
+                    }
+                } else {
+                    match vm_find_class_id(vm, target_cname) {
+                        .Some(tcid) => find_method_in_class(vm, tcid, target_mname, target_proto),
+                        .None => Option.None,
+                    }
+                }
+
+                match resolved {
+                    .Some((rcid, rmslot)) => {
+                        let rmethod = vm.classes[rcid.to_u64()].methods[rmslot.to_u64()]
+                        if (rmethod.access_flags & ACC_NATIVE) != 0u32 || rmethod.code is .None {
+                            vm.frames[fi].pc = pc + width
+                            return StepOutcome.NativeCall {
+                                class_name: target_cname,
+                                method_name: target_mname,
+                                proto: target_proto,
+                                args: args,
+                            }
+                        } else {
+                            // Superinstruction: invoke-virtual + move-result*
+                            let fdst = -1
+                            if base_op == 0x6Eu16 && is_move_res {
+                                vm.superop_hits += 1u64
+                                fdst = ((next_u0 >> 8u16) & 0xFFu16).to_i32()
+                                vm.frames[fi].pc = pc + 4u64
+                            } else {
+                                vm.frames[fi].pc = pc + width
+                            }
+                            push_call_frame(mut vm, rcid, rmslot, args, fdst)?
+                        }
+                    },
+                    .None => {
+                        vm.frames[fi].pc = pc + width
                         return StepOutcome.NativeCall {
                             class_name: target_cname,
                             method_name: target_mname,
                             proto: target_proto,
                             args: args,
                         }
-                    } else {
-                        push_call_frame(mut vm, rcid, rmslot, args)?
-                    }
-                },
-                .None => {
-                    // Delegate unresolved framework/Android JNI method to host bridge
-                    return StepOutcome.NativeCall {
-                        class_name: target_cname,
-                        method_name: target_mname,
-                        proto: target_proto,
-                        args: args,
-                    }
-                },
+                    },
+                }
             }
-        } else if op >= 0x90u16 && op <= 0x9Bu16 { // add/sub/mul/div/rem/and/or/xor/shl/shr/ushr-int
+        } else if op == 0xFAu16 || op == 0xFBu16 { // invoke-polymorphic / range
+            let u2 = insn_at(vm, cid, mslot, pc + 2u64)
+            let args = decode_invoke_args(vm.frames[fi], u0, u2, op == 0xFBu16)
+            vm.frames[fi].pc = pc + width
+            return StepOutcome.NativeCall {
+                class_name: "Ljava/lang/invoke/MethodHandle;",
+                method_name: "invoke",
+                proto: "",
+                args: args,
+            }
+        } else if op == 0xFCu16 || op == 0xFDu16 { // invoke-custom / range
+            let u2 = insn_at(vm, cid, mslot, pc + 2u64)
+            let args = decode_invoke_args(vm.frames[fi], u0, u2, op == 0xFDu16)
+            vm.frames[fi].pc = pc + width
+            return StepOutcome.NativeCall {
+                class_name: "Ljava/lang/invoke/CallSite;",
+                method_name: "invokeCustom",
+                proto: "",
+                args: args,
+            }
+        } else if op == 0x7Bu16 { // neg-int
+            let dst = ((u0 >> 8u16) & 0x0Fu16).to_u64()
+            let src = ((u0 >> 12u16) & 0x0Fu16).to_u64()
+            vm.frames[fi].regs[dst] = Val.Int(i32_neg(val_as_int(vm.frames[fi].regs[src])))
+            vm.frames[fi].pc = pc + width
+        } else if op == 0x7Cu16 { // not-int
+            let dst = ((u0 >> 8u16) & 0x0Fu16).to_u64()
+            let src = ((u0 >> 12u16) & 0x0Fu16).to_u64()
+            vm.frames[fi].regs[dst] = Val.Int(val_as_int(vm.frames[fi].regs[src]) ^ -1)
+            vm.frames[fi].pc = pc + width
+        } else if op == 0x7Du16 { // neg-long
+            let dst = ((u0 >> 8u16) & 0x0Fu16).to_u64()
+            let src = ((u0 >> 12u16) & 0x0Fu16).to_u64()
+            vm.frames[fi].regs[dst] = Val.Long(i64_neg(val_as_long(vm.frames[fi].regs[src])))
+            vm.frames[fi].pc = pc + width
+        } else if op == 0x7Eu16 { // not-long
+            let dst = ((u0 >> 8u16) & 0x0Fu16).to_u64()
+            let src = ((u0 >> 12u16) & 0x0Fu16).to_u64()
+            vm.frames[fi].regs[dst] = Val.Long(val_as_long(vm.frames[fi].regs[src]) ^ -1i64)
+            vm.frames[fi].pc = pc + width
+        } else if op == 0x81u16 { // int-to-long
+            let dst = ((u0 >> 8u16) & 0x0Fu16).to_u64()
+            let src = ((u0 >> 12u16) & 0x0Fu16).to_u64()
+            vm.frames[fi].regs[dst] = Val.Long(val_as_int(vm.frames[fi].regs[src]).to_i64())
+            vm.frames[fi].pc = pc + width
+        } else if op == 0x84u16 { // long-to-int
+            let dst = ((u0 >> 8u16) & 0x0Fu16).to_u64()
+            let src = ((u0 >> 12u16) & 0x0Fu16).to_u64()
+            vm.frames[fi].regs[dst] = Val.Int(val_as_long(vm.frames[fi].regs[src]).to_i32())
+            vm.frames[fi].pc = pc + width
+        } else if op == 0x8Du16 { // int-to-byte
+            let dst = ((u0 >> 8u16) & 0x0Fu16).to_u64()
+            let src = ((u0 >> 12u16) & 0x0Fu16).to_u64()
+            vm.frames[fi].regs[dst] = Val.Int(val_as_int(vm.frames[fi].regs[src]).to_u8().to_i8().to_i32())
+            vm.frames[fi].pc = pc + width
+        } else if op == 0x8Eu16 { // int-to-char
+            let dst = ((u0 >> 8u16) & 0x0Fu16).to_u64()
+            let src = ((u0 >> 12u16) & 0x0Fu16).to_u64()
+            vm.frames[fi].regs[dst] = Val.Int(val_as_int(vm.frames[fi].regs[src]).to_u16().to_i32())
+            vm.frames[fi].pc = pc + width
+        } else if op == 0x8Fu16 { // int-to-short
+            let dst = ((u0 >> 8u16) & 0x0Fu16).to_u64()
+            let src = ((u0 >> 12u16) & 0x0Fu16).to_u64()
+            vm.frames[fi].regs[dst] = Val.Int(val_as_int(vm.frames[fi].regs[src]).to_i16().to_i32())
+            vm.frames[fi].pc = pc + width
+        } else if op >= 0x90u16 && op <= 0x9Au16 { // *-int
             let dst = ((u0 >> 8u16) & 0xFFu16).to_u64()
             let u1 = insn_at(vm, cid, mslot, pc + 1u64)
             let a = val_as_int(vm.frames[fi].regs[(u1 & 0xFFu16).to_u64()])
             let b = val_as_int(vm.frames[fi].regs[((u1 >> 8u16) & 0xFFu16).to_u64()])
-            let res = match op {
-                0x90u16 => a + b,
-                0x91u16 => a - b,
-                0x92u16 => a * b,
-                0x93u16 => a / b,
-                0x94u16 => a % b,
-                0x95u16 => a & b,
-                0x96u16 => a | b,
-                0x97u16 => a ^ b,
-                0x98u16 => a << (b & 31),
-                0x99u16 => a >> (b & 31),
-                _ => (a.to_u32() >> (b & 31).to_u32()).to_i32(),
+            if (op == 0x93u16 || op == 0x94u16) && b == 0 {
+                match throw_builtin(mut vm, "Ljava/lang/ArithmeticException;") {
+                    .Some(u) => return StepOutcome.Thrown(u),
+                    .None => {},
+                }
+            } else {
+                let res = match op {
+                    0x90u16 => i32_add(a, b),
+                    0x91u16 => i32_sub(a, b),
+                    0x92u16 => i32_mul(a, b),
+                    0x93u16 => if a == i32_min_val() && b == -1 { i32_min_val() } else { a / b },
+                    0x94u16 => if a == i32_min_val() && b == -1 { 0 } else { a % b },
+                    0x95u16 => a & b,
+                    0x96u16 => a | b,
+                    0x97u16 => a ^ b,
+                    0x98u16 => i32_shl(a, b),
+                    0x99u16 => i32_shr(a, b),
+                    _ => i32_ushr(a, b),
+                }
+                vm.frames[fi].regs[dst] = Val.Int(res)
+                vm.frames[fi].pc = pc + width
             }
-            vm.frames[fi].regs[dst] = Val.Int(res)
-            vm.frames[fi].pc = pc + width
+        } else if op >= 0x9Bu16 && op <= 0xA5u16 { // *-long
+            let dst = ((u0 >> 8u16) & 0xFFu16).to_u64()
+            let u1 = insn_at(vm, cid, mslot, pc + 1u64)
+            let a = val_as_long(vm.frames[fi].regs[(u1 & 0xFFu16).to_u64()])
+            let rb_val = vm.frames[fi].regs[((u1 >> 8u16) & 0xFFu16).to_u64()]
+            let b = val_as_long(rb_val)
+            let b32 = val_as_int(rb_val)
+            if (op == 0x9Eu16 || op == 0x9Fu16) && b == 0i64 {
+                match throw_builtin(mut vm, "Ljava/lang/ArithmeticException;") {
+                    .Some(u) => return StepOutcome.Thrown(u),
+                    .None => {},
+                }
+            } else {
+                let res = match op {
+                    0x9Bu16 => i64_add(a, b),
+                    0x9Cu16 => i64_sub(a, b),
+                    0x9Du16 => i64_mul(a, b),
+                    0x9Eu16 => if a == i64_min_val() && b == -1i64 { i64_min_val() } else { a / b },
+                    0x9Fu16 => if a == i64_min_val() && b == -1i64 { 0i64 } else { a % b },
+                    0xA0u16 => a & b,
+                    0xA1u16 => a | b,
+                    0xA2u16 => a ^ b,
+                    0xA3u16 => i64_shl(a, b32),
+                    0xA4u16 => i64_shr(a, b32),
+                    _ => i64_ushr(a, b32),
+                }
+                vm.frames[fi].regs[dst] = Val.Long(res)
+                vm.frames[fi].pc = pc + width
+            }
         } else if op >= 0xB0u16 && op <= 0xBAu16 { // *-int/2addr
             let dst = ((u0 >> 8u16) & 0x0Fu16).to_u64()
             let src = ((u0 >> 12u16) & 0x0Fu16).to_u64()
             let a = val_as_int(vm.frames[fi].regs[dst])
             let b = val_as_int(vm.frames[fi].regs[src])
-            let res = match op {
-                0xB0u16 => a + b,
-                0xB1u16 => a - b,
-                0xB2u16 => a * b,
-                0xB3u16 => a / b,
-                0xB4u16 => a % b,
-                0xB5u16 => a & b,
-                0xB6u16 => a | b,
-                0xB7u16 => a ^ b,
-                0xB8u16 => a << (b & 31),
-                0xB9u16 => a >> (b & 31),
-                _ => (a.to_u32() >> (b & 31).to_u32()).to_i32(),
+            if (op == 0xB3u16 || op == 0xB4u16) && b == 0 {
+                match throw_builtin(mut vm, "Ljava/lang/ArithmeticException;") {
+                    .Some(u) => return StepOutcome.Thrown(u),
+                    .None => {},
+                }
+            } else {
+                let res = match op {
+                    0xB0u16 => i32_add(a, b),
+                    0xB1u16 => i32_sub(a, b),
+                    0xB2u16 => i32_mul(a, b),
+                    0xB3u16 => if a == i32_min_val() && b == -1 { i32_min_val() } else { a / b },
+                    0xB4u16 => if a == i32_min_val() && b == -1 { 0 } else { a % b },
+                    0xB5u16 => a & b,
+                    0xB6u16 => a | b,
+                    0xB7u16 => a ^ b,
+                    0xB8u16 => i32_shl(a, b),
+                    0xB9u16 => i32_shr(a, b),
+                    _ => i32_ushr(a, b),
+                }
+                vm.frames[fi].regs[dst] = Val.Int(res)
+                vm.frames[fi].pc = pc + width
             }
-            vm.frames[fi].regs[dst] = Val.Int(res)
-            vm.frames[fi].pc = pc + width
+        } else if op >= 0xBBu16 && op <= 0xC5u16 { // *-long/2addr
+            let dst = ((u0 >> 8u16) & 0x0Fu16).to_u64()
+            let src = ((u0 >> 12u16) & 0x0Fu16).to_u64()
+            let a = val_as_long(vm.frames[fi].regs[dst])
+            let b = val_as_long(vm.frames[fi].regs[src])
+            let b32 = val_as_int(vm.frames[fi].regs[src])
+            if (op == 0xBEu16 || op == 0xBFu16) && b == 0i64 {
+                match throw_builtin(mut vm, "Ljava/lang/ArithmeticException;") {
+                    .Some(u) => return StepOutcome.Thrown(u),
+                    .None => {},
+                }
+            } else {
+                let res = match op {
+                    0xBBu16 => i64_add(a, b),
+                    0xBCu16 => i64_sub(a, b),
+                    0xBDu16 => i64_mul(a, b),
+                    0xBEu16 => if a == i64_min_val() && b == -1i64 { i64_min_val() } else { a / b },
+                    0xBFu16 => if a == i64_min_val() && b == -1i64 { 0i64 } else { a % b },
+                    0xC0u16 => a & b,
+                    0xC1u16 => a | b,
+                    0xC2u16 => a ^ b,
+                    0xC3u16 => i64_shl(a, b32),
+                    0xC4u16 => i64_shr(a, b32),
+                    _ => i64_ushr(a, b32),
+                }
+                vm.frames[fi].regs[dst] = Val.Long(res)
+                vm.frames[fi].pc = pc + width
+            }
         } else if op >= 0xD0u16 && op <= 0xD7u16 { // *-int/lit16
             let dst = ((u0 >> 8u16) & 0x0Fu16).to_u64()
             let src = ((u0 >> 12u16) & 0x0Fu16).to_u64()
             let a = val_as_int(vm.frames[fi].regs[src])
             let b = insn_at(vm, cid, mslot, pc + 1u64).to_i16().to_i32()
-            let res = match op {
-                0xD0u16 => a + b,
-                0xD1u16 => b - a,
-                0xD2u16 => a * b,
-                0xD3u16 => a / b,
-                0xD4u16 => a % b,
-                0xD5u16 => a & b,
-                0xD6u16 => a | b,
-                _ => a ^ b,
+            if (op == 0xD3u16 || op == 0xD4u16) && b == 0 {
+                match throw_builtin(mut vm, "Ljava/lang/ArithmeticException;") {
+                    .Some(u) => return StepOutcome.Thrown(u),
+                    .None => {},
+                }
+            } else {
+                let res = match op {
+                    0xD0u16 => i32_add(a, b),
+                    0xD1u16 => i32_sub(b, a),
+                    0xD2u16 => i32_mul(a, b),
+                    0xD3u16 => if a == i32_min_val() && b == -1 { i32_min_val() } else { a / b },
+                    0xD4u16 => if a == i32_min_val() && b == -1 { 0 } else { a % b },
+                    0xD5u16 => a & b,
+                    0xD6u16 => a | b,
+                    _ => a ^ b,
+                }
+                vm.frames[fi].regs[dst] = Val.Int(res)
+                vm.frames[fi].pc = pc + width
             }
-            vm.frames[fi].regs[dst] = Val.Int(res)
-            vm.frames[fi].pc = pc + width
-        } else if op >= 0xD8u16 && op <= 0xE2u16 { // *-int/lit8
+        } else if op >= 0xD8u16 && op <= 0xE2u16 { // *-int/lit8 (+ superinstruction: add-int/lit8 + goto)
             let dst = ((u0 >> 8u16) & 0xFFu16).to_u64()
             let u1 = insn_at(vm, cid, mslot, pc + 1u64)
             let a = val_as_int(vm.frames[fi].regs[(u1 & 0xFFu16).to_u64()])
             let b = (u1 >> 8u16).to_u8().to_i8().to_i32()
-            let res = match op {
-                0xD8u16 => a + b,
-                0xD9u16 => b - a,
-                0xDAu16 => a * b,
-                0xDBu16 => a / b,
-                0xDCu16 => a % b,
-                0xDDu16 => a & b,
-                0xDEu16 => a | b,
-                0xDFu16 => a ^ b,
-                0xE0u16 => a << (b & 31),
-                0xE1u16 => a >> (b & 31),
-                _ => (a.to_u32() >> (b & 31).to_u32()).to_i32(),
+            if (op == 0xDBu16 || op == 0xDCu16) && b == 0 {
+                match throw_builtin(mut vm, "Ljava/lang/ArithmeticException;") {
+                    .Some(u) => return StepOutcome.Thrown(u),
+                    .None => {},
+                }
+            } else {
+                let res = match op {
+                    0xD8u16 => i32_add(a, b),
+                    0xD9u16 => i32_sub(b, a),
+                    0xDAu16 => i32_mul(a, b),
+                    0xDBu16 => if a == i32_min_val() && b == -1 { i32_min_val() } else { a / b },
+                    0xDCu16 => if a == i32_min_val() && b == -1 { 0 } else { a % b },
+                    0xDDu16 => a & b,
+                    0xDEu16 => a | b,
+                    0xDFu16 => a ^ b,
+                    0xE0u16 => i32_shl(a, b),
+                    0xE1u16 => i32_shr(a, b),
+                    _ => i32_ushr(a, b),
+                }
+                vm.frames[fi].regs[dst] = Val.Int(res)
+                let next_u0 = insn_at(vm, cid, mslot, pc + 2u64)
+                let next_op = next_u0 & 0x00FFu16
+                if op == 0xD8u16 && next_op == 0x28u16 {
+                    vm.superop_hits += 1u64
+                    let off = (next_u0 >> 8u16).to_u8().to_i8().to_i64()
+                    vm.frames[fi].pc = ((pc + 2u64).to_i64() + off).to_u64()
+                } else if op == 0xD8u16 && next_op == 0x29u16 {
+                    vm.superop_hits += 1u64
+                    let off = insn_at(vm, cid, mslot, pc + 3u64).to_i16().to_i64()
+                    vm.frames[fi].pc = ((pc + 2u64).to_i64() + off).to_u64()
+                } else {
+                    vm.frames[fi].pc = pc + width
+                }
             }
-            vm.frames[fi].regs[dst] = Val.Int(res)
-            vm.frames[fi].pc = pc + width
-        } else if op == 0x7Bu16 { // neg-int
-            let dst = ((u0 >> 8u16) & 0x0Fu16).to_u64()
-            let src = ((u0 >> 12u16) & 0x0Fu16).to_u64()
-            vm.frames[fi].regs[dst] = Val.Int(-val_as_int(vm.frames[fi].regs[src]))
-            vm.frames[fi].pc = pc + width
         } else {
-            // Advance safely over unimplemented hint/meta opcodes in Phase 1
             vm.frames[fi].pc = pc + width
         }
     }
@@ -862,13 +1895,32 @@ pub fn vm_step(mut vm: Vm) -> StepOutcome fails { VmError } {
 }
 
 pub fn vm_checkpoint_create(mut vm: Vm, label: str) -> u32 {
-    heap_checkpoint_create(mut vm.heap, label, vm.scheduler.clock.uptime_ns, vm.scheduler.clock.wall_ns)
+    let cp_id = heap_checkpoint_create(mut vm.heap, label, vm.scheduler.clock.uptime_ns, vm.scheduler.clock.wall_ns)
+    let cl_copy: Vec<u8> = Vec.with_capacity(vm.clinit_done.len())
+    let i: u64 = 0u64
+    while i < vm.clinit_done.len() {
+        cl_copy.push(vm.clinit_done[i])
+        i += 1u64
+    }
+    vm.clinit_snapshots.push(cl_copy)
+    cp_id
 }
 
 pub fn vm_checkpoint_rewind(mut vm: Vm, cp_id: u32) fails { VmError } {
     match heap_checkpoint_rewind(mut vm.heap, cp_id) {
         .Some((uptime, wall)) => {
             sched_restore_clock(mut vm.scheduler, uptime, wall)
+            let tidx = cp_id.to_u64()
+            if tidx < vm.clinit_snapshots.len() {
+                let i: u64 = 0u64
+                while i < vm.clinit_snapshots[tidx].len() && i < vm.clinit_done.len() {
+                    vm.clinit_done[i] = vm.clinit_snapshots[tidx][i]
+                    i += 1u64
+                }
+                while vm.clinit_snapshots.len() > tidx + 1u64 {
+                    try { let _ = vm.clinit_snapshots.pop()? } catch { std.NotFound => {} }
+                }
+            }
         },
         .None => fail VmError.NoSuchCheckpoint,
     }
@@ -892,6 +1944,12 @@ pub fn vm_collect_garbage(mut vm: Vm, extra_roots: [u32]) -> u64 {
             r += 1u64
         }
         f += 1u64
+    }
+    i = 0u64
+    while i < vm.class_objects.len() {
+        let (_cid, oref) = vm.class_objects[i]
+        roots.push(oref)
+        i += 1u64
     }
     gc_collect(mut vm.heap, roots, vm.ref_masks_cache)
 }

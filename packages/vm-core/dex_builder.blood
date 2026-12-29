@@ -35,6 +35,7 @@ pub struct BuildClass {
     pub class_idx: u32,
     pub access_flags: u32,
     pub superclass_idx: u32,
+    pub interfaces: Vec<u32>,
     pub static_fields: Vec<BuildEncodedField>,
     pub instance_fields: Vec<BuildEncodedField>,
     pub direct_methods: Vec<BuildEncodedMethod>,
@@ -354,10 +355,23 @@ pub fn db_build(b: DexBuilder) -> Vec<u8> {
             j += 1u64
         }
 
+        let ifaces_off: u32 = 0u32
+        if cls.interfaces.len() > 0u64 {
+            pad4(mut out)
+            ifaces_off = out.len().to_u32()
+            out.push_u32_le(cls.interfaces.len().to_u32())
+            j = 0u64
+            while j < cls.interfaces.len() {
+                out.push_u16_le(cls.interfaces[j].to_u16())
+                j += 1u64
+            }
+        }
+
         let coff = class_defs_off.to_u64() + i * 32u64
         patch_u32_le(mut out, coff, cls.class_idx)
         patch_u32_le(mut out, coff + 4u64, cls.access_flags)
         patch_u32_le(mut out, coff + 8u64, cls.superclass_idx)
+        patch_u32_le(mut out, coff + 12u64, ifaces_off)
         patch_u32_le(mut out, coff + 24u64, cdata_off)
         i += 1u64
     }

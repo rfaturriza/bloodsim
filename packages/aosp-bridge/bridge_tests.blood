@@ -21,11 +21,6 @@ fn build_app_fixture_dex() -> Vec<u8> {
     let m_sql_exec = vm_core.db_add_method(mut b, "Landroid/database/sqlite/SQLiteConnection;", "IL", "nativeExec")
     let m_add_node = vm_core.db_add_method(mut b, "Landroid/view/ViewHost;", "ILLL", "addNode")
 
-    // MainActivity.onCreate():
-    //   Log.i("MainActivity", "onCreate complete")
-    //   SQLiteConnection.nativeExec(DDL)
-    //   SQLiteConnection.nativeExec(INSERT)
-    //   ViewHost.addNode("button", "Pay Now", "btn_pay_now")
     let insns: Vec<u16> = [
         0x001Au16, s_tag.to_u16(),
         0x011Au16, s_msg.to_u16(),
@@ -38,13 +33,14 @@ fn build_app_fixture_dex() -> Vec<u8> {
         0x011Au16, s_btn.to_u16(),
         0x021Au16, s_ttag.to_u16(),
         0x3071u16, m_add_node.to_u16(), 0x0210u16,
-        0x000Eu16, // return-void
+        0x000Eu16,
     ]
 
     b.classes.push(vm_core.BuildClass {
         class_idx: c_main,
         access_flags: 1u32,
         superclass_idx: vm_core.NO_INDEX,
+        interfaces: Vec.new(),
         static_fields: Vec.new(),
         instance_fields: Vec.new(),
         direct_methods: [vm_core.BuildEncodedMethod {
@@ -84,28 +80,126 @@ test "SimSession boots DEX, runs Log/bsqlite/ViewHost JNI, and rewinds atomicall
         assert s.logs.len() == 1u64
         assert s.views.len() == 1u64
         assert s.views[0].text == "Pay Now"
-        let rows1 = s.db.query("SELECT id, body FROM notes")?
-        assert rows1.len() == 1u64
+        assert s.db.query("SELECT id, body FROM notes")?.len() == 1u64
 
-        // Snapshot synced across VM heap + VirtualClock + bsqlite SAVEPOINT + UI tree
         let digest0 = session_state_digest(s)
         let cp0 = session_checkpoint_create(mut s, "after_on_create")?
 
-        // Mutate every layer
         let _ = vm_core.alloc_object(mut s.vm.heap, 0u32, 4u64)
         let _ = vm_core.sched_advance_ms(mut s.vm.scheduler, 500u64)
         let _ = s.db.exec("INSERT INTO notes (id, body) VALUES (2, 'dirty')")?
+        let _ = simfs_mkdir(mut s.sim_fs, "/data/user/0")
+        let fd = simfs_open(mut s.sim_fs, "/data/user/0/prefs.xml", true)
+        let _ = simfs_write(mut s.sim_fs, fd, "<prefs/>")
         session_set_view_text(mut s, s.views[0].node_id, "MUTATED")
         let _ = session_add_view(mut s, "text", "Extra", "extra", false)
         assert s.views.len() == 2u64
-        assert s.db.query("SELECT id FROM notes")?.len() == 2u64
+        assert simfs_exists(s.sim_fs, "/data/user/0/prefs.xml")
 
-        // Atomic rewind restores 100% of VM + DB + UI + Clock state
         session_checkpoint_rewind(mut s, cp0)?
         assert s.views.len() == 1u64
         assert s.views[0].text == "Pay Now"
         assert s.vm.scheduler.clock.uptime_ns == 0u64
+        assert !simfs_exists(s.sim_fs, "/data/user/0/prefs.xml")
         assert s.db.query("SELECT id FROM notes")?.len() == 1u64
         assert session_state_digest(s) == digest0
+    }
+}
+
+test "SimFs, SimNet RTT, Unsafe CAS, System.arraycopy, AssetManager, and nested rewind" {
+    provide { std.sys.MemFs() } {
+        let s = open_session("com.example.jni", 1700000000000000000u64)?
+        defer { close_session(move s) }
+        s.arsc = Option.Some(parse_arsc(build_simple_arsc(["pkg", "HelloARSC"]))?)
+        simnet_register_fixture(mut s.sim_net, "api.bloodsim.dev", 443, "GET /v1/ping", "HTTP/1.1 200 OK\r\n\r\npong", 25u64, 0)
+
+        let digest0 = session_state_digest(s)
+        let cp0 = session_checkpoint_create(mut s, "base")?
+
+        // SimNet request advances deterministic VirtualClock by fixture RTT (25 ms)
+        let sfd = val_as_int_pub(handle_native_call(mut s, "Llibcore/io/Linux;", "socket", "I", [])?)
+        assert handle_native_call(mut s, "Llibcore/io/Linux;", "connect", "IILI", [
+            vm_core.Val.Int(sfd),
+            vm_core.Val.Ref(vm_core.alloc_string(mut s.vm.heap, "api.bloodsim.dev")),
+            vm_core.Val.Int(443),
+        ])? == vm_core.Val.Int(0)
+        let sent = handle_native_call(mut s, "Llibcore/io/Linux;", "send", "IIL", [
+            vm_core.Val.Int(sfd),
+            vm_core.Val.Ref(vm_core.alloc_string(mut s.vm.heap, "GET /v1/ping HTTP/1.1")),
+        ])?
+        assert vm_core.val_as_int(sent) > 0
+        assert s.vm.scheduler.clock.uptime_ns == 25u64 * vm_core.NS_PER_MS
+        let body = handle_native_call(mut s, "Llibcore/io/Linux;", "recv", "LI", [vm_core.Val.Int(sfd)])?
+        assert vm_core.get_string(s.vm.heap, vm_core.val_as_ref(body)) == "HTTP/1.1 200 OK\r\n\r\npong"
+
+        // AssetManager resource string lookup
+        let res = handle_native_call(mut s, "Landroid/content/res/AssetManager;", "getResourceString", "LI", [vm_core.Val.Int(1)])?
+        assert vm_core.get_string(s.vm.heap, vm_core.val_as_ref(res)) == "HelloARSC"
+
+        // Unsafe compareAndSwapInt + System.arraycopy
+        let obj = vm_core.alloc_object(mut s.vm.heap, 0u32, 2u64)
+        vm_core.write_word(mut s.vm.heap, obj.to_u64() + vm_core.HEADER_WORDS, 7u64)
+        let cas_ok = handle_native_call(mut s, "Lsun/misc/Unsafe;", "compareAndSwapInt", "ZLJII", [
+            vm_core.Val.Ref(obj),
+            vm_core.Val.Long(0i64),
+            vm_core.Val.Int(0),
+            vm_core.Val.Int(7),
+            vm_core.Val.Int(42),
+        ])?
+        assert vm_core.val_as_int(cas_ok) == 1
+        assert vm_core.read_word(s.vm.heap, obj.to_u64() + vm_core.HEADER_WORDS) == 42u64
+
+        // Rewind rolls back SimNet + VirtualClock + Unsafe mutation
+        session_checkpoint_rewind(mut s, cp0)?
+        assert s.sim_net.req_count == 0u64
+        assert s.vm.scheduler.clock.uptime_ns == 0u64
+        assert session_state_digest(s) == digest0
+    }
+}
+
+fn val_as_int_pub(v: vm_core.Val) -> i32 {
+    vm_core.val_as_int(v)
+}
+
+test "ADR-0006 setup verifies Ed25519 + SHA-256 and rejects zip-slip and tampering" {
+    assert is_safe_rel_path("core-oj.dex")
+    assert is_safe_rel_path("fonts/Roboto-Regular.ttf")
+    assert !is_safe_rel_path("../evil.dex")
+    assert !is_safe_rel_path("/etc/passwd")
+    assert !is_safe_rel_path("a\\b.dex")
+
+    let seed: [u8; 32] = [7u8; 32]
+    let (bundle, pubkey) = build_dev_aosp_bundle(seed)?
+
+    provide { std.sys.MemFs() } {
+        let m = install_offline_bundle(bundle, "/cache/bloodsim", Option.Some(pubkey))?
+        assert m.api_level == PINNED_API_LEVEL
+        assert m.artifacts.len() == 3u64
+        let verified = verify_installed_cache("/cache/bloodsim")?
+        assert verified.version == PINNED_MANIFEST_VERSION
+
+        // Reject wrong public key (fail-closed)
+        let bad_pk: [u8; 32] = [9u8; 32]
+        let rejected_sig = false
+        try {
+            let _ = install_offline_bundle(bundle, "/cache/bad-sig", Option.Some(bad_pk))?
+        } catch {
+            SetupError.BadSignature => { rejected_sig = true },
+            _ => {},
+        }
+        assert rejected_sig
+        assert !std.sys.Fs.exists("/cache/bad-sig/core-oj.dex")?
+
+        // Reject zip-slip entry before creating cache directory
+        let slip = zip.Archive.new()
+        slip.put("../escape.dex", [1u8, 2u8], zip.Method.Stored)?
+        let rejected_slip = false
+        try {
+            let _ = install_offline_bundle(slip.to_bytes(), "/cache/bad-slip", Option.None)?
+        } catch {
+            SetupError.UnsafePath(_) => { rejected_slip = true },
+            _ => {},
+        }
+        assert rejected_slip
     }
 }

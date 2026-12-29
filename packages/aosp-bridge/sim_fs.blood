@@ -1,0 +1,355 @@
+// Snapshotable in-memory virtual filesystem (`SimFs`) backing `libcore.io.Linux`.
+// Pure Blood, zero std.Unsafe, deterministic CoW checkpoint/rewind aligned with Mode A.
+namespace aosp_bridge
+
+pub struct SimFsFile {
+    pub path: str,
+    pub data: Vec<u8>,
+    pub exists: bool,
+}
+
+pub struct SimFsFd {
+    pub fd: i32,
+    pub path: str,
+    pub offset: u64,
+    pub open: bool,
+}
+
+pub struct SimFsSnapshot {
+    pub cp_id: u32,
+    pub dirs: Vec<str>,
+    pub files: Vec<SimFsFile>,
+    pub fds: Vec<SimFsFd>,
+    pub next_fd: i32,
+}
+
+pub struct SimFs {
+    pub dirs: Vec<str>,
+    pub files: Vec<SimFsFile>,
+    pub fds: Vec<SimFsFd>,
+    pub next_fd: i32,
+    pub snapshots: Vec<SimFsSnapshot>,
+}
+
+pub fn new_sim_fs() -> SimFs {
+    let dirs: Vec<str> = Vec.new()
+    dirs.push("/")
+    dirs.push("/data")
+    dirs.push("/tmp")
+    SimFs {
+        dirs: dirs,
+        files: Vec.new(),
+        fds: Vec.new(),
+        next_fd: 10,
+        snapshots: Vec.new(),
+    }
+}
+
+fn normalize_sim_path(raw: str) -> str {
+    if raw.len() == 0u64 {
+        return "/"
+    }
+    let out = std.bytes.Bytes.new()
+    if raw.byte(0u64) != 47u8 { // '/'
+        out.push_byte(47u8)
+    }
+    let i: u64 = 0u64
+    let prev_slash = false
+    while i < raw.len() {
+        let ch = raw.byte(i)
+        if ch == 92u8 { // '\' -> '/'
+            ch = 47u8
+        }
+        if ch == 47u8 {
+            if !prev_slash {
+                out.push_byte(ch)
+                prev_slash = true
+            }
+        } else {
+            out.push_byte(ch)
+            prev_slash = false
+        }
+        i += 1u64
+    }
+    let s = out.into_str_lossy()
+    // Strip trailing slash unless root
+    if s.len() > 1u64 && s.byte(s.len() - 1u64) == 47u8 {
+        let trimmed: Vec<u8> = Vec.with_capacity(s.len() - 1u64)
+        let k: u64 = 0u64
+        while k < s.len() - 1u64 {
+            trimmed.push(s.byte(k))
+            k += 1u64
+        }
+        return std.text.from_utf8_lossy(trimmed)
+    }
+    s
+}
+
+fn simfs_find_file(fs: SimFs, path: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < fs.files.len() {
+        if fs.files[i].exists && fs.files[i].path == path {
+            return Option.Some(i)
+        }
+        i += 1u64
+    }
+    Option.None
+}
+
+fn simfs_has_dir(fs: SimFs, path: str) -> bool {
+    let i: u64 = 0u64
+    while i < fs.dirs.len() {
+        if fs.dirs[i] == path {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+pub fn simfs_mkdir(mut fs: SimFs, raw_path: str) -> i32 {
+    let p = normalize_sim_path(raw_path)
+    if simfs_has_dir(fs, p) {
+        return 0
+    }
+    fs.dirs.push(p)
+    0
+}
+
+pub fn simfs_exists(fs: SimFs, raw_path: str) -> bool {
+    let p = normalize_sim_path(raw_path)
+    if simfs_has_dir(fs, p) {
+        return true
+    }
+    simfs_find_file(fs, p) is .Some(_)
+}
+
+pub fn simfs_stat_size(fs: SimFs, raw_path: str) -> i64 {
+    let p = normalize_sim_path(raw_path)
+    match simfs_find_file(fs, p) {
+        .Some(idx) => fs.files[idx].data.len().to_i64(),
+        .None => -1i64,
+    }
+}
+
+pub fn simfs_open(mut fs: SimFs, raw_path: str, create: bool) -> i32 {
+    let p = normalize_sim_path(raw_path)
+    let found = simfs_find_file(fs, p)
+    match found {
+        .Some(_idx) => {},
+        .None => {
+            if !create {
+                return -2 // ENOENT
+            }
+            fs.files.push(SimFsFile {
+                path: p.clone(),
+                data: Vec.new(),
+                exists: true,
+            })
+        },
+    }
+    let fd = fs.next_fd
+    fs.next_fd += 1
+    fs.fds.push(SimFsFd {
+        fd: fd,
+        path: p,
+        offset: 0u64,
+        open: true,
+    })
+    fd
+}
+
+pub fn simfs_write(mut fs: SimFs, fd: i32, payload: str) -> i32 {
+    let fidx: Option<u64> = Option.None
+    let i: u64 = 0u64
+    while i < fs.fds.len() {
+        if fs.fds[i].open && fs.fds[i].fd == fd {
+            fidx = Option.Some(i)
+        }
+        i += 1u64
+    }
+    let slot = match fidx {
+        .Some(s) => s,
+        .None => return -9, // EBADF
+    }
+    let path = fs.fds[slot].path.clone()
+    let off = fs.fds[slot].offset
+    let file_idx = match simfs_find_file(fs, path) {
+        .Some(idx) => idx,
+        .None => return -2,
+    }
+    let b = std.bytes.of_str(payload)
+    let k: u64 = 0u64
+    while k < b.len() {
+        let pos = off + k
+        if pos < fs.files[file_idx].data.len() {
+            fs.files[file_idx].data[pos] = b[k]
+        } else {
+            fs.files[file_idx].data.push(b[k])
+        }
+        k += 1u64
+    }
+    fs.fds[slot].offset = off + b.len()
+    b.len().to_i32()
+}
+
+pub fn simfs_read(mut fs: SimFs, fd: i32, max_bytes: u64) -> str {
+    let fidx: Option<u64> = Option.None
+    let i: u64 = 0u64
+    while i < fs.fds.len() {
+        if fs.fds[i].open && fs.fds[i].fd == fd {
+            fidx = Option.Some(i)
+        }
+        i += 1u64
+    }
+    let slot = match fidx {
+        .Some(s) => s,
+        .None => return "",
+    }
+    let path = fs.fds[slot].path.clone()
+    let off = fs.fds[slot].offset
+    let file_idx = match simfs_find_file(fs, path) {
+        .Some(idx) => idx,
+        .None => return "",
+    }
+    let total = fs.files[file_idx].data.len()
+    if off >= total {
+        return ""
+    }
+    let end = off + max_bytes
+    if end > total {
+        end = total
+    }
+    let out: Vec<u8> = Vec.with_capacity(end - off)
+    let k = off
+    while k < end {
+        out.push(fs.files[file_idx].data[k])
+        k += 1u64
+    }
+    fs.fds[slot].offset = end
+    std.text.from_utf8_lossy(out)
+}
+
+pub fn simfs_close(mut fs: SimFs, fd: i32) -> i32 {
+    let i: u64 = 0u64
+    while i < fs.fds.len() {
+        if fs.fds[i].open && fs.fds[i].fd == fd {
+            fs.fds[i].open = false
+            return 0
+        }
+        i += 1u64
+    }
+    -9
+}
+
+pub fn simfs_unlink(mut fs: SimFs, raw_path: str) -> i32 {
+    let p = normalize_sim_path(raw_path)
+    match simfs_find_file(fs, p) {
+        .Some(idx) => {
+            fs.files[idx].exists = false
+            0
+        },
+        .None => -2,
+    }
+}
+
+fn clone_simfs_files(src: [SimFsFile]) -> Vec<SimFsFile> {
+    let out: Vec<SimFsFile> = Vec.with_capacity(src.len())
+    let i: u64 = 0u64
+    while i < src.len() {
+        let dcopy: Vec<u8> = Vec.with_capacity(src[i].data.len())
+        let k: u64 = 0u64
+        while k < src[i].data.len() {
+            dcopy.push(src[i].data[k])
+            k += 1u64
+        }
+        out.push(SimFsFile {
+            path: src[i].path.clone(),
+            data: dcopy,
+            exists: src[i].exists,
+        })
+        i += 1u64
+    }
+    out
+}
+
+fn clone_simfs_fds(src: [SimFsFd]) -> Vec<SimFsFd> {
+    let out: Vec<SimFsFd> = Vec.with_capacity(src.len())
+    let i: u64 = 0u64
+    while i < src.len() {
+        out.push(SimFsFd {
+            fd: src[i].fd,
+            path: src[i].path.clone(),
+            offset: src[i].offset,
+            open: src[i].open,
+        })
+        i += 1u64
+    }
+    out
+}
+
+fn clone_simfs_dirs(src: [str]) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(src.len())
+    let i: u64 = 0u64
+    while i < src.len() {
+        out.push(src[i].clone())
+        i += 1u64
+    }
+    out
+}
+
+pub fn simfs_checkpoint(mut fs: SimFs, cp_id: u32) {
+    let dirs = clone_simfs_dirs(fs.dirs)
+    let files = clone_simfs_files(fs.files)
+    let fds = clone_simfs_fds(fs.fds)
+    fs.snapshots.push(SimFsSnapshot {
+        cp_id: cp_id,
+        dirs: dirs,
+        files: files,
+        fds: fds,
+        next_fd: fs.next_fd,
+    })
+}
+
+pub fn simfs_rewind(mut fs: SimFs, cp_id: u32) {
+    let i: u64 = 0u64
+    while i < fs.snapshots.len() {
+        if fs.snapshots[i].cp_id == cp_id {
+            fs.dirs = clone_simfs_dirs(fs.snapshots[i].dirs)
+            fs.files = clone_simfs_files(fs.snapshots[i].files)
+            fs.fds = clone_simfs_fds(fs.snapshots[i].fds)
+            fs.next_fd = fs.snapshots[i].next_fd
+            while fs.snapshots.len() > i + 1u64 {
+                try { let _ = fs.snapshots.pop()? } catch { std.NotFound => {} }
+            }
+            return
+        }
+        i += 1u64
+    }
+}
+
+@overflow(wrap)
+pub fn simfs_digest(fs: SimFs) -> u64 {
+    let hash: u64 = 14695981039346656037u64
+    let prime: u64 = 1099511628211u64
+    hash = (hash ^ fs.dirs.len()) * prime
+    hash = (hash ^ fs.next_fd.to_u64()) * prime
+    let i: u64 = 0u64
+    while i < fs.files.len() {
+        if fs.files[i].exists {
+            let p = fs.files[i].path
+            let k: u64 = 0u64
+            while k < p.len() {
+                hash = (hash ^ p.byte(k).to_u64()) * prime
+                k += 1u64
+            }
+            k = 0u64
+            while k < fs.files[i].data.len() {
+                hash = (hash ^ fs.files[i].data[k].to_u64()) * prime
+                k += 1u64
+            }
+        }
+        i += 1u64
+    }
+    hash
+}

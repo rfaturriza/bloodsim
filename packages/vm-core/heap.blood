@@ -506,8 +506,30 @@ pub fn heap_checkpoint_rewind(mut h: ManagedHeap, cp_id: u32) -> Option<(u64, u6
 
     let uptime = h.snapshots[target_idx].uptime_ns
     let wall = h.snapshots[target_idx].wall_ns
+    while h.snapshots.len() > target_idx + 1u64 {
+        try { let _ = h.snapshots.pop()? } catch { std.NotFound => {} }
+    }
     h.active_cp_id = Option.Some(cp_id)
     Option.Some((uptime, wall))
+}
+
+pub fn heap_full_clone_words(h: ManagedHeap) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(h.words.len())
+    let i: u64 = 0u64
+    while i < h.words.len() {
+        out.push(h.words[i])
+        i += 1u64
+    }
+    out
+}
+
+pub fn heap_restore_full_words(mut h: ManagedHeap, copy: [u64]) {
+    h.words.clear()
+    let i: u64 = 0u64
+    while i < copy.len() {
+        h.words.push(copy[i])
+        i += 1u64
+    }
 }
 
 @overflow(wrap)
