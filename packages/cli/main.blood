@@ -596,9 +596,9 @@ fn load_apk_native_into_session(
     mut s: aosp_bridge.SimSession,
     raw_bytes: [u8],
     run_entry: bool,
-) -> (u64, u64, i32, i64, u64, bool) needs { ffi_external.PosixExec, ffi_external.WinExec, ffi_external.DarwinJit, ffi_external.CApiDynLib } fails { vm_core.ApkError, elf_abi.ElfLoadError } {
+) -> (u64, u64, i32, i64, u64, bool, u64) needs { ffi_external.PosixExec, ffi_external.WinExec, ffi_external.DarwinJit, ffi_external.CApiDynLib } fails { vm_core.ApkError, elf_abi.ElfLoadError } {
     if std.os.target() is .Windows {
-        return (0u64, 0u64, 0, 0i64, 0u64, false)
+        return (0u64, 0u64, 0, 0i64, 0u64, false, 0u64)
     }
     let host_abi = elf_abi.host_expected_android_abi()
     let prefix = "lib/${host_abi}/"
@@ -619,7 +619,7 @@ fn load_apk_native_into_session(
         i += 1u64
     }
     if matched.len() == 0u64 {
-        return (0u64, 0u64, 0, 0i64, 0u64, false)
+        return (0u64, 0u64, 0, 0i64, 0u64, false, 0u64)
     }
 
     let reg = elf_abi.elf_registry_new()?
@@ -686,12 +686,18 @@ fn load_apk_native_into_session(
             .None => {},
         }
     }
+    let reg_nat_total: u64 = 0u64
+    let lk: u64 = 0u64
+    while lk < reg.libs.len() {
+        reg_nat_total += reg.libs[lk].registered_natives.len()
+        lk += 1u64
+    }
     let pt_cnt = ffi_external.shim_pthread_create_count(reg.shim)
     let escalated = reg.mode_b_triggered || pt_cnt > 0u64
     if escalated {
         aosp_bridge.session_escalate_mode_b(mut s, "native .so called pthread_create")
     }
-    (reg.libs.len(), reg.total_relocations, jni_ver, native_res, pt_cnt, escalated)
+    (reg.libs.len(), reg.total_relocations, jni_ver, native_res, pt_cnt, escalated, reg_nat_total)
 }
 
 fn cmd_compat(path: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, vm_core.ApkError } {
@@ -713,10 +719,10 @@ fn cmd_elf_verify(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, ffi_extern
     let s = aosp_bridge.open_session(path, 1700000000000000000u64)?
     defer { aosp_bridge.close_session(move s) }
     aosp_bridge.session_load_apk_with_assets(mut s, apk, raw)?
-    let (libs_n, relocs, jni_ver, nat_res, pt_cnt, escalated) = load_apk_native_into_session(mut s, raw, true)?
+    let (libs_n, relocs, jni_ver, nat_res, pt_cnt, escalated, reg_nat_cnt) = load_apk_native_into_session(mut s, raw, true)?
     let vm_mode = if s.vm_mode_b { "ModeB_MultiThread" } else { "ModeA_Deterministic" }
     std.sys.Stdio.write_out(
-        "{\"status\":\"ok\",\"libs_loaded\":${libs_n},\"relocations\":${relocs},\"jni_onload_version\":${jni_ver},\"native_result\":${nat_res},\"pthread_create_count\":${pt_cnt},\"escalated\":${if escalated { "true" } else { "false" }},\"vm_mode\":\"${vm_mode}\",\"rn_bundle_bytes\":${s.rn_bundle_text.len()}}\n",
+        "{\"status\":\"ok\",\"libs_loaded\":${libs_n},\"relocations\":${relocs},\"jni_onload_version\":${jni_ver},\"registered_natives\":${reg_nat_cnt},\"native_result\":${nat_res},\"pthread_create_count\":${pt_cnt},\"escalated\":${if escalated { "true" } else { "false" }},\"vm_mode\":\"${vm_mode}\",\"rn_bundle_bytes\":${s.rn_bundle_text.len()}}\n",
     )?
     0u8
 }

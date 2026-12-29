@@ -515,3 +515,214 @@ pub fn elf_find_export_vaddr(img: Elf64Image, name: str) -> Option<u64> {
     }
     Option.None
 }
+
+// Lightweight single-pass compat metadata extracted without allocating Elf64Sym or parsing relocations.
+pub struct Elf64CompatMeta {
+    pub e_machine: u16,
+    pub min_load_align: u64,
+    pub dt_needed: Vec<str>,
+    pub exports: Vec<str>,
+    pub undefs: Vec<str>,
+    pub imports_pthread_create: bool,
+    pub exports_jni_onload: bool,
+}
+
+pub fn parse_elf64_compat_meta(bytes: [u8]) -> Elf64CompatMeta fails { ElfParseError } {
+    if bytes.len() < 64u64 {
+        fail ElfParseError.TooShort
+    }
+    if bytes[0] != 0x7Fu8 || bytes[1] != 69u8 || bytes[2] != 76u8 || bytes[3] != 70u8 {
+        fail ElfParseError.BadMagic
+    }
+    if bytes[4] != 2u8 || bytes[5] != 1u8 {
+        fail ElfParseError.NotElf64Le
+    }
+    let e_machine = rd_u16(bytes, 18u64)
+    if e_machine != EM_X86_64 && e_machine != EM_AARCH64 {
+        fail ElfParseError.UnsupportedMachine(e_machine)
+    }
+    let hdr = Elf64Header {
+        e_type: rd_u16(bytes, 16u64),
+        e_machine: e_machine,
+        e_entry: rd_u64(bytes, 24u64),
+        e_phoff: rd_u64(bytes, 32u64),
+        e_shoff: rd_u64(bytes, 40u64),
+        e_phentsize: rd_u16(bytes, 54u64),
+        e_phnum: rd_u16(bytes, 56u64),
+        e_shentsize: rd_u16(bytes, 58u64),
+        e_shnum: rd_u16(bytes, 60u64),
+    }
+    if hdr.e_phentsize < 56u16 {
+        fail ElfParseError.TruncatedTable
+    }
+    let ph_end = hdr.e_phoff + hdr.e_phnum.to_u64() * hdr.e_phentsize.to_u64()
+    if ph_end > bytes.len() {
+        fail ElfParseError.TruncatedTable
+    }
+
+    let phdrs: Vec<Elf64Phdr> = Vec.with_capacity(hdr.e_phnum.to_u64())
+    let load_count: u64 = 0u64
+    let min_align: u64 = 0xFFFFFFFFFFFFFFFFu64
+    let dyn_off: u64 = 0u64
+    let dyn_sz: u64 = 0u64
+
+    let i: u64 = 0u64
+    while i < hdr.e_phnum.to_u64() {
+        let base = hdr.e_phoff + i * hdr.e_phentsize.to_u64()
+        let p_type = rd_u32(bytes, base)
+        let p_flags = rd_u32(bytes, base + 4u64)
+        let p_offset = rd_u64(bytes, base + 8u64)
+        let p_vaddr = rd_u64(bytes, base + 16u64)
+        let p_paddr = rd_u64(bytes, base + 24u64)
+        let p_filesz = rd_u64(bytes, base + 32u64)
+        let p_memsz = rd_u64(bytes, base + 40u64)
+        let p_align = rd_u64(bytes, base + 48u64)
+        if p_offset + p_filesz > bytes.len() {
+            fail ElfParseError.TruncatedTable
+        }
+        if p_type == PT_LOAD {
+            load_count += 1u64
+            if p_align > 0u64 && p_align < min_align {
+                min_align = p_align
+            }
+        } else if p_type == PT_DYNAMIC {
+            dyn_off = p_offset
+            dyn_sz = p_filesz
+        }
+        phdrs.push(Elf64Phdr {
+            p_type: p_type,
+            p_flags: p_flags,
+            p_offset: p_offset,
+            p_vaddr: p_vaddr,
+            p_paddr: p_paddr,
+            p_filesz: p_filesz,
+            p_memsz: p_memsz,
+            p_align: p_align,
+        })
+        i += 1u64
+    }
+    if load_count == 0u64 {
+        fail ElfParseError.NoLoadSegments
+    }
+    if min_align == 0xFFFFFFFFFFFFFFFFu64 {
+        min_align = 4096u64
+    }
+
+    let needed_offs: Vec<u64> = Vec.new()
+    let dt_strtab: u64 = 0u64
+    let dt_strsz: u64 = 0u64
+    let dt_symtab: u64 = 0u64
+    let dt_syment: u64 = 24u64
+    let dt_hash: u64 = 0u64
+    let dt_gnu_hash: u64 = 0u64
+
+    if dyn_sz >= 16u64 && dyn_off + dyn_sz <= bytes.len() {
+        let di: u64 = 0u64
+        while di + 16u64 <= dyn_sz {
+            let tag = rd_i64(bytes, dyn_off + di)
+            let val = rd_u64(bytes, dyn_off + di + 8u64)
+            if tag == DT_NULL {
+                break
+            } else if tag == DT_NEEDED {
+                needed_offs.push(val)
+            } else if tag == DT_STRTAB {
+                dt_strtab = val
+            } else if tag == DT_STRSZ {
+                dt_strsz = val
+            } else if tag == DT_SYMTAB {
+                dt_symtab = val
+            } else if tag == DT_SYMENT {
+                if val > 0u64 { dt_syment = val }
+            } else if tag == DT_HASH {
+                dt_hash = val
+            } else if tag == DT_GNU_HASH {
+                dt_gnu_hash = val
+            }
+            di += 16u64
+        }
+    }
+
+    let strtab_off = match elf_vaddr_to_offset_phdrs(phdrs, dt_strtab) {
+        .Some(o) => o,
+        .None => 0u64,
+    }
+    let dt_needed: Vec<str> = Vec.new()
+    let ni: u64 = 0u64
+    while ni < needed_offs.len() && dt_strtab != 0u64 {
+        dt_needed.push(read_cstr_bounded(bytes, strtab_off + needed_offs[ni], 256u64))
+        ni += 1u64
+    }
+
+    let sym_count: u64 = 0u64
+    if dt_hash != 0u64 {
+        match elf_vaddr_to_offset_phdrs(phdrs, dt_hash) {
+            .Some(ho) => {
+                if ho + 8u64 <= bytes.len() {
+                    sym_count = rd_u32(bytes, ho + 4u64).to_u64()
+                }
+            },
+            .None => {},
+        }
+    }
+    if sym_count == 0u64 && dt_gnu_hash != 0u64 {
+        sym_count = gnu_hash_sym_count(bytes, phdrs, dt_gnu_hash)
+    }
+    if sym_count == 0u64 {
+        sym_count = find_dynsym_count_from_shdrs(bytes, hdr)
+    }
+
+    let exports: Vec<str> = Vec.new()
+    let undefs: Vec<str> = Vec.new()
+    let imports_pt = false
+    let exports_jni = false
+    if dt_symtab != 0u64 && sym_count > 0u64 && dt_syment >= 24u64 {
+        match elf_vaddr_to_offset_phdrs(phdrs, dt_symtab) {
+            .Some(so) => {
+                let capped = if sym_count > 32768u64 { 32768u64 } else { sym_count }
+                let si: u64 = 0u64
+                while si < capped {
+                    let pos = so + si * dt_syment
+                    if pos + 24u64 > bytes.len() {
+                        break
+                    }
+                    let st_info = bytes[pos + 4u64]
+                    let bind = st_info >> 4u8
+                    if bind == STB_LOCAL {
+                        si += 1u64
+                        continue
+                    }
+                    let st_name = rd_u32(bytes, pos).to_u64()
+                    if st_name == 0u64 || dt_strtab == 0u64 || (dt_strsz > 0u64 && st_name >= dt_strsz) {
+                        si += 1u64
+                        continue
+                    }
+                    let st_shndx = rd_u16(bytes, pos + 6u64)
+                    let sname = read_cstr_bounded(bytes, strtab_off + st_name, 512u64)
+                    if sname.len() > 0u64 {
+                        if st_shndx != SHN_UNDEF {
+                            if sname == "JNI_OnLoad" { exports_jni = true }
+                            exports.push(sname)
+                        } else {
+                            if sname == "pthread_create" { imports_pt = true }
+                            if !is_supported_bionic_symbol(sname) {
+                                undefs.push(sname)
+                            }
+                        }
+                    }
+                    si += 1u64
+                }
+            },
+            .None => {},
+        }
+    }
+
+    Elf64CompatMeta {
+        e_machine: e_machine,
+        min_load_align: min_align,
+        dt_needed: dt_needed,
+        exports: exports,
+        undefs: undefs,
+        imports_pthread_create: imports_pt,
+        exports_jni_onload: exports_jni,
+    }
+}

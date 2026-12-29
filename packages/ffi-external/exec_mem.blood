@@ -414,11 +414,15 @@ const OFF_FIND_CLASS_CNT: u64 = 0x20u64
 const OFF_REG_NATIVES_CNT: u64 = 0x28u64
 const OFF_JAVAVM_PTR: u64 = 0x30u64
 const OFF_JNIENV_PTR: u64 = 0x38u64
+const OFF_HOST_STRLEN_FP: u64 = 0x40u64
+const OFF_SYSPROP_COUNT: u64 = 0x48u64
 const OFF_JAVAVM_STRUCT: u64 = 0x100u64
 const OFF_JNIENV_STRUCT: u64 = 0x180u64
 const OFF_JAVAVM_VTABLE: u64 = 0x200u64
 const OFF_JNIENV_VTABLE: u64 = 0x400u64
 const OFF_REG_RING: u64 = 0x1000u64
+const OFF_SDK_PROP_NAME: u64 = 0x1E00u64
+const OFF_BIONIC_SF: u64 = 0x2000u64
 
 fn push_u32_le(mut out: Vec<u8>, v: u32) {
     out.push((v & 0xFFu32).to_u8())
@@ -475,6 +479,10 @@ pub struct BionicShimSlab {
     pub stub_get_version_fp: u64,
     pub stub_find_class_fp: u64,
     pub stub_reg_natives_fp: u64,
+    pub stub_sysprop_get_fp: u64,
+    pub stub_strlen_chk_fp: u64,
+    pub stub_identity_ref_fp: u64,
+    pub stub_bionic_sf_ptr: u64,
 }
 
 fn lookup_host_sym_in_libs(libs: [u64], sym: str) -> u64 needs { CApiDynLib } {
@@ -520,6 +528,9 @@ pub fn bionic_shim_slab_new() -> BionicShimSlab needs { PosixExec, WinExec, Darw
 
     let host_pthread_create = lookup_host_sym_in_libs(host_libs, "pthread_create")
     exec_region_write_u64(state, OFF_HOST_PTHREAD_FP, host_pthread_create)?
+    let host_strlen = lookup_host_sym_in_libs(host_libs, "strlen")
+    exec_region_write_u64(state, OFF_HOST_STRLEN_FP, host_strlen)?
+    exec_region_write_bytes(state, OFF_SDK_PROP_NAME, sym_c_bytes("ro.build.version.sdk"))?
 
     let off_zero: u64 = 0x000u64
     let off_errno: u64 = 0x040u64
@@ -529,6 +540,9 @@ pub fn bionic_shim_slab_new() -> BionicShimSlab needs { PosixExec, WinExec, Darw
     let off_getver: u64 = 0x1C0u64
     let off_findcls: u64 = 0x200u64
     let off_regnat: u64 = 0x280u64
+    let off_sysprop: u64 = 0x340u64
+    let off_strlen_chk: u64 = 0x3C0u64
+    let off_idref: u64 = 0x400u64
 
     if std.os.target() is .Linux && std.os.host_cpu() is .X86_64 {
         // 1. stub_zero: xor eax, eax; ret
@@ -605,6 +619,44 @@ pub fn bionic_shim_slab_new() -> BionicShimSlab needs { PosixExec, WinExec, Darw
         s_rn.push(0xB8u8); push_u32_le(mut s_rn, 0xFFFFFFFFu32) // mov eax, -1
         s_rn.push(0xC3u8)
         exec_region_write_bytes(code, off_regnat, s_rn)?
+
+        // 9. stub_sysprop_get(rdi=name, rsi=value) -> eax (returns "36" / 2 for ro.build.version.sdk)
+        let s_sp: Vec<u8> = [0x48u8, 0x85u8, 0xF6u8, 0x74u8, 0x49u8] // test rsi, rsi; jz .ret_zero (+73 -> 78)
+        s_sp.push(0xC6u8); s_sp.push(0x06u8); s_sp.push(0x00u8)       // mov byte [rsi], 0
+        s_sp.push(0x48u8); s_sp.push(0x85u8); s_sp.push(0xFFu8)       // test rdi, rdi
+        s_sp.push(0x74u8); s_sp.push(0x41u8)                          // jz .ret_zero (+65 -> 78)
+        s_sp.push(0x48u8); s_sp.push(0xB8u8); push_u64_le(mut s_sp, sb + OFF_SYSPROP_COUNT)
+        s_sp.push(0xF0u8); s_sp.push(0x48u8); s_sp.push(0xFFu8); s_sp.push(0x00u8) // lock inc [rax]
+        s_sp.push(0x48u8); s_sp.push(0xBAu8); push_u64_le(mut s_sp, sb + OFF_SDK_PROP_NAME)
+        s_sp.push(0x48u8); s_sp.push(0x31u8); s_sp.push(0xC9u8)       // xor rcx, rcx (loop @ 40)
+        s_sp.push(0x8Au8); s_sp.push(0x04u8); s_sp.push(0x0Fu8)       // mov al, [rdi+rcx]
+        s_sp.push(0x44u8); s_sp.push(0x8Au8); s_sp.push(0x04u8); s_sp.push(0x0Au8) // mov r8b, [rdx+rcx]
+        s_sp.push(0x44u8); s_sp.push(0x38u8); s_sp.push(0xC0u8)       // cmp al, r8b
+        s_sp.push(0x75u8); s_sp.push(0x1Au8)                          // jne .ret_zero (+26 -> 78)
+        s_sp.push(0x84u8); s_sp.push(0xC0u8)                          // test al, al
+        s_sp.push(0x74u8); s_sp.push(0x05u8)                          // je .matched (+5 -> 61)
+        s_sp.push(0x48u8); s_sp.push(0xFFu8); s_sp.push(0xC1u8)       // inc rcx
+        s_sp.push(0xEBu8); s_sp.push(0xEBu8)                          // jmp .loop (-21 -> 40)
+        s_sp.push(0xC6u8); s_sp.push(0x06u8); s_sp.push(0x33u8)       // mov byte [rsi], '3'
+        s_sp.push(0xC6u8); s_sp.push(0x46u8); s_sp.push(0x01u8); s_sp.push(0x36u8) // mov byte [rsi+1], '6'
+        s_sp.push(0xC6u8); s_sp.push(0x46u8); s_sp.push(0x02u8); s_sp.push(0x00u8) // mov byte [rsi+2], 0
+        s_sp.push(0xB8u8); push_u32_le(mut s_sp, 2u32)                // mov eax, 2
+        s_sp.push(0xC3u8)                                             // ret
+        s_sp.push(0x31u8); s_sp.push(0xC0u8); s_sp.push(0xC3u8)       // .ret_zero: xor eax, eax; ret
+        exec_region_write_bytes(code, off_sysprop, s_sp)?
+
+        // 10. stub_strlen_chk(rdi=s, rsi=bos) -> tail-jmp [state+OFF_HOST_STRLEN_FP]
+        let s_sl: Vec<u8> = [0x48u8, 0xB8u8]
+        push_u64_le(mut s_sl, sb + OFF_HOST_STRLEN_FP)
+        s_sl.push(0x48u8); s_sl.push(0x8Bu8); s_sl.push(0x00u8) // mov rax, [rax]
+        s_sl.push(0x48u8); s_sl.push(0x85u8); s_sl.push(0xC0u8) // test rax, rax
+        s_sl.push(0x74u8); s_sl.push(0x02u8)                   // je +2
+        s_sl.push(0xFFu8); s_sl.push(0xE0u8)                   // jmp rax
+        s_sl.push(0x31u8); s_sl.push(0xC0u8); s_sl.push(0xC3u8)
+        exec_region_write_bytes(code, off_strlen_chk, s_sl)?
+
+        // 11. stub_identity_ref(rdi=env, rsi=obj) -> mov rax, rsi; ret
+        exec_region_write_bytes(code, off_idref, [0x48u8, 0x89u8, 0xF0u8, 0xC3u8])?
     } else if std.os.host_cpu() is .Aarch64 && !(std.os.target() is .Windows) {
         // 1. stub_zero: mov x0, #0; ret
         let a_zero: Vec<u8> = Vec.new()
@@ -687,6 +739,51 @@ pub fn bionic_shim_slab_new() -> BionicShimSlab needs { PosixExec, WinExec, Darw
         push_u32_le(mut a_rn, 0x92800000u32) // mov x0, #-1
         push_u32_le(mut a_rn, 0xD65F03C0u32) // ret
         exec_region_write_bytes(code, off_regnat, a_rn)?
+
+        // 9. stub_sysprop_get(x0=name, x1=value) -> x0 (returns "36" / 2 for ro.build.version.sdk)
+        let a_sp: Vec<u8> = Vec.new()
+        push_u32_le(mut a_sp, 0xB40003A1u32) // [0]  cbz x1, .ret_zero (+29)
+        push_u32_le(mut a_sp, 0x3900003Fu32) // [1]  strb wzr, [x1]
+        push_u32_le(mut a_sp, 0xB4000360u32) // [2]  cbz x0, .ret_zero (+27)
+        emit_arm64_mov_imm64(mut a_sp, 9u32, sb + OFF_SYSPROP_COUNT) // [3..6]
+        push_u32_le(mut a_sp, 0xF940012Au32) // [7]  ldr x10, [x9]
+        push_u32_le(mut a_sp, 0x9100054Au32) // [8]  add x10, x10, #1
+        push_u32_le(mut a_sp, 0xF900012Au32) // [9]  str x10, [x9]
+        emit_arm64_mov_imm64(mut a_sp, 9u32, sb + OFF_SDK_PROP_NAME) // [10..13]
+        push_u32_le(mut a_sp, 0xD280000Au32) // [14] mov x10, #0
+        push_u32_le(mut a_sp, 0x386A680Bu32) // [15] .loop: ldrb w11, [x0, x10]
+        push_u32_le(mut a_sp, 0x386A692Cu32) // [16] ldrb w12, [x9, x10]
+        push_u32_le(mut a_sp, 0x6B0C017Fu32) // [17] cmp w11, w12
+        push_u32_le(mut a_sp, 0x54000161u32) // [18] b.ne .ret_zero (+11)
+        push_u32_le(mut a_sp, 0x3400006Bu32) // [19] cbz w11, .matched (+3)
+        push_u32_le(mut a_sp, 0x9100054Au32) // [20] add x10, x10, #1
+        push_u32_le(mut a_sp, 0x17FFFFFAu32) // [21] b .loop (-6)
+        push_u32_le(mut a_sp, 0x5280066Bu32) // [22] .matched: movz w11, #'3'
+        push_u32_le(mut a_sp, 0x3900002Bu32) // [23] strb w11, [x1, #0]
+        push_u32_le(mut a_sp, 0x528006CBu32) // [24] movz w11, #'6'
+        push_u32_le(mut a_sp, 0x3900042Bu32) // [25] strb w11, [x1, #1]
+        push_u32_le(mut a_sp, 0x3900083Fu32) // [26] strb wzr, [x1, #2]
+        push_u32_le(mut a_sp, 0xD2800040u32) // [27] movz x0, #2
+        push_u32_le(mut a_sp, 0xD65F03C0u32) // [28] ret
+        push_u32_le(mut a_sp, 0xD2800000u32) // [29] .ret_zero: movz x0, #0
+        push_u32_le(mut a_sp, 0xD65F03C0u32) // [30] ret
+        exec_region_write_bytes(code, off_sysprop, a_sp)?
+
+        // 10. stub_strlen_chk(x0=s, x1=bos)
+        let a_sl: Vec<u8> = Vec.new()
+        emit_arm64_mov_imm64(mut a_sl, 9u32, sb + OFF_HOST_STRLEN_FP)
+        push_u32_le(mut a_sl, 0xF940012Bu32) // ldr x11, [x9]
+        push_u32_le(mut a_sl, 0xB400004Bu32) // cbz x11, +8
+        push_u32_le(mut a_sl, 0xD61F0160u32) // br x11
+        push_u32_le(mut a_sl, 0xD2800000u32) // movz x0, #0
+        push_u32_le(mut a_sl, 0xD65F03C0u32) // ret
+        exec_region_write_bytes(code, off_strlen_chk, a_sl)?
+
+        // 11. stub_identity_ref(x0=env, x1=obj) -> mov x0, x1; ret
+        let a_id: Vec<u8> = Vec.new()
+        push_u32_le(mut a_id, 0xAA0103E0u32)
+        push_u32_le(mut a_id, 0xD65F03C0u32)
+        exec_region_write_bytes(code, off_idref, a_id)?
     }
 
     exec_region_protect(code, 0u64, 16384u64, true, false, true)?
@@ -699,6 +796,10 @@ pub fn bionic_shim_slab_new() -> BionicShimSlab needs { PosixExec, WinExec, Darw
     let stub_get_version_fp = cb + off_getver
     let stub_find_class_fp = cb + off_findcls
     let stub_reg_natives_fp = cb + off_regnat
+    let stub_sysprop_get_fp = cb + off_sysprop
+    let stub_strlen_chk_fp = cb + off_strlen_chk
+    let stub_identity_ref_fp = cb + off_idref
+    let stub_bionic_sf_ptr = sb + OFF_BIONIC_SF
 
     // Wire JavaVM + JNIInvokeInterface
     exec_region_write_u64(state, OFF_JAVAVM_PTR, sb + OFF_JAVAVM_STRUCT)?
@@ -720,9 +821,15 @@ pub fn bionic_shim_slab_new() -> BionicShimSlab needs { PosixExec, WinExec, Darw
         exec_region_write_u64(state, OFF_JNIENV_VTABLE + jni_i * 8u64, stub_zero_fp)?
         jni_i += 1u64
     }
-    exec_region_write_u64(state, OFF_JNIENV_VTABLE + 4u64 * 8u64, stub_get_version_fp)?   // GetVersion
-    exec_region_write_u64(state, OFF_JNIENV_VTABLE + 6u64 * 8u64, stub_find_class_fp)?    // FindClass
-    exec_region_write_u64(state, OFF_JNIENV_VTABLE + 215u64 * 8u64, stub_reg_natives_fp)? // RegisterNatives
+    exec_region_write_u64(state, OFF_JNIENV_VTABLE + 4u64 * 8u64, stub_get_version_fp)?     // GetVersion
+    exec_region_write_u64(state, OFF_JNIENV_VTABLE + 6u64 * 8u64, stub_find_class_fp)?      // FindClass
+    exec_region_write_u64(state, OFF_JNIENV_VTABLE + 21u64 * 8u64, stub_identity_ref_fp)?   // NewGlobalRef
+    exec_region_write_u64(state, OFF_JNIENV_VTABLE + 25u64 * 8u64, stub_identity_ref_fp)?   // NewLocalRef
+    exec_region_write_u64(state, OFF_JNIENV_VTABLE + 33u64 * 8u64, stub_find_class_fp)?     // GetMethodID
+    exec_region_write_u64(state, OFF_JNIENV_VTABLE + 94u64 * 8u64, stub_find_class_fp)?     // GetFieldID
+    exec_region_write_u64(state, OFF_JNIENV_VTABLE + 113u64 * 8u64, stub_find_class_fp)?    // GetStaticMethodID
+    exec_region_write_u64(state, OFF_JNIENV_VTABLE + 144u64 * 8u64, stub_find_class_fp)?    // GetStaticFieldID
+    exec_region_write_u64(state, OFF_JNIENV_VTABLE + 215u64 * 8u64, stub_reg_natives_fp)?   // RegisterNatives
 
     BionicShimSlab {
         state: state,
@@ -736,6 +843,10 @@ pub fn bionic_shim_slab_new() -> BionicShimSlab needs { PosixExec, WinExec, Darw
         stub_get_version_fp: stub_get_version_fp,
         stub_find_class_fp: stub_find_class_fp,
         stub_reg_natives_fp: stub_reg_natives_fp,
+        stub_sysprop_get_fp: stub_sysprop_get_fp,
+        stub_strlen_chk_fp: stub_strlen_chk_fp,
+        stub_identity_ref_fp: stub_identity_ref_fp,
+        stub_bionic_sf_ptr: stub_bionic_sf_ptr,
     }
 }
 
@@ -753,6 +864,10 @@ pub fn shim_pthread_create_count(slab: BionicShimSlab) -> u64 needs { PosixExec,
 
 pub fn shim_android_log_count(slab: BionicShimSlab) -> u64 needs { PosixExec, WinExec } {
     try { exec_region_read_u64(slab.state, OFF_LOG_COUNT)? } catch { _ => 0u64 }
+}
+
+pub fn shim_sysprop_count(slab: BionicShimSlab) -> u64 needs { PosixExec, WinExec } {
+    try { exec_region_read_u64(slab.state, OFF_SYSPROP_COUNT)? } catch { _ => 0u64 }
 }
 
 // Returns list of (class_handle, method_name, signature, fn_ptr) captured via RegisterNatives.
@@ -790,7 +905,13 @@ pub fn shim_lookup_stub(slab: BionicShimSlab, sym: str) -> u64 {
         slab.stub_log_fp
     } else if sym == "__errno" || sym == "__errno_location" {
         slab.stub_errno_fp
-    } else if sym == "__cxa_atexit" || sym == "__cxa_finalize" || sym == "__register_atfork" {
+    } else if sym == "__system_property_get" {
+        slab.stub_sysprop_get_fp
+    } else if sym == "__sF" {
+        slab.stub_bionic_sf_ptr
+    } else if sym == "__strlen_chk" {
+        slab.stub_strlen_chk_fp
+    } else if sym == "__cxa_atexit" || sym == "__cxa_finalize" || sym == "__register_atfork" || sym == "android_set_abort_message" {
         slab.stub_zero_fp
     } else {
         0u64

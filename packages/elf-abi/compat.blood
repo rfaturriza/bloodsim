@@ -118,6 +118,44 @@ pub fn host_os_name() -> str {
     }
 }
 
+struct CompatLibEntry {
+    entry_idx: u64,
+    path: str,
+    abi: str,
+}
+
+struct CompatLibStub {
+    path: str,
+    abi: str,
+    e_machine: u16,
+    min_load_align: u64,
+    dt_needed: Vec<str>,
+    undefs: Vec<str>,
+    imports_pthread_create: bool,
+    exports_jni_onload: bool,
+}
+
+fn str_starts_with(s: str, prefix: str) -> bool {
+    if s.len() < prefix.len() { return false }
+    let i: u64 = 0u64
+    while i < prefix.len() {
+        if s.byte(i) != prefix.byte(i) { return false }
+        i += 1u64
+    }
+    true
+}
+
+fn str_ends_with(s: str, suffix: str) -> bool {
+    if s.len() < suffix.len() { return false }
+    let off = s.len() - suffix.len()
+    let i: u64 = 0u64
+    while i < suffix.len() {
+        if s.byte(off + i) != suffix.byte(i) { return false }
+        i += 1u64
+    }
+    true
+}
+
 fn abi_from_lib_path(path: str) -> str {
     // "lib/<abi>/<file>.so"
     let out: Vec<u8> = Vec.new()
@@ -131,141 +169,164 @@ fn abi_from_lib_path(path: str) -> str {
     std.text.from_utf8_lossy(out)
 }
 
-fn is_lib_in_list(list: [str], name: str) -> bool {
-    let i: u64 = 0u64
-    while i < list.len() {
-        if list[i] == name { return true }
+fn soname_from_lib_path(path: str) -> str {
+    let last_slash: u64 = 0u64
+    let k: u64 = 0u64
+    while k < path.len() {
+        if path.byte(k) == 47u8 { last_slash = k + 1u64 }
+        k += 1u64
+    }
+    let out: Vec<u8> = Vec.new()
+    k = last_slash
+    while k < path.len() {
+        out.push(path.byte(k))
+        k += 1u64
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+fn is_apk_native_lib_path(path: str) -> bool {
+    if !str_starts_with(path, "lib/") || !str_ends_with(path, ".so") {
+        return false
+    }
+    let i: u64 = 4u64
+    while i < path.len() {
+        if path.byte(i) == 47u8 {
+            return i > 4u64
+        }
         i += 1u64
     }
     false
 }
 
 pub fn analyze_apk_compat(apk_path: str, apk_bytes: [u8]) -> CompatReport fails { vm_core.ApkError } {
-    let apk = vm_core.load_apk(apk_bytes)?
-    let raw_libs = vm_core.apk_extract_native_libs(apk_bytes)?
-    let has_rn = vm_core.apk_read_asset(apk_bytes, "assets/index.android.bundle")? is .Some(_)
-    let host_abi = host_expected_android_abi()
+    let opts = zip.Options {}
+    let archive = try {
+        zip.Archive.from_bytes_with(apk_bytes, opts)?
+    } catch {
+        e => fail vm_core.ApkError.Zip(e)
+    }
 
-    let sonames_in_apk: Vec<str> = Vec.new()
+    // Metadata-only scan: count classes*.dex, detect RN bundle, and locate lib/<abi>/*.so without decompressing DEX/assets.
+    let entries = archive.entries()
+    let dex_count: u64 = 0u64
+    let has_rn = false
+    let lib_entries: Vec<CompatLibEntry> = Vec.new()
+    let sonames_set = symset_new(128u64)
+
     let i: u64 = 0u64
-    while i < raw_libs.len() {
-        let p = raw_libs[i].path
-        let last_slash: u64 = 0u64
-        let k: u64 = 0u64
-        while k < p.len() {
-            if p.byte(k) == 47u8 { last_slash = k + 1u64 }
-            k += 1u64
+    while i < entries.len() {
+        let name = entries[i].path
+        if str_starts_with(name, "classes") && str_ends_with(name, ".dex") {
+            dex_count += 1u64
+        } else if name == "assets/index.android.bundle" {
+            has_rn = true
+        } else if is_apk_native_lib_path(name) {
+            let abi = abi_from_lib_path(name)
+            symset_insert(mut sonames_set, soname_from_lib_path(name))
+            lib_entries.push(CompatLibEntry { entry_idx: i, path: name.clone(), abi: abi })
         }
-        let base_bytes: Vec<u8> = Vec.new()
-        k = last_slash
-        while k < p.len() {
-            base_bytes.push(p.byte(k))
-            k += 1u64
-        }
-        sonames_in_apk.push(std.text.from_utf8_lossy(base_bytes))
         i += 1u64
     }
+    if dex_count == 0u64 {
+        fail vm_core.ApkError.NoDexFound
+    }
 
-    // Pass 1: collect all exported defined symbols per ABI across sibling APK .so libraries
+    let host_abi = host_expected_android_abi()
     let apk_defined_syms = symset_new(1024u64)
-    i = 0u64
-    while i < raw_libs.len() {
-        let entry = raw_libs[i]
-        let abi = abi_from_lib_path(entry.path)
-        match try { Option.Some(parse_elf64_image(entry.bytes)?) } catch { _ => Option<Elf64Image>.None } {
-            .Some(img) => {
-                let s: u64 = 0u64
-                while s < img.symbols.len() {
-                    let sym = img.symbols[s]
-                    let bind = sym.st_info >> 4u8
-                    if sym.st_shndx != SHN_UNDEF && sym.name.len() > 0u64 && bind != STB_LOCAL {
-                        symset_insert(mut apk_defined_syms, "${abi}|${sym.name}")
-                    }
-                    s += 1u64
-                }
-            },
-            .None => {},
-        }
-        i += 1u64
-    }
-
-    // Pass 2: check each library's imports against Bionic/host shims and sibling APK exports
-    let libs_out: Vec<NativeLibCompat> = Vec.new()
+    let stubs: Vec<CompatLibStub> = Vec.with_capacity(lib_entries.len())
     let warnings: Vec<str> = Vec.new()
     let any_pthread = false
     let any_host_match = false
-    let any_mismatch_only = raw_libs.len() > 0u64
+    let any_mismatch_only = lib_entries.len() > 0u64
 
+    // Pass 1 (streaming): decompress ONE .so at a time, parse compat metadata without relocs, populate SymSet, drop raw bytes immediately.
     i = 0u64
-    while i < raw_libs.len() {
-        let entry = raw_libs[i]
-        let abi = abi_from_lib_path(entry.path)
-        let matches = abi == host_abi
+    while i < lib_entries.len() {
+        let le = lib_entries[i]
+        let matches = le.abi == host_abi
         if matches {
             any_host_match = true
             any_mismatch_only = false
         }
-        match try { Option.Some(parse_elf64_image(entry.bytes)?) } catch { _ => Option<Elf64Image>.None } {
-            .Some(img) => {
-                let align_ok = img.min_load_align >= 16384u64
-                if !align_ok && std.os.target() is .MacOs && matches {
-                    warnings.push("${entry.path}: 4KB PT_LOAD alignment may fail on Apple Silicon 16KB pages")
+        let so_bytes = try {
+            archive.bytes_at(le.entry_idx, opts)?
+        } catch {
+            e => fail vm_core.ApkError.Zip(e)
+        }
+        match try { Option.Some(parse_elf64_compat_meta(so_bytes)?) } catch { _ => Option<Elf64CompatMeta>.None } {
+            .Some(meta) => {
+                if meta.imports_pthread_create { any_pthread = true }
+                let e: u64 = 0u64
+                while e < meta.exports.len() {
+                    symset_insert(mut apk_defined_syms, "${le.abi}|${meta.exports[e]}")
+                    e += 1u64
                 }
-                let unresolved: Vec<str> = Vec.new()
-                let apk_resolved: u64 = 0u64
-                let imports_pt = false
-                let exports_jni = false
-                let s: u64 = 0u64
-                while s < img.symbols.len() {
-                    let sym = img.symbols[s]
-                    let bind = sym.st_info >> 4u8
-                    if sym.st_shndx == SHN_UNDEF && sym.name.len() > 0u64 {
-                        if sym.name == "pthread_create" {
-                            imports_pt = true
-                            any_pthread = true
-                        }
-                        if bind != STB_LOCAL && !is_supported_bionic_symbol(sym.name) {
-                            if symset_contains(apk_defined_syms, "${abi}|${sym.name}") {
-                                apk_resolved += 1u64
-                            } else {
-                                unresolved.push(sym.name.clone())
-                            }
-                        }
-                    } else if sym.st_shndx != SHN_UNDEF && sym.name == "JNI_OnLoad" {
-                        exports_jni = true
-                    }
-                    s += 1u64
-                }
-                let d: u64 = 0u64
-                while d < img.dt_needed.len() {
-                    let need = img.dt_needed[d]
-                    if !is_intercepted_ndk_soname(need) && !is_lib_in_list(sonames_in_apk, need) {
-                        warnings.push("${entry.path}: external DT_NEEDED ${need}")
-                    }
-                    d += 1u64
-                }
-                libs_out.push(NativeLibCompat {
-                    path: entry.path.clone(),
-                    abi: abi,
-                    machine: img.header.e_machine,
-                    align_bytes: img.min_load_align,
-                    page_16k_ok: align_ok,
-                    matches_host_abi: matches,
-                    dt_needed: img.dt_needed,
-                    apk_resolved_count: apk_resolved,
-                    unresolved_symbols: unresolved,
-                    imports_pthread_create: imports_pt,
-                    exports_jni_onload: exports_jni,
+                stubs.push(CompatLibStub {
+                    path: le.path.clone(),
+                    abi: le.abi.clone(),
+                    e_machine: meta.e_machine,
+                    min_load_align: meta.min_load_align,
+                    dt_needed: meta.dt_needed,
+                    undefs: meta.undefs,
+                    imports_pthread_create: meta.imports_pthread_create,
+                    exports_jni_onload: meta.exports_jni_onload,
                 })
             },
             .None => {
-                warnings.push("${entry.path}: non-ELF64 or truncated binary")
+                warnings.push("${le.path}: non-ELF64 or truncated binary")
             },
         }
         i += 1u64
     }
 
-    if raw_libs.len() > 0u64 && !any_host_match {
+    // Pass 2: resolve remaining non-host undefined imports against sibling APK exports and check DT_NEEDED.
+    let libs_out: Vec<NativeLibCompat> = Vec.with_capacity(stubs.len())
+    i = 0u64
+    while i < stubs.len() {
+        let st = stubs[i]
+        let matches = st.abi == host_abi
+        let align_ok = st.min_load_align >= 16384u64
+        if !align_ok && std.os.target() is .MacOs && matches {
+            warnings.push("${st.path}: 4KB PT_LOAD alignment may fail on Apple Silicon 16KB pages")
+        }
+        let unresolved: Vec<str> = Vec.new()
+        let apk_resolved: u64 = 0u64
+        let u: u64 = 0u64
+        while u < st.undefs.len() {
+            let sym = st.undefs[u]
+            if symset_contains(apk_defined_syms, "${st.abi}|${sym}") {
+                apk_resolved += 1u64
+            } else {
+                unresolved.push(sym.clone())
+            }
+            u += 1u64
+        }
+        let d: u64 = 0u64
+        while d < st.dt_needed.len() {
+            let need = st.dt_needed[d]
+            if !is_intercepted_ndk_soname(need) && !symset_contains(sonames_set, need) {
+                warnings.push("${st.path}: external DT_NEEDED ${need}")
+            }
+            d += 1u64
+        }
+        libs_out.push(NativeLibCompat {
+            path: st.path.clone(),
+            abi: st.abi.clone(),
+            machine: st.e_machine,
+            align_bytes: st.min_load_align,
+            page_16k_ok: align_ok,
+            matches_host_abi: matches,
+            dt_needed: st.dt_needed.clone(),
+            apk_resolved_count: apk_resolved,
+            unresolved_symbols: unresolved,
+            imports_pthread_create: st.imports_pthread_create,
+            exports_jni_onload: st.exports_jni_onload,
+        })
+        i += 1u64
+    }
+
+    if lib_entries.len() > 0u64 && !any_host_match {
         warnings.push("No native .so matches host ABI ${host_abi}")
     }
     let predicted_mode = if any_pthread { "ModeB_MultiThread" } else { "ModeA_Deterministic" }
@@ -274,7 +335,7 @@ pub fn analyze_apk_compat(apk_path: str, apk_bytes: [u8]) -> CompatReport fails 
         apk_path: apk_path.clone(),
         host_os: host_os_name(),
         host_abi: host_abi,
-        dex_count: apk.dex_files.len(),
+        dex_count: dex_count,
         has_rn_bundle: has_rn,
         libs: libs_out,
         predicted_mode: predicted_mode,

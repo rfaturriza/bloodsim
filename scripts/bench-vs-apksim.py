@@ -375,11 +375,20 @@ def main() -> int:
             z.writestr("classes.dex", rn_dex)
             z.writestr("lib/x86_64/libandroidx.graphics.path.so", gp_so)
         gp_ev = subprocess.run([args.bloodsim, "elf-verify", str(gp_wrap)], capture_output=True, text=True, check=True).stdout.strip()
-        report["real_graphics_path_so_load"] = json.loads(gp_ev)
+        gp_json = json.loads(gp_ev)
+        assert gp_json["jni_onload_version"] == 65542, gp_json
+        assert gp_json["registered_natives"] == 8, gp_json
+        assert gp_json["vm_mode"] == "ModeA_Deterministic", gp_json
+        report["real_graphics_path_so_load"] = gp_json
 
     # 4. Head-to-head compat --json benchmark (identical APK inputs)
+    testapp_bench = bench_compat_pair(args.bloodsim, apksim_bin, args.apksim_apk, args.runs)
+    # Verify real libandroidx.graphics.path.so has 0 unresolved symbols
+    ta_raw = json.loads(subprocess.run([args.bloodsim, "compat", args.apksim_apk, "--json"], capture_output=True, text=True, check=True).stdout)
+    gp_entries = [l for l in ta_raw["libs"] if l["path"] == "lib/x86_64/libandroidx.graphics.path.so"]
+    assert len(gp_entries) == 1 and len(gp_entries[0]["unresolved_symbols"]) == 0, gp_entries
     report["compat_benchmarks"] = [
-        bench_compat_pair(args.bloodsim, apksim_bin, args.apksim_apk, args.runs),
+        testapp_bench,
         bench_compat_pair(args.bloodsim, apksim_bin, args.rn_apk, args.runs),
     ]
 

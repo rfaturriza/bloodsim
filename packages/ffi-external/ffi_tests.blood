@@ -137,7 +137,27 @@ test "ExecRegion RW->RX native execution, W^X guard, and BionicShimSlab" {
                         assert shim_java_vm_ptr(slab) != 0u64
                         assert shim_jni_env_ptr(slab) != 0u64
                         assert shim_pthread_create_count(slab) == 0u64
+                        assert shim_sysprop_count(slab) == 0u64
                         assert shim_lookup_stub(slab, "pthread_create") != 0u64
+                        assert shim_lookup_stub(slab, "__system_property_get") != 0u64
+                        assert shim_lookup_stub(slab, "__sF") != 0u64
+                        assert shim_lookup_stub(slab, "__strlen_chk") != 0u64
+                        assert shim_lookup_stub(slab, "android_set_abort_message") != 0u64
+
+                        if !(std.os.target() is .Windows) {
+                            let scratch = exec_region_alloc_rw(pg)?
+                            let sb = exec_region_base(scratch)
+                            exec_region_write_bytes(scratch, 0u64, sym_c_bytes("ro.build.version.sdk"))?
+                            exec_region_write_bytes(scratch, 64u64, sym_c_bytes("ro.other"))?
+                            let len1 = exec_call_i64_2(slab.code, slab.stub_sysprop_get_fp - exec_region_base(slab.code), sb.to_i64(), (sb + 128u64).to_i64())?
+                            assert len1 == 2i64
+                            assert exec_read_cstr_from_addr(sb + 128u64, 16u64) == "36"
+                            let len2 = exec_call_i64_2(slab.code, slab.stub_sysprop_get_fp - exec_region_base(slab.code), (sb + 64u64).to_i64(), (sb + 128u64).to_i64())?
+                            assert len2 == 0i64
+                            assert exec_read_cstr_from_addr(sb + 128u64, 16u64) == ""
+                            assert shim_sysprop_count(slab) == 2u64
+                            exec_region_free(move scratch)
+                        }
                         shim_slab_free(move slab)
                     }
                 }
