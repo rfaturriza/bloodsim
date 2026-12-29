@@ -1,0 +1,505 @@
+// Pure-Blood DEX (035..041) binary parser.
+// Zero std.Unsafe, fail-closed bounds checking on every offset and count.
+namespace vm_core
+
+@derive(Eq, Show, Copy)
+pub enum DexError {
+    TooShort,
+    BadMagic,
+    BadVersion,
+    BadEndian,
+    BadSize,
+    OutOfBounds,
+    InvalidLeb128,
+}
+
+@derive(Copy)
+pub struct DexProto {
+    pub shorty_idx: u32,
+    pub return_type_idx: u32,
+    pub param_type_start: u32,
+    pub param_type_len: u32,
+}
+
+@derive(Copy)
+pub struct DexFieldId {
+    pub class_idx: u32,
+    pub type_idx: u32,
+    pub name_idx: u32,
+}
+
+@derive(Copy)
+pub struct DexMethodId {
+    pub class_idx: u32,
+    pub proto_idx: u32,
+    pub name_idx: u32,
+}
+
+@derive(Copy)
+pub struct DexEncodedField {
+    pub field_idx: u32,
+    pub access_flags: u32,
+}
+
+@derive(Copy)
+pub struct DexCatchPair {
+    pub type_idx: u32,
+    pub handler_addr: u32,
+}
+
+pub struct DexCatchHandler {
+    pub pairs: Vec<DexCatchPair>,
+    pub catch_all_addr: Option<u32>,
+}
+
+@derive(Copy)
+pub struct DexTryItem {
+    pub start_addr: u32,
+    pub insn_count: u32,
+    pub handler_idx: u32,
+}
+
+pub struct DexCodeItem {
+    pub registers_size: u16,
+    pub ins_size: u16,
+    pub outs_size: u16,
+    pub insns: Vec<u16>,
+    pub tries: Vec<DexTryItem>,
+    pub handlers: Vec<DexCatchHandler>,
+}
+
+pub struct DexEncodedMethod {
+    pub method_idx: u32,
+    pub access_flags: u32,
+    pub code: Option<DexCodeItem>,
+}
+
+pub struct DexClassDef {
+    pub class_idx: u32,
+    pub access_flags: u32,
+    pub superclass_idx: u32,
+    pub static_fields: Vec<DexEncodedField>,
+    pub instance_fields: Vec<DexEncodedField>,
+    pub direct_methods: Vec<DexEncodedMethod>,
+    pub virtual_methods: Vec<DexEncodedMethod>,
+}
+
+pub struct DexFile {
+    pub version: u32,
+    pub strings: Vec<str>,
+    pub types: Vec<u32>,
+    pub protos: Vec<DexProto>,
+    pub proto_params: Vec<u32>,
+    pub fields: Vec<DexFieldId>,
+    pub methods: Vec<DexMethodId>,
+    pub classes: Vec<DexClassDef>,
+}
+
+pub const NO_INDEX: u32 = 0xFFFFFFFFu32
+pub const ACC_STATIC: u32 = 0x0008u32
+pub const ACC_NATIVE: u32 = 0x0100u32
+pub const ACC_ABSTRACT: u32 = 0x0400u32
+
+pub fn read_u16_le(b: [u8], off: u64) -> u16 fails { DexError } {
+    if off + 2u64 > b.len() {
+        fail DexError.OutOfBounds
+    }
+    b[off].to_u16() | (b[off + 1u64].to_u16() << 8u16)
+}
+
+pub fn read_u32_le(b: [u8], off: u64) -> u32 fails { DexError } {
+    if off + 4u64 > b.len() {
+        fail DexError.OutOfBounds
+    }
+    b[off].to_u32()
+        | (b[off + 1u64].to_u32() << 8u32)
+        | (b[off + 2u64].to_u32() << 16u32)
+        | (b[off + 3u64].to_u32() << 24u32)
+}
+
+pub fn read_uleb128(b: [u8], mut off: u64) -> u32 fails { DexError } {
+    let result: u32 = 0u32
+    let shift: u32 = 0u32
+    let i: u32 = 0u32
+    while i < 5u32 {
+        if off >= b.len() {
+            fail DexError.OutOfBounds
+        }
+        let byte = b[off]
+        off += 1u64
+        result |= (byte & 0x7Fu8).to_u32() << shift
+        if (byte & 0x80u8) == 0u8 {
+            return result
+        }
+        shift += 7u32
+        i += 1u32
+    }
+    fail DexError.InvalidLeb128
+}
+
+pub fn read_sleb128(b: [u8], mut off: u64) -> i32 fails { DexError } {
+    let result: u32 = 0u32
+    let shift: u32 = 0u32
+    let byte: u8 = 0u8
+    let i: u32 = 0u32
+    while i < 5u32 {
+        if off >= b.len() {
+            fail DexError.OutOfBounds
+        }
+        byte = b[off]
+        off += 1u64
+        result |= (byte & 0x7Fu8).to_u32() << shift
+        shift += 7u32
+        if (byte & 0x80u8) == 0u8 {
+            if shift < 32u32 && (byte & 0x40u8) != 0u8 {
+                let sign_mask = 0xFFFFFFFFu32 << shift
+                return (result | sign_mask).to_i32()
+            }
+            return result.to_i32()
+        }
+        i += 1u32
+    }
+    fail DexError.InvalidLeb128
+}
+
+fn read_mutf8_string(b: [u8], data_off: u64) -> str fails { DexError } {
+    let pos = data_off
+    let _utf16_len = read_uleb128(b, mut pos)?
+    let out: Vec<u8> = Vec.new()
+    while pos < b.len() {
+        let ch = b[pos]
+        pos += 1u64
+        if ch == 0u8 {
+            return std.text.from_utf8_lossy(out)
+        }
+        // Handle DEX MUTF-8 NUL encoding (0xC0 0x80)
+        if ch == 0xC0u8 && pos < b.len() && b[pos] == 0x80u8 {
+            out.push(0u8)
+            pos += 1u64
+        } else {
+            out.push(ch)
+        }
+    }
+    fail DexError.OutOfBounds
+}
+
+fn parse_dex_version(b: [u8]) -> u32 fails { DexError } {
+    if b[0] != 0x64u8 || b[1] != 0x65u8 || b[2] != 0x78u8 || b[3] != 0x0Au8 || b[7] != 0u8 {
+        fail DexError.BadMagic
+    }
+    let d0 = b[4]
+    let d1 = b[5]
+    let d2 = b[6]
+    if d0 < 0x30u8 || d0 > 0x39u8 || d1 < 0x30u8 || d1 > 0x39u8 || d2 < 0x30u8 || d2 > 0x39u8 {
+        fail DexError.BadVersion
+    }
+    let ver = (d0 - 0x30u8).to_u32() * 100u32 + (d1 - 0x30u8).to_u32() * 10u32 + (d2 - 0x30u8).to_u32()
+    if ver != 35u32 && ver != 37u32 && ver != 38u32 && ver != 39u32 && ver != 40u32 && ver != 41u32 {
+        fail DexError.BadVersion
+    }
+    ver
+}
+
+fn parse_code_item(b: [u8], code_off: u64) -> DexCodeItem fails { DexError } {
+    if code_off + 16u64 > b.len() {
+        fail DexError.OutOfBounds
+    }
+    let registers_size = read_u16_le(b, code_off)?
+    let ins_size = read_u16_le(b, code_off + 2u64)?
+    let outs_size = read_u16_le(b, code_off + 4u64)?
+    let tries_size = read_u16_le(b, code_off + 6u64)?
+    let insns_size = read_u32_le(b, code_off + 12u64)?
+    let insns_off = code_off + 16u64
+    let insns_bytes = insns_size.to_u64() * 2u64
+    if insns_off + insns_bytes > b.len() {
+        fail DexError.OutOfBounds
+    }
+    let insns: Vec<u16> = Vec.with_capacity(insns_size.to_u64())
+    let i: u64 = 0u64
+    while i < insns_size.to_u64() {
+        insns.push(read_u16_le(b, insns_off + i * 2u64)?)
+        i += 1u64
+    }
+
+    let tries: Vec<DexTryItem> = Vec.new()
+    let handlers: Vec<DexCatchHandler> = Vec.new()
+    if tries_size > 0u16 {
+        let tries_off = insns_off + insns_bytes
+        if (insns_size & 1u32) == 1u32 {
+            tries_off += 2u64 // padding for 4-byte alignment
+        }
+        let handler_base = tries_off + tries_size.to_u64() * 8u64
+        if handler_base > b.len() {
+            fail DexError.OutOfBounds
+        }
+        // Parse try items and map each handler_off to a dense handler index
+        let h_offs: Vec<u32> = Vec.new()
+        let t: u64 = 0u64
+        while t < tries_size.to_u64() {
+            let toff = tries_off + t * 8u64
+            let start_addr = read_u32_le(b, toff)?
+            let insn_count = read_u16_le(b, toff + 4u64)?.to_u32()
+            let rel_hoff = read_u16_le(b, toff + 6u64)?.to_u32()
+            let found_idx: u32 = NO_INDEX
+            let k: u64 = 0u64
+            while k < h_offs.len() {
+                if h_offs[k] == rel_hoff {
+                    found_idx = k.to_u32()
+                }
+                k += 1u64
+            }
+            if found_idx == NO_INDEX {
+                found_idx = h_offs.len().to_u32()
+                h_offs.push(rel_hoff)
+                let hpos = handler_base + rel_hoff.to_u64()
+                let size_sleb = read_sleb128(b, mut hpos)?
+                let has_catch_all = size_sleb <= 0
+                let pair_count = if size_sleb < 0 { (-size_sleb).to_u64() } else { size_sleb.to_u64() }
+                let pairs: Vec<DexCatchPair> = Vec.with_capacity(pair_count)
+                let p: u64 = 0u64
+                while p < pair_count {
+                    let tid = read_uleb128(b, mut hpos)?
+                    let haddr = read_uleb128(b, mut hpos)?
+                    pairs.push(DexCatchPair { type_idx: tid, handler_addr: haddr })
+                    p += 1u64
+                }
+                let catch_all: Option<u32> = if has_catch_all {
+                    Option.Some(read_uleb128(b, mut hpos)?)
+                } else {
+                    Option.None
+                }
+                handlers.push(DexCatchHandler { pairs: pairs, catch_all_addr: catch_all })
+            }
+            tries.push(DexTryItem { start_addr: start_addr, insn_count: insn_count, handler_idx: found_idx })
+            t += 1u64
+        }
+    }
+
+    DexCodeItem {
+        registers_size: registers_size,
+        ins_size: ins_size,
+        outs_size: outs_size,
+        insns: insns,
+        tries: tries,
+        handlers: handlers,
+    }
+}
+
+pub fn parse_dex(b: [u8]) -> DexFile fails { DexError } {
+    if b.len() < 112u64 {
+        fail DexError.TooShort
+    }
+    let version = parse_dex_version(b)?
+    let file_size = read_u32_le(b, 32u64)?.to_u64()
+    if file_size > b.len() || file_size < 112u64 {
+        fail DexError.BadSize
+    }
+    let endian = read_u32_le(b, 40u64)?
+    if endian != 0x12345678u32 {
+        fail DexError.BadEndian
+    }
+
+    let string_ids_size = read_u32_le(b, 56u64)?.to_u64()
+    let string_ids_off = read_u32_le(b, 60u64)?.to_u64()
+    let type_ids_size = read_u32_le(b, 64u64)?.to_u64()
+    let type_ids_off = read_u32_le(b, 68u64)?.to_u64()
+    let proto_ids_size = read_u32_le(b, 72u64)?.to_u64()
+    let proto_ids_off = read_u32_le(b, 76u64)?.to_u64()
+    let field_ids_size = read_u32_le(b, 80u64)?.to_u64()
+    let field_ids_off = read_u32_le(b, 84u64)?.to_u64()
+    let method_ids_size = read_u32_le(b, 88u64)?.to_u64()
+    let method_ids_off = read_u32_le(b, 92u64)?.to_u64()
+    let class_defs_size = read_u32_le(b, 96u64)?.to_u64()
+    let class_defs_off = read_u32_le(b, 100u64)?.to_u64()
+
+    // Strings
+    let strings: Vec<str> = Vec.with_capacity(string_ids_size)
+    let i: u64 = 0u64
+    while i < string_ids_size {
+        let data_off = read_u32_le(b, string_ids_off + i * 4u64)?.to_u64()
+        strings.push(read_mutf8_string(b, data_off)?)
+        i += 1u64
+    }
+
+    // Types
+    let types: Vec<u32> = Vec.with_capacity(type_ids_size)
+    i = 0u64
+    while i < type_ids_size {
+        types.push(read_u32_le(b, type_ids_off + i * 4u64)?)
+        i += 1u64
+    }
+
+    // Protos & flattened param type list
+    let protos: Vec<DexProto> = Vec.with_capacity(proto_ids_size)
+    let proto_params: Vec<u32> = Vec.new()
+    i = 0u64
+    while i < proto_ids_size {
+        let poff = proto_ids_off + i * 12u64
+        let shorty_idx = read_u32_le(b, poff)?
+        let return_type_idx = read_u32_le(b, poff + 4u64)?
+        let params_off = read_u32_le(b, poff + 8u64)?.to_u64()
+        let pstart = proto_params.len().to_u32()
+        let plen: u32 = 0u32
+        if params_off != 0u64 {
+            let count = read_u32_le(b, params_off)?.to_u64()
+            let j: u64 = 0u64
+            while j < count {
+                proto_params.push(read_u16_le(b, params_off + 4u64 + j * 2u64)?.to_u32())
+                j += 1u64
+            }
+            plen = count.to_u32()
+        }
+        protos.push(DexProto {
+            shorty_idx: shorty_idx,
+            return_type_idx: return_type_idx,
+            param_type_start: pstart,
+            param_type_len: plen,
+        })
+        i += 1u64
+    }
+
+    // Fields
+    let fields: Vec<DexFieldId> = Vec.with_capacity(field_ids_size)
+    i = 0u64
+    while i < field_ids_size {
+        let foff = field_ids_off + i * 8u64
+        fields.push(DexFieldId {
+            class_idx: read_u16_le(b, foff)?.to_u32(),
+            type_idx: read_u16_le(b, foff + 2u64)?.to_u32(),
+            name_idx: read_u32_le(b, foff + 4u64)?,
+        })
+        i += 1u64
+    }
+
+    // Methods
+    let methods: Vec<DexMethodId> = Vec.with_capacity(method_ids_size)
+    i = 0u64
+    while i < method_ids_size {
+        let moff = method_ids_off + i * 8u64
+        methods.push(DexMethodId {
+            class_idx: read_u16_le(b, moff)?.to_u32(),
+            proto_idx: read_u16_le(b, moff + 2u64)?.to_u32(),
+            name_idx: read_u32_le(b, moff + 4u64)?,
+        })
+        i += 1u64
+    }
+
+    // Class definitions
+    let classes: Vec<DexClassDef> = Vec.with_capacity(class_defs_size)
+    i = 0u64
+    while i < class_defs_size {
+        let coff = class_defs_off + i * 32u64
+        let class_idx = read_u32_le(b, coff)?
+        let access_flags = read_u32_le(b, coff + 4u64)?
+        let superclass_idx = read_u32_le(b, coff + 8u64)?
+        let class_data_off = read_u32_le(b, coff + 24u64)?.to_u64()
+
+        let static_fields: Vec<DexEncodedField> = Vec.new()
+        let instance_fields: Vec<DexEncodedField> = Vec.new()
+        let direct_methods: Vec<DexEncodedMethod> = Vec.new()
+        let virtual_methods: Vec<DexEncodedMethod> = Vec.new()
+
+        if class_data_off != 0u64 {
+            let pos = class_data_off
+            let sf_len = read_uleb128(b, mut pos)?.to_u64()
+            let if_len = read_uleb128(b, mut pos)?.to_u64()
+            let dm_len = read_uleb128(b, mut pos)?.to_u64()
+            let vm_len = read_uleb128(b, mut pos)?.to_u64()
+
+            let fidx: u32 = 0u32
+            let j: u64 = 0u64
+            while j < sf_len {
+                fidx += read_uleb128(b, mut pos)?
+                let flags = read_uleb128(b, mut pos)?
+                static_fields.push(DexEncodedField { field_idx: fidx, access_flags: flags })
+                j += 1u64
+            }
+            fidx = 0u32
+            j = 0u64
+            while j < if_len {
+                fidx += read_uleb128(b, mut pos)?
+                let flags = read_uleb128(b, mut pos)?
+                instance_fields.push(DexEncodedField { field_idx: fidx, access_flags: flags })
+                j += 1u64
+            }
+            let midx: u32 = 0u32
+            j = 0u64
+            while j < dm_len {
+                midx += read_uleb128(b, mut pos)?
+                let flags = read_uleb128(b, mut pos)?
+                let code_off = read_uleb128(b, mut pos)?.to_u64()
+                let code: Option<DexCodeItem> = if code_off != 0u64 {
+                    Option.Some(parse_code_item(b, code_off)?)
+                } else {
+                    Option.None
+                }
+                direct_methods.push(DexEncodedMethod { method_idx: midx, access_flags: flags, code: code })
+                j += 1u64
+            }
+            midx = 0u32
+            j = 0u64
+            while j < vm_len {
+                midx += read_uleb128(b, mut pos)?
+                let flags = read_uleb128(b, mut pos)?
+                let code_off = read_uleb128(b, mut pos)?.to_u64()
+                let code: Option<DexCodeItem> = if code_off != 0u64 {
+                    Option.Some(parse_code_item(b, code_off)?)
+                } else {
+                    Option.None
+                }
+                virtual_methods.push(DexEncodedMethod { method_idx: midx, access_flags: flags, code: code })
+                j += 1u64
+            }
+        }
+
+        classes.push(DexClassDef {
+            class_idx: class_idx,
+            access_flags: access_flags,
+            superclass_idx: superclass_idx,
+            static_fields: static_fields,
+            instance_fields: instance_fields,
+            direct_methods: direct_methods,
+            virtual_methods: virtual_methods,
+        })
+        i += 1u64
+    }
+
+    DexFile {
+        version: version,
+        strings: strings,
+        types: types,
+        protos: protos,
+        proto_params: proto_params,
+        fields: fields,
+        methods: methods,
+        classes: classes,
+    }
+}
+
+pub fn dex_type_name(dex: DexFile, type_idx: u32) -> str {
+    let tid = type_idx.to_u64()
+    if tid >= dex.types.len() {
+        return ""
+    }
+    let sidx = dex.types[tid].to_u64()
+    if sidx >= dex.strings.len() {
+        return ""
+    }
+    dex.strings[sidx].clone()
+}
+
+pub fn dex_string(dex: DexFile, str_idx: u32) -> str {
+    let s = str_idx.to_u64()
+    if s >= dex.strings.len() {
+        return ""
+    }
+    dex.strings[s].clone()
+}
+
+pub fn dex_method_proto_str(dex: DexFile, proto_idx: u32) -> str {
+    let pid = proto_idx.to_u64()
+    if pid >= dex.protos.len() {
+        return ""
+    }
+    dex_string(dex, dex.protos[pid].shorty_idx)
+}

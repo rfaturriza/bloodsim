@@ -4,7 +4,7 @@
 **Host Verified:** Ubuntu 24.04 `x86_64` (GLIBC 2.39, Clang 18.1.3, GCC 13.3.0, Intel Xeon Platinum 8581C)  
 **Pinned Compiler:** `anomalyco/blood` **`v0.0.26`** (`#9278c48e`, store vintage `#33f2e756`)  
 **Archive SHA-256 (`linux-x86_64`):** `48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6`  
-**Overall Status:** **Linux `x86_64` = GREEN** | macOS `arm64` & Windows `x86_64` = Pending Cross-Host Verification
+**Overall Status:** **Linux `x86_64` = GREEN** | **Windows `x86_64` = GREEN** (CI run `52454178448`: `VirtualAlloc` trampoline + stdlib) | macOS `arm64` = CI Workflow Live (queued on `macos-15`)
 
 ---
 
@@ -12,7 +12,7 @@
 
 All **four Phase 0 Pure-Blood toolchain spikes** compiled, passed `blood check` + `blood test`, and ran end-to-end on Linux `x86_64` with **zero local `.c`, `.cpp`, `.m`, or `.S` source files** — validating the default [ADR-0005](adr/0005-pure-blood-policy-and-phase-0-escape-hatch.md) Pure-Blood policy and confirming that `anomalyco/blood` v0.0.26 is significantly better equipped for `bloodsim` than originally assumed.
 
-No compiler crashes or soundness blockers were hit across the 4 spikes.
+Windows `x86_64` subsequently passed `exec-trampoline` (`VirtualAlloc` MS x64 `@indirect`) and `stdlib-bench` (`bsqlite`, `zip`, `mcp`, `binfmt`) on GitHub Actions `windows-2025` (run `52454178448`). No compiler crashes or soundness blockers were hit across the verified runs.
 
 ---
 
@@ -24,6 +24,14 @@ No compiler crashes or soundness blockers were hit across the 4 spikes.
 | **2. Dynamic C-API Offscreen Canvas → PNG** | [`spikes/phase0/c-api-canvas/`](../spikes/phase0/c-api-canvas/main.blood) | `dlopen("libcairo.so.2")` + `dlsym` + `@indirect` opaque handles (mirrors prebuilt `skia-c` ADR-0003 pattern); renders 128×128 `ARGB32` PNG (`404 bytes`), verifies raw pixel bytes & PNG magic signature | **PASS** (`blood check`, 1/1 `blood test`, `blood run`) |
 | **3. `BSIMFB01` Shm Ring + Live Attach/Detach** | [`spikes/phase0/shm-ipc/`](../spikes/phase0/shm-ipc/main.blood) | Multi-process POSIX `shm_open` triple-buffer ring (`BSIMFB01`) + TCP loopback control channel; producer boots `SemanticOnly`, viewer1 attaches (`0 → LiveAttached`, frames 1 & 2) and detaches (`→ SemanticOnly`), viewer2 **re-attaches without restart** (frame 3) and exits cleanly | **PASS** (`blood check`, 1/1 `blood test`, multi-process integration test) |
 | **4. Stdlib & First-Party Packages** | [`spikes/phase0/stdlib-bench/`](../spikes/phase0/stdlib-bench/main.blood) | Verifies `std.SecureMap`, `std.tasks.Tasks.Deterministic`, **`pkg/bsqlite` + `std.sys.MemFs`** (open memory DB, `set_clock_wall_ns`, transaction rollback), **`pkg/zip`** (deflated `classes.dex` roundtrip), **`pkg/mcp`** (`2026-07-28` `server/discover`), and **`pkg/binfmt`** (`parse_elf64`) | **PASS** (`blood check`, 6/6 `blood test`, `blood run`) |
+
+### Cross-OS CI Matrix (`phase0-verify` run `52454178448`, commit `5c05cb1`)
+
+| Target | Runner | Coverage | Result |
+| :--- | :--- | :--- | :--- |
+| **`linux-x86_64`** | `ubuntu-latest` | All 4 spikes (`exec-trampoline`, `c-api-canvas`, `shm-ipc`, `stdlib-bench`) | **PASS** (`success`) |
+| **`windows-x86_64`** | `windows-2025` | `exec-trampoline` (`VirtualAlloc` MS x64 `@indirect` + `VirtualProtect`/`VirtualFree`) + `stdlib-bench` (`bsqlite`, `zip`, `mcp`, `binfmt`) | **PASS** (`success`) |
+| **`macos-arm64`** | `macos-15` | Darwin `MAP_JIT`, Homebrew `libcairo.2.dylib`, `O_CREAT=512` `shm_open`, and `stdlib-bench` | **Queued** (runner pending assignment) |
 
 ---
 
@@ -69,9 +77,11 @@ No compiler crashes or soundness blockers were hit across the 4 spikes.
 ## 5. Remaining Phase 0 Items (Honest Status)
 
 - **Linux Desktop `pkg/ui`:** Not tested on this headless CI VM because `wgpu-native v29` is not installed and the VM runs Clang `18.1.3` (Blood's README specifies **Clang 19+** and `wgpu-native v29` in `/usr/local` for Linux desktop GPU windows, plus Wayland/XCB/xkbcommon/FreeType/HarfBuzz/Fontconfig).
-- **macOS Apple Silicon (`arm64`):** Still pending native runner verification (`MAP_JIT` / `pthread_jit_write_protect_np`, `arm64` machine-code emission, `pkg/ui` Metal window, `@objc_block` `WKWebView` probe).
-- **Windows (`x86_64`):** Still pending native runner verification (Blood Windows toolchain is marked experimental; must verify `VirtualAlloc`/`VirtualProtect` RW→RX trampolines, `CreateFileMappingW` Shm Ring, COM `WebView2`, and SEH boundary behavior).
+- **macOS Apple Silicon (`arm64`):** CI workflow is live on `macos-15` (run `52454178448` currently queued); native execution remains open for `MAP_JIT` / `pthread_jit_write_protect_np`, `arm64` machine-code emission, Homebrew `libcairo.2.dylib`, `O_CREAT=512` `shm_open`, `pkg/ui` Metal window, and `@objc_block` `WKWebView` probe.
+- **Windows (`x86_64`):** `VirtualAlloc`/`VirtualProtect`/`VirtualFree` RW→RX MS x64 trampolines (`@indirect`) and `stdlib-bench` (`bsqlite`, `zip`, `mcp`, `binfmt`) **PASSED** on `windows-2025` (CI run `52454178448`). Remaining Windows checks: `CreateFileMappingW` Shm Ring, COM `WebView2`, and SEH boundary behavior.
 
 ### Gate 0 Conclusion
-- **Linux `x86_64` Headless Core:** **GREEN — Proceed to Phase 1 (`packages/vm-core` + `packages/aosp-bridge` foundations)** while keeping macOS `arm64` and Windows `x86_64` Phase 0 cross-host gates explicitly open until verified on native hosts or GitHub Actions runners.
-- **[ADR-0005](adr/0005-pure-blood-policy-and-phase-0-escape-hatch.md):** Default Pure-Blood policy holds without amendment on Linux `x86_64`.
+- **Linux `x86_64` Headless Core:** **GREEN** (all 4 spikes passing; Phase 1 Vertical Slice #1 implemented in `packages/vm-core`, `packages/aosp-bridge`, and `packages/cli`).
+- **Windows `x86_64` Core Primitives (`exec-trampoline` + `stdlib-bench`):** **GREEN** on `windows-2025` (CI run `52454178448`); Shm Ring, COM `WebView2`, and SEH boundary checks remain open.
+- **macOS `arm64`:** Pending queued `macos-15` CI runner completion.
+- **[ADR-0005](adr/0005-pure-blood-policy-and-phase-0-escape-hatch.md):** Default Pure-Blood policy holds without amendment on Linux `x86_64` and for the verified Windows `x86_64` primitives.

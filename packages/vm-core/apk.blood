@@ -1,0 +1,145 @@
+// Fail-closed APK archive loader built on Blood's pure-Blood pkg/zip.
+namespace vm_core
+
+@derive(Eq, Show)
+pub enum ApkError {
+    Zip(zip.Error),
+    Dex(DexError),
+    NoDexFound,
+}
+
+pub struct ApkArchive {
+    pub dex_files: Vec<DexFile>,
+    pub manifest_bytes: Vec<u8>,
+    pub arsc_bytes: Vec<u8>,
+    pub native_abis: Vec<str>,
+    pub native_libs: Vec<str>,
+}
+
+fn starts_with_str(s: str, prefix: str) -> bool {
+    if s.len() < prefix.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < prefix.len() {
+        if s.byte(i) != prefix.byte(i) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+fn ends_with_str(s: str, suffix: str) -> bool {
+    if s.len() < suffix.len() {
+        return false
+    }
+    let base = s.len() - suffix.len()
+    let i: u64 = 0u64
+    while i < suffix.len() {
+        if s.byte(base + i) != suffix.byte(i) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+fn extract_abi_segment(entry_name: str) -> Option<str> {
+    // Expect "lib/<abi>/<file>.so"
+    if !starts_with_str(entry_name, "lib/") || !ends_with_str(entry_name, ".so") {
+        return Option.None
+    }
+    let out: Vec<u8> = Vec.new()
+    let i: u64 = 4u64
+    while i < entry_name.len() {
+        let ch = entry_name.byte(i)
+        if ch == 47u8 { // '/'
+            if out.len() == 0u64 {
+                return Option.None
+            }
+            return Option.Some(std.text.from_utf8_lossy(out))
+        }
+        out.push(ch)
+        i += 1u64
+    }
+    Option.None
+}
+
+fn push_unique_str(mut list: Vec<str>, item: str) {
+    let i: u64 = 0u64
+    while i < list.len() {
+        if list[i] == item {
+            return
+        }
+        i += 1u64
+    }
+    list.push(item.clone())
+}
+
+pub fn load_apk(bytes: [u8]) -> ApkArchive fails { ApkError } {
+    let opts = zip.Options {}
+    let archive = try {
+        zip.Archive.from_bytes_with(bytes, opts)?
+    } catch {
+        e => fail ApkError.Zip(e)
+    }
+
+    let dex_files: Vec<DexFile> = Vec.new()
+    let manifest_bytes: Vec<u8> = Vec.new()
+    let arsc_bytes: Vec<u8> = Vec.new()
+    let native_abis: Vec<str> = Vec.new()
+    let native_libs: Vec<str> = Vec.new()
+
+    let entries = archive.entries()
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let name = entries[i].path
+        if starts_with_str(name, "classes") && ends_with_str(name, ".dex") {
+            let dex_bytes = try {
+                archive.bytes_at(i, opts)?
+            } catch {
+                e => fail ApkError.Zip(e)
+            }
+            let dex = try {
+                parse_dex(dex_bytes)?
+            } catch {
+                e => fail ApkError.Dex(e)
+            }
+            dex_files.push(dex)
+        } else if name == "AndroidManifest.xml" {
+            manifest_bytes = try {
+                archive.bytes_at(i, opts)?
+            } catch {
+                e => fail ApkError.Zip(e)
+            }
+        } else if name == "resources.arsc" {
+            arsc_bytes = try {
+                archive.bytes_at(i, opts)?
+            } catch {
+                e => fail ApkError.Zip(e)
+            }
+        } else {
+            match extract_abi_segment(name) {
+                .Some(abi) => {
+                    push_unique_str(mut native_abis, abi)
+                    native_libs.push(name.clone())
+                },
+                .None => {},
+            }
+        }
+        i += 1u64
+    }
+
+    if dex_files.len() == 0u64 {
+        fail ApkError.NoDexFound
+    }
+
+    ApkArchive {
+        dex_files: dex_files,
+        manifest_bytes: manifest_bytes,
+        arsc_bytes: arsc_bytes,
+        native_abis: native_abis,
+        native_libs: native_libs,
+    }
+}

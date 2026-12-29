@@ -1,0 +1,8 @@
+Package {
+    name: "aosp_bridge"
+    caps: [.Clock, .Fs, .Stdio]
+    deps: [
+        Dep { name: "vm_core", source: .Path { path: "../vm-core" } },
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] },
+    ]
+}

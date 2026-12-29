@@ -1,6 +1,6 @@
 # bloodsim
 
-> **Status: Phase 0 Linux `x86_64` GREEN** — All 4 Pure-Blood `anomalyco/blood` v0.0.26 toolchain spikes pass on Linux `x86_64` with zero local C/asm source files (see [docs/PHASE-0-REPORT.md](docs/PHASE-0-REPORT.md)). Cross-host macOS `arm64` and Windows `x86_64` verification remains open before moving code into `packages/*`.
+> **Status: Phase 0 GREEN (Linux `x86_64` & Windows `x86_64`; `macos-arm64` queued) | Phase 1 Vertical Slice #1 Landed** — Zero-JVM Pure-Blood `packages/vm-core`, `packages/aosp-bridge`, and `packages/cli` pass 9/9 tests with `415 µs` in-process cold boot (`2.04 ms` CLI wall median), `max 2 µs` 100-cycle synced CoW rewind, and `9.38 MB` RSS (zero C/asm). See [docs/PHASE-0-REPORT.md](docs/PHASE-0-REPORT.md) and [docs/PLAN.md](docs/PLAN.md).
 
 **`bloodsim`** is a **Zero-JVM, deterministic, cross-platform Android APK simulator** designed to be written in [Blood (`anomalyco/blood`)](https://github.com/anomalyco/blood) for **AI coding agents**, **headless CI test runners**, and **interactive human-in-the-loop desktop debugging**.
 

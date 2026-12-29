@@ -1,0 +1,367 @@
+// Minimal Pure-Blood DEX 039 encoder for constructing valid binary .dex & .apk
+// fixtures in unit tests and benchmarks without committing binary blobs to Git.
+namespace vm_core
+
+pub struct BuildField {
+    pub class_idx: u16,
+    pub type_idx: u16,
+    pub name_idx: u32,
+}
+
+pub struct BuildMethod {
+    pub class_idx: u16,
+    pub proto_idx: u16,
+    pub name_idx: u32,
+}
+
+pub struct BuildEncodedField {
+    pub field_idx: u32,
+    pub access_flags: u32,
+}
+
+pub struct BuildEncodedMethod {
+    pub method_idx: u32,
+    pub access_flags: u32,
+    pub registers_size: u16,
+    pub ins_size: u16,
+    pub outs_size: u16,
+    pub insns: Vec<u16>,
+    pub try_start: u32,
+    pub try_count: u16,
+    pub catch_all_addr: Option<u32>,
+}
+
+pub struct BuildClass {
+    pub class_idx: u32,
+    pub access_flags: u32,
+    pub superclass_idx: u32,
+    pub static_fields: Vec<BuildEncodedField>,
+    pub instance_fields: Vec<BuildEncodedField>,
+    pub direct_methods: Vec<BuildEncodedMethod>,
+    pub virtual_methods: Vec<BuildEncodedMethod>,
+}
+
+pub struct DexBuilder {
+    pub strings: Vec<str>,
+    pub types: Vec<u32>,
+    pub protos: Vec<u32>, // shorty_idx; return_type_idx = void/int inferred from shorty[0]
+    pub fields: Vec<BuildField>,
+    pub methods: Vec<BuildMethod>,
+    pub classes: Vec<BuildClass>,
+}
+
+pub fn new_dex_builder() -> DexBuilder {
+    DexBuilder {
+        strings: Vec.new(),
+        types: Vec.new(),
+        protos: Vec.new(),
+        fields: Vec.new(),
+        methods: Vec.new(),
+        classes: Vec.new(),
+    }
+}
+
+pub fn db_add_str(mut b: DexBuilder, s: str) -> u32 {
+    let i: u64 = 0u64
+    while i < b.strings.len() {
+        if b.strings[i] == s {
+            return i.to_u32()
+        }
+        i += 1u64
+    }
+    let idx = b.strings.len().to_u32()
+    b.strings.push(s.clone())
+    idx
+}
+
+pub fn db_add_type(mut b: DexBuilder, desc: str) -> u32 {
+    let sidx = db_add_str(mut b, desc)
+    let i: u64 = 0u64
+    while i < b.types.len() {
+        if b.types[i] == sidx {
+            return i.to_u32()
+        }
+        i += 1u64
+    }
+    let idx = b.types.len().to_u32()
+    b.types.push(sidx)
+    idx
+}
+
+pub fn db_add_proto(mut b: DexBuilder, shorty: str) -> u32 {
+    let sidx = db_add_str(mut b, shorty)
+    let idx = b.protos.len().to_u32()
+    b.protos.push(sidx)
+    idx
+}
+
+pub fn db_add_field(mut b: DexBuilder, class_desc: str, type_desc: str, name: str) -> u32 {
+    let cidx = db_add_type(mut b, class_desc).to_u16()
+    let tidx = db_add_type(mut b, type_desc).to_u16()
+    let nidx = db_add_str(mut b, name)
+    let idx = b.fields.len().to_u32()
+    b.fields.push(BuildField { class_idx: cidx, type_idx: tidx, name_idx: nidx })
+    idx
+}
+
+pub fn db_add_method(mut b: DexBuilder, class_desc: str, shorty: str, name: str) -> u32 {
+    let cidx = db_add_type(mut b, class_desc).to_u16()
+    let pidx = db_add_proto(mut b, shorty).to_u16()
+    let nidx = db_add_str(mut b, name)
+    let idx = b.methods.len().to_u32()
+    b.methods.push(BuildMethod { class_idx: cidx, proto_idx: pidx, name_idx: nidx })
+    idx
+}
+
+fn push_uleb128(mut out: std.bytes.Bytes, v: u32) {
+    let cur = v
+    let done = false
+    while !done {
+        let byte = (cur & 0x7Fu32).to_u8()
+        cur = cur >> 7u32
+        if cur == 0u32 {
+            out.push_byte(byte)
+            done = true
+        } else {
+            out.push_byte(byte | 0x80u8)
+        }
+    }
+}
+
+fn pad4(mut out: std.bytes.Bytes) {
+    while (out.len() & 3u64) != 0u64 {
+        out.push_byte(0u8)
+    }
+}
+
+fn patch_u32_le(mut out: std.bytes.Bytes, off: u64, v: u32) {
+    out.copy_from_slice(off, [
+        (v & 0xFFu32).to_u8(),
+        ((v >> 8u32) & 0xFFu32).to_u8(),
+        ((v >> 16u32) & 0xFFu32).to_u8(),
+        ((v >> 24u32) & 0xFFu32).to_u8(),
+    ], 0u64, 4u64)
+}
+
+pub fn db_build(b: DexBuilder) -> Vec<u8> {
+    let header_len: u64 = 112u64
+    let str_ids_off = header_len.to_u32()
+    let type_ids_off = str_ids_off + (b.strings.len() * 4u64).to_u32()
+    let proto_ids_off = type_ids_off + (b.types.len() * 4u64).to_u32()
+    let field_ids_off = proto_ids_off + (b.protos.len() * 12u64).to_u32()
+    let method_ids_off = field_ids_off + (b.fields.len() * 8u64).to_u32()
+    let class_defs_off = method_ids_off + (b.methods.len() * 8u64).to_u32()
+    let data_start = class_defs_off + (b.classes.len() * 32u64).to_u32()
+
+    let out = std.bytes.Bytes.new()
+    // 112-byte header placeholder
+    let z: u64 = 0u64
+    while z < data_start.to_u64() {
+        out.push_byte(0u8)
+        z += 1u64
+    }
+
+    // Write magic "dex\n039\0"
+    out.copy_from_slice(0u64, [0x64u8, 0x65u8, 0x78u8, 0x0Au8, 0x30u8, 0x33u8, 0x39u8, 0x00u8], 0u64, 8u64)
+    patch_u32_le(mut out, 36u64, 112u32)          // header_size
+    patch_u32_le(mut out, 40u64, 0x12345678u32)   // ENDIAN_CONSTANT
+    patch_u32_le(mut out, 56u64, b.strings.len().to_u32())
+    patch_u32_le(mut out, 60u64, str_ids_off)
+    patch_u32_le(mut out, 64u64, b.types.len().to_u32())
+    patch_u32_le(mut out, 68u64, type_ids_off)
+    patch_u32_le(mut out, 72u64, b.protos.len().to_u32())
+    patch_u32_le(mut out, 76u64, proto_ids_off)
+    patch_u32_le(mut out, 80u64, b.fields.len().to_u32())
+    patch_u32_le(mut out, 84u64, field_ids_off)
+    patch_u32_le(mut out, 88u64, b.methods.len().to_u32())
+    patch_u32_le(mut out, 92u64, method_ids_off)
+    patch_u32_le(mut out, 96u64, b.classes.len().to_u32())
+    patch_u32_le(mut out, 100u64, class_defs_off)
+
+    // Emit string_data_items and patch string_id_item offsets
+    let i: u64 = 0u64
+    while i < b.strings.len() {
+        let off = out.len().to_u32()
+        patch_u32_le(mut out, str_ids_off.to_u64() + i * 4u64, off)
+        let s = b.strings[i]
+        push_uleb128(mut out, s.len().to_u32())
+        out.push_str(s)
+        out.push_byte(0u8)
+        i += 1u64
+    }
+
+    // Patch type_ids
+    i = 0u64
+    while i < b.types.len() {
+        patch_u32_le(mut out, type_ids_off.to_u64() + i * 4u64, b.types[i])
+        i += 1u64
+    }
+
+    // Patch proto_ids
+    i = 0u64
+    while i < b.protos.len() {
+        let poff = proto_ids_off.to_u64() + i * 12u64
+        patch_u32_le(mut out, poff, b.protos[i])
+        patch_u32_le(mut out, poff + 4u64, 0u32)
+        patch_u32_le(mut out, poff + 8u64, 0u32)
+        i += 1u64
+    }
+
+    // Patch field_ids
+    i = 0u64
+    while i < b.fields.len() {
+        let f = b.fields[i]
+        let foff = field_ids_off.to_u64() + i * 8u64
+        patch_u32_le(mut out, foff, f.class_idx.to_u32() | (f.type_idx.to_u32() << 16u32))
+        patch_u32_le(mut out, foff + 4u64, f.name_idx)
+        i += 1u64
+    }
+
+    // Patch method_ids
+    i = 0u64
+    while i < b.methods.len() {
+        let m = b.methods[i]
+        let moff = method_ids_off.to_u64() + i * 8u64
+        patch_u32_le(mut out, moff, m.class_idx.to_u32() | (m.proto_idx.to_u32() << 16u32))
+        patch_u32_le(mut out, moff + 4u64, m.name_idx)
+        i += 1u64
+    }
+
+    // Emit code_items and class_data_items for each class
+    i = 0u64
+    while i < b.classes.len() {
+        let cls = b.classes[i]
+        let dm_code_offs: Vec<u32> = Vec.new()
+        let j: u64 = 0u64
+        while j < cls.direct_methods.len() {
+            let m = cls.direct_methods[j]
+            if m.insns.len() == 0u64 {
+                dm_code_offs.push(0u32)
+            } else {
+                pad4(mut out)
+                dm_code_offs.push(out.len().to_u32())
+                let has_try = m.catch_all_addr is .Some(_)
+                out.push_u16_le(m.registers_size)
+                out.push_u16_le(m.ins_size)
+                out.push_u16_le(m.outs_size)
+                out.push_u16_le(if has_try { 1u16 } else { 0u16 })
+                out.push_u32_le(0u32) // debug_info_off
+                out.push_u32_le(m.insns.len().to_u32())
+                let k: u64 = 0u64
+                while k < m.insns.len() {
+                    out.push_u16_le(m.insns[k])
+                    k += 1u64
+                }
+                match m.catch_all_addr {
+                    .Some(ca) => {
+                        if (m.insns.len() & 1u64) == 1u64 {
+                            out.push_u16_le(0u16)
+                        }
+                        out.push_u32_le(m.try_start)
+                        out.push_u16_le(m.try_count)
+                        out.push_u16_le(1u16) // handler offset right after list size byte
+                        out.push_byte(1u8)    // encoded_catch_handler_list.size = 1
+                        out.push_byte(0u8)    // sleb128(0) -> 0 typed pairs + catch_all
+                        push_uleb128(mut out, ca)
+                    },
+                    .None => {},
+                }
+            }
+            j += 1u64
+        }
+
+        let vm_code_offs: Vec<u32> = Vec.new()
+        j = 0u64
+        while j < cls.virtual_methods.len() {
+            let m = cls.virtual_methods[j]
+            if m.insns.len() == 0u64 {
+                vm_code_offs.push(0u32)
+            } else {
+                pad4(mut out)
+                vm_code_offs.push(out.len().to_u32())
+                let has_try = m.catch_all_addr is .Some(_)
+                out.push_u16_le(m.registers_size)
+                out.push_u16_le(m.ins_size)
+                out.push_u16_le(m.outs_size)
+                out.push_u16_le(if has_try { 1u16 } else { 0u16 })
+                out.push_u32_le(0u32)
+                out.push_u32_le(m.insns.len().to_u32())
+                let k: u64 = 0u64
+                while k < m.insns.len() {
+                    out.push_u16_le(m.insns[k])
+                    k += 1u64
+                }
+                match m.catch_all_addr {
+                    .Some(ca) => {
+                        if (m.insns.len() & 1u64) == 1u64 {
+                            out.push_u16_le(0u16)
+                        }
+                        out.push_u32_le(m.try_start)
+                        out.push_u16_le(m.try_count)
+                        out.push_u16_le(1u16)
+                        out.push_byte(1u8)
+                        out.push_byte(0u8)
+                        push_uleb128(mut out, ca)
+                    },
+                    .None => {},
+                }
+            }
+            j += 1u64
+        }
+
+        let cdata_off = out.len().to_u32()
+        push_uleb128(mut out, cls.static_fields.len().to_u32())
+        push_uleb128(mut out, cls.instance_fields.len().to_u32())
+        push_uleb128(mut out, cls.direct_methods.len().to_u32())
+        push_uleb128(mut out, cls.virtual_methods.len().to_u32())
+
+        let prev: u32 = 0u32
+        j = 0u64
+        while j < cls.static_fields.len() {
+            let f = cls.static_fields[j]
+            push_uleb128(mut out, f.field_idx - prev)
+            prev = f.field_idx
+            push_uleb128(mut out, f.access_flags)
+            j += 1u64
+        }
+        prev = 0u32
+        j = 0u64
+        while j < cls.instance_fields.len() {
+            let f = cls.instance_fields[j]
+            push_uleb128(mut out, f.field_idx - prev)
+            prev = f.field_idx
+            push_uleb128(mut out, f.access_flags)
+            j += 1u64
+        }
+        prev = 0u32
+        j = 0u64
+        while j < cls.direct_methods.len() {
+            let m = cls.direct_methods[j]
+            push_uleb128(mut out, m.method_idx - prev)
+            prev = m.method_idx
+            push_uleb128(mut out, m.access_flags)
+            push_uleb128(mut out, dm_code_offs[j])
+            j += 1u64
+        }
+        prev = 0u32
+        j = 0u64
+        while j < cls.virtual_methods.len() {
+            let m = cls.virtual_methods[j]
+            push_uleb128(mut out, m.method_idx - prev)
+            prev = m.method_idx
+            push_uleb128(mut out, m.access_flags)
+            push_uleb128(mut out, vm_code_offs[j])
+            j += 1u64
+        }
+
+        let coff = class_defs_off.to_u64() + i * 32u64
+        patch_u32_le(mut out, coff, cls.class_idx)
+        patch_u32_le(mut out, coff + 4u64, cls.access_flags)
+        patch_u32_le(mut out, coff + 8u64, cls.superclass_idx)
+        patch_u32_le(mut out, coff + 24u64, cdata_off)
+        i += 1u64
+    }
+
+    patch_u32_le(mut out, 32u64, out.len().to_u32()) // file_size
+    out.into_vec()
+}

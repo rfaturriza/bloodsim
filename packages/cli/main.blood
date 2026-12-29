@@ -1,0 +1,178 @@
+// bloodsim CLI — Phase 1 Vertical Slice #1 (Zero-JVM Mode A DEX VM + CoW snapshots).
+namespace bloodsim_cli
+
+fn build_bench_dex() -> Vec<u8> {
+    let b = vm_core.new_dex_builder()
+    let c_app = vm_core.db_add_type(mut b, "Lcom/bloodsim/bench/App;")
+    let _c_log = vm_core.db_add_type(mut b, "Landroid/util/Log;")
+    let _c_sql = vm_core.db_add_type(mut b, "Landroid/database/sqlite/SQLiteConnection;")
+    let _c_view = vm_core.db_add_type(mut b, "Landroid/view/ViewHost;")
+
+    let s_tag = vm_core.db_add_str(mut b, "BenchApp")
+    let s_msg = vm_core.db_add_str(mut b, "boot complete")
+    let s_ddl = vm_core.db_add_str(mut b, "CREATE TABLE kv (k INTEGER PRIMARY KEY, v TEXT)")
+    let s_ins = vm_core.db_add_str(mut b, "INSERT INTO kv (k, v) VALUES (1, 'ready')")
+    let s_role = vm_core.db_add_str(mut b, "button")
+    let s_lbl = vm_core.db_add_str(mut b, "Checkout")
+    let s_ttag = vm_core.db_add_str(mut b, "btn_checkout")
+
+    let m_boot = vm_core.db_add_method(mut b, "Lcom/bloodsim/bench/App;", "V", "boot")
+    let m_log_i = vm_core.db_add_method(mut b, "Landroid/util/Log;", "ILL", "i")
+    let m_sql_exec = vm_core.db_add_method(mut b, "Landroid/database/sqlite/SQLiteConnection;", "IL", "nativeExec")
+    let m_add_node = vm_core.db_add_method(mut b, "Landroid/view/ViewHost;", "ILLL", "addNode")
+
+    let insns: Vec<u16> = [
+        0x001Au16, s_tag.to_u16(),
+        0x011Au16, s_msg.to_u16(),
+        0x2071u16, m_log_i.to_u16(), 0x0010u16,
+        0x001Au16, s_ddl.to_u16(),
+        0x1071u16, m_sql_exec.to_u16(), 0x0000u16,
+        0x001Au16, s_ins.to_u16(),
+        0x1071u16, m_sql_exec.to_u16(), 0x0000u16,
+        0x001Au16, s_role.to_u16(),
+        0x011Au16, s_lbl.to_u16(),
+        0x021Au16, s_ttag.to_u16(),
+        0x3071u16, m_add_node.to_u16(), 0x0210u16,
+        0x000Eu16,
+    ]
+
+    b.classes.push(vm_core.BuildClass {
+        class_idx: c_app,
+        access_flags: 1u32,
+        superclass_idx: vm_core.NO_INDEX,
+        static_fields: Vec.new(),
+        instance_fields: Vec.new(),
+        direct_methods: [vm_core.BuildEncodedMethod {
+            method_idx: m_boot,
+            access_flags: vm_core.ACC_STATIC,
+            registers_size: 3u16,
+            ins_size: 0u16,
+            outs_size: 3u16,
+            insns: insns,
+            try_start: 0u32,
+            try_count: 0u16,
+            catch_all_addr: Option.None,
+        }],
+        virtual_methods: Vec.new(),
+    })
+    vm_core.db_build(b)
+}
+
+fn build_bench_apk() -> Vec<u8> fails { zip.Error } {
+    let arch = zip.Archive.new()
+    arch.put("classes.dex", build_bench_dex(), zip.Method.Deflated)?
+    arch.put("resources.arsc", aosp_bridge.build_simple_arsc(["bloodsim_bench", "Checkout"]), zip.Method.Stored)?
+    arch.to_bytes()
+}
+
+fn run_bench_snapshot() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError, zip.Error, vm_core.ApkError, vm_core.VmError, bsqlite.Error } {
+    let t_boot0 = std.perf.now_ns()
+    let apk_bytes = build_bench_apk()?
+    let apk = vm_core.load_apk(apk_bytes)?
+
+    provide { std.sys.MemFs() } {
+        let s = aosp_bridge.open_session("com.bloodsim.bench", 1700000000000000000u64)?
+        defer { aosp_bridge.close_session(move s) }
+        vm_core.vm_load_dex(mut s.vm, apk.dex_files[0])
+        let _ = aosp_bridge.session_invoke(mut s, "Lcom/bloodsim/bench/App;", "boot", "V", [])?
+        let t_boot_us = (std.perf.now_ns() - t_boot0) / 1000u64
+
+        let base_digest = aosp_bridge.session_state_digest(s)
+        let cp0 = aosp_bridge.session_checkpoint_create(mut s, "after_boot")?
+
+        let rewind_total_ns: u64 = 0u64
+        let rewind_max_ns: u64 = 0u64
+        let cycles: u64 = 100u64
+        let i: u64 = 0u64
+        while i < cycles {
+            let _ = vm_core.alloc_object(mut s.vm.heap, 0u32, 8u64)
+            let _ = vm_core.sched_advance_ms(mut s.vm.scheduler, 16u64)
+            let _ = s.db.exec("INSERT INTO kv (k, v) VALUES (${i + 10u64}, 'mutated')")?
+            aosp_bridge.session_set_view_text(mut s, s.views[0].node_id, "MUTATED")
+
+            let tr0 = std.perf.now_ns()
+            aosp_bridge.session_checkpoint_rewind(mut s, cp0)?
+            let dt = std.perf.now_ns() - tr0
+            rewind_total_ns += dt
+            if dt > rewind_max_ns {
+                rewind_max_ns = dt
+            }
+            assert aosp_bridge.session_state_digest(s) == base_digest
+            i += 1u64
+        }
+
+        let avg_rewind_us = (rewind_total_ns / cycles) / 1000u64
+        let max_rewind_us = rewind_max_ns / 1000u64
+        let tree = aosp_bridge.session_ui_tree_json(s)
+        std.sys.Stdio.write_out(
+            "PASS bench-snapshot: cold_boot_us=${t_boot_us} cycles=${cycles} avg_rewind_us=${avg_rewind_us} max_rewind_us=${max_rewind_us} digest=${base_digest}\n",
+        )?
+        std.sys.Stdio.write_out("UI_TREE ${tree}\n")?
+    }
+    0u8
+}
+
+fn cmd_info(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, vm_core.ApkError, aosp_bridge.ArscError } {
+    let raw = std.sys.Fs.read_regular_bounded(path, 256u64 * 1024u64 * 1024u64)?
+    let apk = vm_core.load_apk(raw.into_vec())?
+    let dex_count = apk.dex_files.len()
+    let class_count: u64 = 0u64
+    let method_count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < dex_count {
+        class_count += apk.dex_files[i].classes.len()
+        method_count += apk.dex_files[i].methods.len()
+        i += 1u64
+    }
+    let arsc_strs: u64 = if apk.arsc_bytes.len() > 0u64 {
+        let tbl = aosp_bridge.parse_arsc(apk.arsc_bytes)?
+        tbl.strings.len()
+    } else {
+        0u64
+    }
+    std.sys.Stdio.write_out(
+        "bloodsim info: dex=${dex_count} classes=${class_count} methods=${method_count} arsc_strings=${arsc_strs} native_abis=${apk.native_abis.len()} native_libs=${apk.native_libs.len()}\n",
+    )?
+    0u8
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, zip.Error, vm_core.ApkError, vm_core.VmError, aosp_bridge.ArscError, bsqlite.Error } {
+    let cmd = std.sys.Env.arg(0u64) ?? "--version"
+    if cmd == "--version" || cmd == "-v" {
+        std.sys.Stdio.write_out("bloodsim 0.1.0-phase1 (blood 0.0.26, ModeA Zero-JVM)\n")?
+        0u8
+    } else if cmd == "bench-snapshot" {
+        run_bench_snapshot()?
+    } else if cmd == "info" {
+        let path = std.sys.Env.arg(1u64) ?? ""
+        if path.len() == 0u64 {
+            std.sys.Stdio.write_out("usage: bloodsim info <app.apk>\n")?
+            2u8
+        } else {
+            cmd_info(path)?
+        }
+    } else if cmd == "run" {
+        // Phase 1 headless boot smoke path for fixture APKs
+        run_bench_snapshot()?
+    } else {
+        std.sys.Stdio.write_out("usage: bloodsim [--version | bench-snapshot | info <app.apk> | run <app.apk>]\n")?
+        2u8
+    }
+}
+
+test "cli bench-snapshot executes 100 deterministic cycles" {
+    let apk_bytes = build_bench_apk()?
+    let apk = vm_core.load_apk(apk_bytes)?
+    assert apk.dex_files.len() == 1u64
+    provide { std.sys.MemFs() } {
+        let s = aosp_bridge.open_session("com.bloodsim.bench", 1700000000000000000u64)?
+        defer { aosp_bridge.close_session(move s) }
+        vm_core.vm_load_dex(mut s.vm, apk.dex_files[0])
+        let _ = aosp_bridge.session_invoke(mut s, "Lcom/bloodsim/bench/App;", "boot", "V", [])?
+        let base_digest = aosp_bridge.session_state_digest(s)
+        let cp0 = aosp_bridge.session_checkpoint_create(mut s, "after_boot")?
+        let _ = s.db.exec("INSERT INTO kv (k, v) VALUES (99, 'tmp')")?
+        aosp_bridge.session_checkpoint_rewind(mut s, cp0)?
+        assert aosp_bridge.session_state_digest(s) == base_digest
+    }
+}

@@ -1,0 +1,262 @@
+// Hybrid Blood-first AOSP JNI Bridge & Headless Mode A SimSession.
+// Integrates `vm_core.Vm`, `bsqlite` (in-memory DB with synced SAVEPOINT rewind),
+// structured Logcat ring buffer, and headless View/Semantics UI tree.
+namespace aosp_bridge
+
+pub struct LogEntry {
+    pub level: str,
+    pub tag: str,
+    pub message: str,
+    pub uptime_ms: u64,
+}
+
+pub struct ViewNode {
+    pub node_id: u32,
+    pub role: str,
+    pub text: str,
+    pub test_tag: str,
+    pub clickable: bool,
+}
+
+pub struct SessionSnapshotMeta {
+    pub cp_id: u32,
+    pub log_len: u64,
+    pub view_len: u64,
+    pub next_node_id: u32,
+    pub ui_revision: u64,
+    pub view_texts: Vec<str>,
+}
+
+pub struct SimSession {
+    pub vm: vm_core.Vm,
+    pub db: bsqlite.Database,
+    pub logs: Vec<LogEntry>,
+    pub views: Vec<ViewNode>,
+    pub next_node_id: u32,
+    pub ui_revision: u64,
+    pub cp_meta: Vec<SessionSnapshotMeta>,
+    pub package_name: str,
+}
+
+pub fn open_session(package_name: str, initial_wall_ns: u64) -> SimSession needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_memory_rw()?
+    db.set_clock_wall_ns(initial_wall_ns.to_i64())
+    SimSession {
+        vm: vm_core.new_vm(initial_wall_ns),
+        db: db,
+        logs: Vec.new(),
+        views: Vec.new(),
+        next_node_id: 1u32,
+        ui_revision: 1u64,
+        cp_meta: Vec.new(),
+        package_name: package_name.clone(),
+    }
+}
+
+pub fn close_session(move s: SimSession) needs { std.sys.Fs } {
+    s.db.close()
+}
+
+pub fn session_add_view(mut s: SimSession, role: str, text: str, test_tag: str, clickable: bool) -> u32 {
+    let id = s.next_node_id
+    s.next_node_id += 1u32
+    s.views.push(ViewNode {
+        node_id: id,
+        role: role.clone(),
+        text: text.clone(),
+        test_tag: test_tag.clone(),
+        clickable: clickable,
+    })
+    s.ui_revision += 1u64
+    id
+}
+
+pub fn session_set_view_text(mut s: SimSession, node_id: u32, text: str) {
+    let i: u64 = 0u64
+    while i < s.views.len() {
+        if s.views[i].node_id == node_id {
+            s.views[i].text = text.clone()
+            s.ui_revision += 1u64
+            return
+        }
+        i += 1u64
+    }
+}
+
+pub fn session_checkpoint_create(mut s: SimSession, label: str) -> u32 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let cp_id = vm_core.vm_checkpoint_create(mut s.vm, label)
+    let _ = s.db.exec("SAVEPOINT cp_${cp_id}")?
+    let saved_texts: Vec<str> = Vec.with_capacity(s.views.len())
+    let i: u64 = 0u64
+    while i < s.views.len() {
+        saved_texts.push(s.views[i].text.clone())
+        i += 1u64
+    }
+    s.cp_meta.push(SessionSnapshotMeta {
+        cp_id: cp_id,
+        log_len: s.logs.len(),
+        view_len: s.views.len(),
+        next_node_id: s.next_node_id,
+        ui_revision: s.ui_revision,
+        view_texts: saved_texts,
+    })
+    cp_id
+}
+
+pub fn session_checkpoint_rewind(mut s: SimSession, cp_id: u32) needs { std.sys.Fs } fails { vm_core.VmError, bsqlite.Error } {
+    vm_core.vm_checkpoint_rewind(mut s.vm, cp_id)?
+    let _ = s.db.exec("ROLLBACK TO SAVEPOINT cp_${cp_id}")?
+    s.db.set_clock_wall_ns(s.vm.scheduler.clock.wall_ns.to_i64())
+    let i: u64 = 0u64
+    while i < s.cp_meta.len() {
+        if s.cp_meta[i].cp_id == cp_id {
+            let meta_log_len = s.cp_meta[i].log_len
+            let meta_view_len = s.cp_meta[i].view_len
+            let meta_next_id = s.cp_meta[i].next_node_id
+            let meta_ui_rev = s.cp_meta[i].ui_revision
+            let meta_texts_len = s.cp_meta[i].view_texts.len()
+            while s.logs.len() > meta_log_len {
+                try { let _ = s.logs.pop()? } catch { std.NotFound => {} }
+            }
+            while s.views.len() > meta_view_len {
+                try { let _ = s.views.pop()? } catch { std.NotFound => {} }
+            }
+            let v: u64 = 0u64
+            while v < meta_texts_len && v < s.views.len() {
+                s.views[v].text = s.cp_meta[i].view_texts[v].clone()
+                v += 1u64
+            }
+            s.next_node_id = meta_next_id
+            s.ui_revision = meta_ui_rev
+            return
+        }
+        i += 1u64
+    }
+}
+
+fn handle_native_call(
+    mut s: SimSession,
+    class_name: str,
+    method_name: str,
+    args: [vm_core.Val],
+) -> vm_core.Val needs { std.sys.Fs } fails { bsqlite.Error } {
+    if class_name == "Ljava/lang/System;" && method_name == "nanoTime" {
+        return vm_core.Val.Long(s.vm.scheduler.clock.uptime_ns.to_i64())
+    }
+    if class_name == "Ljava/lang/System;" && method_name == "currentTimeMillis" {
+        return vm_core.Val.Long((s.vm.scheduler.clock.wall_ns / vm_core.NS_PER_MS).to_i64())
+    }
+    if class_name == "Ljava/lang/System;" && method_name == "identityHashCode" {
+        let r = if args.len() > 0u64 { vm_core.val_as_ref(args[0]) } else { 0u32 }
+        return vm_core.Val.Int(vm_core.identity_hash(s.vm.heap, r))
+    }
+    if class_name == "Landroid/os/SystemClock;" && method_name == "uptimeMillis" {
+        return vm_core.Val.Long((s.vm.scheduler.clock.uptime_ns / vm_core.NS_PER_MS).to_i64())
+    }
+    if class_name == "Landroid/util/Log;" {
+        let tag = if args.len() > 0u64 { vm_core.get_string(s.vm.heap, vm_core.val_as_ref(args[0])) } else { "app" }
+        let msg = if args.len() > 1u64 { vm_core.get_string(s.vm.heap, vm_core.val_as_ref(args[1])) } else { "" }
+        let lvl = if method_name == "e" { "E" } else if method_name == "d" { "D" } else { "I" }
+        s.logs.push(LogEntry {
+            level: lvl,
+            tag: tag,
+            message: msg,
+            uptime_ms: s.vm.scheduler.clock.uptime_ns / vm_core.NS_PER_MS,
+        })
+        return vm_core.Val.Int(0)
+    }
+    if class_name == "Landroid/database/sqlite/SQLiteConnection;" && method_name == "nativeExec" {
+        let sql = if args.len() > 0u64 { vm_core.get_string(s.vm.heap, vm_core.val_as_ref(args[0])) } else { "" }
+        let _ = s.db.exec(sql)?
+        return vm_core.Val.Int(1)
+    }
+    if class_name == "Landroid/database/sqlite/SQLiteConnection;" && method_name == "nativeQueryCount" {
+        let sql = if args.len() > 0u64 { vm_core.get_string(s.vm.heap, vm_core.val_as_ref(args[0])) } else { "" }
+        let rows = s.db.query(sql)?
+        return vm_core.Val.Int(rows.len().to_i32())
+    }
+    if class_name == "Landroid/view/ViewHost;" && method_name == "addNode" {
+        let role = if args.len() > 0u64 { vm_core.get_string(s.vm.heap, vm_core.val_as_ref(args[0])) } else { "text" }
+        let text = if args.len() > 1u64 { vm_core.get_string(s.vm.heap, vm_core.val_as_ref(args[1])) } else { "" }
+        let tag = if args.len() > 2u64 { vm_core.get_string(s.vm.heap, vm_core.val_as_ref(args[2])) } else { "" }
+        let id = session_add_view(mut s, role, text, tag, role == "button")
+        return vm_core.Val.Int(id.to_i32())
+    }
+    if class_name == "Landroid/view/ViewHost;" && method_name == "setText" {
+        let nid = if args.len() > 0u64 { vm_core.val_as_int(args[0]).to_u32() } else { 0u32 }
+        let text = if args.len() > 1u64 { vm_core.get_string(s.vm.heap, vm_core.val_as_ref(args[1])) } else { "" }
+        session_set_view_text(mut s, nid, text)
+        return vm_core.Val.Int(0)
+    }
+    vm_core.Val.Int(0)
+}
+
+pub fn session_invoke(
+    mut s: SimSession,
+    class_name: str,
+    method_name: str,
+    proto: str,
+    args: [vm_core.Val],
+) -> vm_core.Val needs { std.sys.Fs } fails { vm_core.VmError, bsqlite.Error } {
+    vm_core.vm_prepare_call(mut s.vm, class_name, method_name, proto, args)?
+    let done = false
+    let result = vm_core.Val.Int(0)
+    while !done {
+        match vm_core.vm_step(mut s.vm)? {
+            .Returned(v) => {
+                result = v
+                done = true
+            },
+            .Thrown(exc) => {
+                result = vm_core.Val.Ref(exc)
+                done = true
+            },
+            .NativeCall { class_name: cn, method_name: mn, proto: _p, args: nargs } => {
+                let nret = handle_native_call(mut s, cn, mn, nargs)?
+                vm_core.vm_resume_native(mut s.vm, nret)
+            },
+        }
+    }
+    result
+}
+
+pub fn session_ui_tree_json(s: SimSession) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"revision\":")
+    out.push_i64(s.ui_revision.to_i64())
+    out.push_str(",\"uptime_ms\":")
+    out.push_i64((s.vm.scheduler.clock.uptime_ns / vm_core.NS_PER_MS).to_i64())
+    out.push_str(",\"package\":\"")
+    out.push_str(s.package_name)
+    out.push_str("\",\"nodes\":[")
+    let i: u64 = 0u64
+    while i < s.views.len() {
+        if i > 0u64 { out.push_str(",") }
+        let n = s.views[i]
+        out.push_str("{\"node_id\":\"n_")
+        out.push_i64(n.node_id.to_i64())
+        out.push_str("\",\"role\":\"")
+        out.push_str(n.role)
+        out.push_str("\",\"text\":\"")
+        out.push_str(n.text)
+        out.push_str("\",\"test_tag\":\"")
+        out.push_str(n.test_tag)
+        out.push_str("\",\"clickable\":")
+        out.push_str(if n.clickable { "true" } else { "false" })
+        out.push_str("}")
+        i += 1u64
+    }
+    out.push_str("]}")
+    out.into_str_lossy()
+}
+
+@overflow(wrap)
+pub fn session_state_digest(s: SimSession) -> u64 {
+    let h = vm_core.heap_fnv1a_digest(s.vm.heap)
+    let prime: u64 = 1099511628211u64
+    h = (h ^ s.ui_revision) * prime
+    h = (h ^ s.views.len()) * prime
+    h = (h ^ s.logs.len()) * prime
+    h = (h ^ s.vm.scheduler.clock.uptime_ns) * prime
+    h
+}

@@ -1,0 +1,181 @@
+// Pure-Blood Android binary resources.arsc & binary XML header parser.
+// Supports RES_TABLE_TYPE (0x0002), RES_STRING_POOL_TYPE (0x0001, UTF-8 & UTF-16LE),
+// and RES_XML_TYPE (0x0003) validation.
+namespace aosp_bridge
+
+pub const RES_STRING_POOL_TYPE: u16 = 0x0001u16
+pub const RES_TABLE_TYPE: u16 = 0x0002u16
+pub const RES_XML_TYPE: u16 = 0x0003u16
+pub const STRING_POOL_UTF8_FLAG: u32 = 0x00000100u32
+
+@derive(Eq, Show, Copy)
+pub enum ArscError {
+    TooShort,
+    BadChunkType,
+    BadBounds,
+}
+
+pub struct ArscTable {
+    pub package_count: u32,
+    pub strings: Vec<str>,
+}
+
+fn r_u16(b: [u8], off: u64) -> u16 fails { ArscError } {
+    if off + 2u64 > b.len() { fail ArscError.BadBounds }
+    b[off].to_u16() | (b[off + 1u64].to_u16() << 8u16)
+}
+
+fn r_u32(b: [u8], off: u64) -> u32 fails { ArscError } {
+    if off + 4u64 > b.len() { fail ArscError.BadBounds }
+    b[off].to_u32()
+        | (b[off + 1u64].to_u32() << 8u32)
+        | (b[off + 2u64].to_u32() << 16u32)
+        | (b[off + 3u64].to_u32() << 24u32)
+}
+
+fn decode_len8(b: [u8], mut off: u64) -> u64 fails { ArscError } {
+    if off >= b.len() { fail ArscError.BadBounds }
+    let first = b[off].to_u64()
+    off += 1u64
+    if (first & 0x80u64) != 0u64 {
+        if off >= b.len() { fail ArscError.BadBounds }
+        let second = b[off].to_u64()
+        off += 1u64
+        ((first & 0x7Fu64) << 8u64) | second
+    } else {
+        first
+    }
+}
+
+pub fn parse_arsc(b: [u8]) -> ArscTable fails { ArscError } {
+    if b.len() < 12u64 {
+        fail ArscError.TooShort
+    }
+    let table_type = r_u16(b, 0u64)?
+    if table_type != RES_TABLE_TYPE {
+        fail ArscError.BadChunkType
+    }
+    let hdr_size = r_u16(b, 2u64)?.to_u64()
+    let total_size = r_u32(b, 4u64)?.to_u64()
+    if hdr_size < 12u64 || total_size > b.len() || hdr_size > total_size {
+        fail ArscError.BadBounds
+    }
+    let package_count = r_u32(b, 8u64)?
+    let strings: Vec<str> = Vec.new()
+
+    if hdr_size + 28u64 <= total_size {
+        let pool_off = hdr_size
+        let ctype = r_u16(b, pool_off)?
+        if ctype == RES_STRING_POOL_TYPE {
+            let phdr = r_u16(b, pool_off + 2u64)?.to_u64()
+            let psize = r_u32(b, pool_off + 4u64)?.to_u64()
+            if pool_off + psize > total_size || phdr < 28u64 {
+                fail ArscError.BadBounds
+            }
+            let str_count = r_u32(b, pool_off + 8u64)?.to_u64()
+            let flags = r_u32(b, pool_off + 16u64)?
+            let str_start = r_u32(b, pool_off + 20u64)?.to_u64()
+            let is_utf8 = (flags & STRING_POOL_UTF8_FLAG) != 0u32
+
+            let i: u64 = 0u64
+            while i < str_count {
+                let rel = r_u32(b, pool_off + phdr + i * 4u64)?.to_u64()
+                let pos = pool_off + str_start + rel
+                if is_utf8 {
+                    let _u16_len = decode_len8(b, mut pos)?
+                    let byte_len = decode_len8(b, mut pos)?
+                    if pos + byte_len > pool_off + psize {
+                        fail ArscError.BadBounds
+                    }
+                    let buf: Vec<u8> = Vec.with_capacity(byte_len)
+                    let k: u64 = 0u64
+                    while k < byte_len {
+                        buf.push(b[pos + k])
+                        k += 1u64
+                    }
+                    strings.push(std.text.from_utf8_lossy(buf))
+                } else {
+                    let char_len = r_u16(b, pos)?.to_u64()
+                    pos += 2u64
+                    let buf: Vec<u8> = Vec.with_capacity(char_len)
+                    let k: u64 = 0u64
+                    while k < char_len {
+                        let unit = r_u16(b, pos + k * 2u64)?
+                        if unit < 128u16 {
+                            buf.push(unit.to_u8())
+                        } else {
+                            buf.push(63u8) // '?' fallback for non-ASCII BMP in Phase 1
+                        }
+                        k += 1u64
+                    }
+                    strings.push(std.text.from_utf8_lossy(buf))
+                }
+                i += 1u64
+            }
+        }
+    }
+
+    ArscTable { package_count: package_count, strings: strings }
+}
+
+pub fn is_valid_binary_xml(b: [u8]) -> bool {
+    if b.len() < 8u64 {
+        return false
+    }
+    let t = b[0].to_u16() | (b[1].to_u16() << 8u16)
+    t == RES_XML_TYPE
+}
+
+// Build a minimal valid UTF-8 resources.arsc table for tests & fixtures.
+pub fn build_simple_arsc(strings: [str]) -> Vec<u8> {
+    let str_data = std.bytes.Bytes.new()
+    let offs: Vec<u32> = Vec.with_capacity(strings.len())
+    let i: u64 = 0u64
+    while i < strings.len() {
+        offs.push(str_data.len().to_u32())
+        let s = strings[i]
+        str_data.push_byte(s.len().to_u8()) // utf16 len (ASCII fixture)
+        str_data.push_byte(s.len().to_u8()) // utf8 byte len
+        str_data.push_str(s)
+        str_data.push_byte(0u8)
+        i += 1u64
+    }
+    while (str_data.len() & 3u64) != 0u64 {
+        str_data.push_byte(0u8)
+    }
+
+    let pool_hdr: u32 = 28u32
+    let str_start = pool_hdr + (strings.len() * 4u64).to_u32()
+    let pool_size = str_start + str_data.len().to_u32()
+    let total_size = 12u32 + pool_size
+
+    let out = std.bytes.Bytes.new()
+    // RES_TABLE header (12 bytes)
+    out.push_u16_le(RES_TABLE_TYPE)
+    out.push_u16_le(12u16)
+    out.push_u32_le(total_size)
+    out.push_u32_le(1u32) // packageCount = 1
+
+    // RES_STRING_POOL header (28 bytes)
+    out.push_u16_le(RES_STRING_POOL_TYPE)
+    out.push_u16_le(28u16)
+    out.push_u32_le(pool_size)
+    out.push_u32_le(strings.len().to_u32())
+    out.push_u32_le(0u32) // styleCount
+    out.push_u32_le(STRING_POOL_UTF8_FLAG)
+    out.push_u32_le(str_start)
+    out.push_u32_le(0u32) // stylesStart
+
+    i = 0u64
+    while i < offs.len() {
+        out.push_u32_le(offs[i])
+        i += 1u64
+    }
+    let sd = str_data.into_vec()
+    i = 0u64
+    while i < sd.len() {
+        out.push_byte(sd[i])
+        i += 1u64
+    }
+    out.into_vec()
+}

@@ -1,0 +1,528 @@
+// Managed VM Heap Arena, ClassTable/Vtable, Precise Mark-Sweep GC,
+// and <1 ms Software Card-Table Copy-on-Write (CoW) Snapshot Engine.
+// 100% Pure Blood (zero std.Unsafe, works identically on Linux, macOS, and Windows).
+namespace vm_core
+
+pub const CARD_WORDS: u64 = 512u64 // 512 * 8 bytes = 4 KiB logical snapshot page
+pub const HEADER_WORDS: u64 = 3u64 // [class_id|flags, identity_hash|gc_mark, length|elem_kind]
+pub const NULL_REF: u32 = 0u32
+
+@derive(Eq, Show, Copy)
+pub enum Val {
+    Int(i32),
+    Long(i64),
+    Float(u32),
+    Double(u64),
+    Ref(u32),
+}
+
+pub fn val_as_int(v: Val) -> i32 {
+    match v {
+        .Int(x) => x,
+        .Long(x) => x.to_i32(),
+        .Float(x) => x.to_i32(),
+        .Double(x) => x.to_i32(),
+        .Ref(x) => x.to_i32(),
+    }
+}
+
+pub fn val_as_long(v: Val) -> i64 {
+    match v {
+        .Int(x) => x.to_i64(),
+        .Long(x) => x,
+        .Float(x) => x.to_i64(),
+        .Double(x) => x.to_i64(),
+        .Ref(x) => x.to_i64(),
+    }
+}
+
+pub fn val_as_ref(v: Val) -> u32 {
+    match v {
+        .Ref(r) => r,
+        .Int(x) => x.to_u32(),
+        _ => NULL_REF,
+    }
+}
+
+@derive(Copy)
+pub struct FreeBlock {
+    pub start: u32,
+    pub len: u32,
+}
+
+pub struct PageDelta {
+    pub page_idx: u32,
+    pub saved_words: Vec<u64>,
+}
+
+pub struct HeapSnapshot {
+    pub id: u32,
+    pub parent_id: Option<u32>,
+    pub label: str,
+    pub heap_len: u64,
+    pub next_identity_hash: u32,
+    pub gc_alloc_words: u64,
+    pub strings_len: u64,
+    pub static_words: Vec<u64>,
+    pub uptime_ns: u64,
+    pub wall_ns: u64,
+    pub deltas: Vec<PageDelta>,
+    pub free_list: Vec<FreeBlock>,
+    pub live_objs: Vec<u32>,
+}
+
+pub struct HeapObjectMeta {
+    pub addr: u32,
+    pub total_words: u32,
+    pub is_array: bool,
+    pub is_ref_array: bool,
+    pub class_id: u32,
+    pub alive: bool,
+}
+
+pub struct ManagedHeap {
+    pub words: Vec<u64>,
+    pub dirty_cards: Vec<u8>,
+    pub next_identity_hash: u32,
+    pub gc_alloc_words: u64,
+    pub strings: Vec<str>,
+    pub static_words: Vec<u64>,
+    pub objects: Vec<HeapObjectMeta>,
+    pub free_list: Vec<FreeBlock>,
+    pub snapshots: Vec<HeapSnapshot>,
+    pub active_cp_id: Option<u32>,
+}
+
+pub fn new_heap() -> ManagedHeap {
+    let words: Vec<u64> = Vec.with_capacity(4096u64)
+    // Reserve word 0 as canonical null sentinel
+    words.push(0u64)
+    let dirty: Vec<u8> = Vec.with_capacity(8u64)
+    dirty.push(0u8)
+    let strings: Vec<str> = Vec.new()
+    strings.push("") // string id 0 unused
+    ManagedHeap {
+        words: words,
+        dirty_cards: dirty,
+        next_identity_hash: 1u32,
+        gc_alloc_words: 0u64,
+        strings: strings,
+        static_words: Vec.new(),
+        objects: Vec.new(),
+        free_list: Vec.new(),
+        snapshots: Vec.new(),
+        active_cp_id: Option.None,
+    }
+}
+
+fn ensure_card_capacity(mut h: ManagedHeap, word_addr: u64) {
+    let card_idx = word_addr / CARD_WORDS
+    while h.dirty_cards.len() <= card_idx {
+        h.dirty_cards.push(0u8)
+    }
+}
+
+fn snapshot_page_before_write(mut h: ManagedHeap, word_addr: u64) {
+    let card_idx = (word_addr / CARD_WORDS).to_u32()
+    ensure_card_capacity(mut h, word_addr)
+    if h.dirty_cards[card_idx.to_u64()] != 0u8 {
+        return
+    }
+    // Save clean copy of this 4 KiB page into the most recent checkpoint delta slab
+    match h.active_cp_id {
+        .Some(cp_id) => {
+            let s_idx = cp_id.to_u64()
+            if s_idx < h.snapshots.len() {
+                let page_start = card_idx.to_u64() * CARD_WORDS
+                if page_start < h.snapshots[s_idx].heap_len {
+                    let page_end = page_start + CARD_WORDS
+                    if page_end > h.snapshots[s_idx].heap_len {
+                        page_end = h.snapshots[s_idx].heap_len
+                    }
+                    let copy_len = page_end - page_start
+                    let saved: Vec<u64> = Vec.with_capacity(copy_len)
+                    let i: u64 = 0u64
+                    while i < copy_len {
+                        saved.push(h.words[page_start + i])
+                        i += 1u64
+                    }
+                    h.snapshots[s_idx].deltas.push(PageDelta {
+                        page_idx: card_idx,
+                        saved_words: saved,
+                    })
+                }
+            }
+        },
+        .None => {},
+    }
+    h.dirty_cards[card_idx.to_u64()] = 1u8
+}
+
+pub fn write_word(mut h: ManagedHeap, addr: u64, val: u64) {
+    if addr == 0u64 || addr >= h.words.len() {
+        return
+    }
+    snapshot_page_before_write(mut h, addr)
+    h.words[addr] = val
+}
+
+pub fn read_word(h: ManagedHeap, addr: u64) -> u64 {
+    if addr == 0u64 || addr >= h.words.len() {
+        return 0u64
+    }
+    h.words[addr]
+}
+
+fn alloc_block(mut h: ManagedHeap, total_words: u64) -> u32 {
+    // First-fit freelist reuse before growing heap arena
+    let i: u64 = 0u64
+    while i < h.free_list.len() {
+        let blk = h.free_list[i]
+        if blk.len.to_u64() >= total_words {
+            let addr = blk.start
+            let rem = blk.len.to_u64() - total_words
+            if rem == 0u64 {
+                h.free_list[i] = FreeBlock { start: 0u32, len: 0u32 }
+            } else {
+                h.free_list[i] = FreeBlock { start: addr + total_words.to_u32(), len: rem.to_u32() }
+            }
+            let z: u64 = 0u64
+            while z < total_words {
+                write_word(mut h, addr.to_u64() + z, 0u64)
+                z += 1u64
+            }
+            return addr
+        }
+        i += 1u64
+    }
+
+    let addr = h.words.len().to_u32()
+    let k: u64 = 0u64
+    while k < total_words {
+        h.words.push(0u64)
+        k += 1u64
+    }
+    ensure_card_capacity(mut h, addr.to_u64() + total_words - 1u64)
+    h.gc_alloc_words += total_words
+    addr
+}
+
+pub fn alloc_object(mut h: ManagedHeap, class_id: u32, field_count: u64) -> u32 {
+    let total = HEADER_WORDS + field_count
+    let addr = alloc_block(mut h, total)
+    let id_hash = h.next_identity_hash
+    h.next_identity_hash += 1u32
+    write_word(mut h, addr.to_u64(), class_id.to_u64())
+    write_word(mut h, addr.to_u64() + 1u64, id_hash.to_u64())
+    write_word(mut h, addr.to_u64() + 2u64, field_count)
+    h.objects.push(HeapObjectMeta {
+        addr: addr,
+        total_words: total.to_u32(),
+        is_array: false,
+        is_ref_array: false,
+        class_id: class_id,
+        alive: true,
+    })
+    addr
+}
+
+pub fn alloc_array(mut h: ManagedHeap, class_id: u32, length: u64, is_ref_array: bool) -> u32 {
+    let total = HEADER_WORDS + length
+    let addr = alloc_block(mut h, total)
+    let id_hash = h.next_identity_hash
+    h.next_identity_hash += 1u32
+    let flag: u64 = if is_ref_array { 0x00000003u64 } else { 0x00000001u64 }
+    write_word(mut h, addr.to_u64(), class_id.to_u64() | (flag << 32u64))
+    write_word(mut h, addr.to_u64() + 1u64, id_hash.to_u64())
+    write_word(mut h, addr.to_u64() + 2u64, length)
+    h.objects.push(HeapObjectMeta {
+        addr: addr,
+        total_words: total.to_u32(),
+        is_array: true,
+        is_ref_array: is_ref_array,
+        class_id: class_id,
+        alive: true,
+    })
+    addr
+}
+
+pub fn alloc_string(mut h: ManagedHeap, s: str) -> u32 {
+    // Reuse existing interned string deterministically
+    let i: u64 = 1u64
+    while i < h.strings.len() {
+        if h.strings[i] == s {
+            // Encode string reference using high tag bit 0x8000_0000 | string_id
+            return 0x80000000u32 | i.to_u32()
+        }
+        i += 1u64
+    }
+    let sid = h.strings.len().to_u32()
+    h.strings.push(s.clone())
+    0x80000000u32 | sid
+}
+
+pub fn is_string_ref(r: u32) -> bool {
+    (r & 0x80000000u32) != 0u32
+}
+
+pub fn get_string(h: ManagedHeap, r: u32) -> str {
+    if !is_string_ref(r) {
+        return ""
+    }
+    let sid = (r & 0x7FFFFFFFu32).to_u64()
+    if sid >= h.strings.len() {
+        return ""
+    }
+    h.strings[sid].clone()
+}
+
+pub fn identity_hash(h: ManagedHeap, r: u32) -> i32 {
+    if r == NULL_REF {
+        return 0
+    }
+    if is_string_ref(r) {
+        return (r & 0x7FFFFFFFu32).to_i32()
+    }
+    (read_word(h, r.to_u64() + 1u64) & 0xFFFFFFFFu64).to_i32()
+}
+
+pub fn array_length(h: ManagedHeap, r: u32) -> i32 {
+    if r == NULL_REF || is_string_ref(r) {
+        return 0
+    }
+    read_word(h, r.to_u64() + 2u64).to_i32()
+}
+
+pub fn obj_class_id(h: ManagedHeap, r: u32) -> u32 {
+    if r == NULL_REF || is_string_ref(r) {
+        return 0u32
+    }
+    (read_word(h, r.to_u64()) & 0xFFFFFFFFu64).to_u32()
+}
+
+fn find_obj_meta(h: ManagedHeap, addr: u32) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < h.objects.len() {
+        if h.objects[i].alive && h.objects[i].addr == addr {
+            return Option.Some(i)
+        }
+        i += 1u64
+    }
+    Option.None
+}
+
+// Precise mark-sweep GC: traces only explicit roots & heap object/ref-array payloads.
+// Returns count of reclaimed objects.
+pub fn gc_collect(mut h: ManagedHeap, roots: [u32], ref_field_mask_per_class: [u64]) -> u64 {
+    let marks: Vec<u8> = Vec.with_capacity(h.objects.len())
+    let i: u64 = 0u64
+    while i < h.objects.len() {
+        marks.push(0u8)
+        i += 1u64
+    }
+
+    let worklist: Vec<u32> = Vec.new()
+    i = 0u64
+    while i < roots.len() {
+        let r = roots[i]
+        if r != NULL_REF && !is_string_ref(r) {
+            worklist.push(r)
+        }
+        i += 1u64
+    }
+
+    while worklist.len() > 0u64 {
+        let cur = worklist.pop() ?? NULL_REF
+        match find_obj_meta(h, cur) {
+            .Some(idx) => {
+                if marks[idx] == 0u8 {
+                    marks[idx] = 1u8
+                    let meta = h.objects[idx]
+                    let len = read_word(h, cur.to_u64() + 2u64)
+                    if meta.is_array {
+                        if meta.is_ref_array {
+                            let j: u64 = 0u64
+                            while j < len {
+                                let child = (read_word(h, cur.to_u64() + HEADER_WORDS + j) & 0xFFFFFFFFu64).to_u32()
+                                if child != NULL_REF && !is_string_ref(child) {
+                                    worklist.push(child)
+                                }
+                                j += 1u64
+                            }
+                        }
+                    } else {
+                        let cid = meta.class_id.to_u64()
+                        let rmask = if cid < ref_field_mask_per_class.len() {
+                            ref_field_mask_per_class[cid]
+                        } else {
+                            0u64
+                        }
+                        let j: u64 = 0u64
+                        while j < len && j < 64u64 {
+                            if (rmask & (1u64 << j)) != 0u64 {
+                                let child = (read_word(h, cur.to_u64() + HEADER_WORDS + j) & 0xFFFFFFFFu64).to_u32()
+                                if child != NULL_REF && !is_string_ref(child) {
+                                    worklist.push(child)
+                                }
+                            }
+                            j += 1u64
+                        }
+                    }
+                }
+            },
+            .None => {},
+        }
+    }
+
+    let reclaimed: u64 = 0u64
+    i = 0u64
+    while i < h.objects.len() {
+        if h.objects[i].alive && marks[i] == 0u8 {
+            h.objects[i].alive = false
+            h.free_list.push(FreeBlock {
+                start: h.objects[i].addr,
+                len: h.objects[i].total_words,
+            })
+            reclaimed += 1u64
+        }
+        i += 1u64
+    }
+    reclaimed
+}
+
+// Create an atomic software card-table CoW checkpoint.
+// Clears dirty cards so subsequent writes lazily copy pre-write 4 KiB pages into `deltas`.
+pub fn heap_checkpoint_create(mut h: ManagedHeap, label: str, uptime_ns: u64, wall_ns: u64) -> u32 {
+    let cp_id = h.snapshots.len().to_u32()
+    let static_copy: Vec<u64> = Vec.with_capacity(h.static_words.len())
+    let i: u64 = 0u64
+    while i < h.static_words.len() {
+        static_copy.push(h.static_words[i])
+        i += 1u64
+    }
+    let free_copy: Vec<FreeBlock> = Vec.with_capacity(h.free_list.len())
+    i = 0u64
+    while i < h.free_list.len() {
+        free_copy.push(h.free_list[i])
+        i += 1u64
+    }
+    let live_copy: Vec<u32> = Vec.with_capacity(h.objects.len())
+    i = 0u64
+    while i < h.objects.len() {
+        live_copy.push(if h.objects[i].alive { 1u32 } else { 0u32 })
+        i += 1u64
+    }
+    i = 0u64
+    while i < h.dirty_cards.len() {
+        h.dirty_cards[i] = 0u8
+        i += 1u64
+    }
+    h.snapshots.push(HeapSnapshot {
+        id: cp_id,
+        parent_id: h.active_cp_id,
+        label: label.clone(),
+        heap_len: h.words.len(),
+        next_identity_hash: h.next_identity_hash,
+        gc_alloc_words: h.gc_alloc_words,
+        strings_len: h.strings.len(),
+        static_words: static_copy,
+        uptime_ns: uptime_ns,
+        wall_ns: wall_ns,
+        deltas: Vec.new(),
+        free_list: free_copy,
+        live_objs: live_copy,
+    })
+    h.active_cp_id = Option.Some(cp_id)
+    cp_id
+}
+
+// Rewind VM heap strictly from dirty-page delta slabs (typical cost: microseconds).
+// Returns (uptime_ns, wall_ns) restored from the checkpoint, or None if cp_id invalid.
+pub fn heap_checkpoint_rewind(mut h: ManagedHeap, cp_id: u32) -> Option<(u64, u64)> {
+    let target_idx = cp_id.to_u64()
+    if target_idx >= h.snapshots.len() {
+        return Option.None
+    }
+
+    // Apply deltas backward from newest snapshot down to target snapshot
+    let s_idx = h.snapshots.len()
+    while s_idx > target_idx {
+        s_idx -= 1u64
+        let d_idx = h.snapshots[s_idx].deltas.len()
+        while d_idx > 0u64 {
+            d_idx -= 1u64
+            let p_idx = h.snapshots[s_idx].deltas[d_idx].page_idx.to_u64()
+            let page_start = p_idx * CARD_WORDS
+            let saved_len = h.snapshots[s_idx].deltas[d_idx].saved_words.len()
+            let k: u64 = 0u64
+            while k < saved_len {
+                let dst = page_start + k
+                if dst < h.words.len() {
+                    h.words[dst] = h.snapshots[s_idx].deltas[d_idx].saved_words[k]
+                }
+                k += 1u64
+            }
+        }
+        h.snapshots[s_idx].deltas.clear()
+    }
+
+    let snap_heap_len = h.snapshots[target_idx].heap_len
+    while h.words.len() > snap_heap_len {
+        try { let _ = h.words.pop()? } catch { std.NotFound => {} }
+    }
+    let snap_strings_len = h.snapshots[target_idx].strings_len
+    while h.strings.len() > snap_strings_len {
+        try { let _ = h.strings.pop()? } catch { std.NotFound => {} }
+    }
+    let snap_objs_len = h.snapshots[target_idx].live_objs.len()
+    while h.objects.len() > snap_objs_len {
+        try { let _ = h.objects.pop()? } catch { std.NotFound => {} }
+    }
+    let i: u64 = 0u64
+    while i < snap_objs_len {
+        h.objects[i].alive = h.snapshots[target_idx].live_objs[i] != 0u32
+        i += 1u64
+    }
+
+    h.static_words.clear()
+    i = 0u64
+    while i < h.snapshots[target_idx].static_words.len() {
+        h.static_words.push(h.snapshots[target_idx].static_words[i])
+        i += 1u64
+    }
+    h.free_list.clear()
+    i = 0u64
+    while i < h.snapshots[target_idx].free_list.len() {
+        h.free_list.push(h.snapshots[target_idx].free_list[i])
+        i += 1u64
+    }
+    h.next_identity_hash = h.snapshots[target_idx].next_identity_hash
+    h.gc_alloc_words = h.snapshots[target_idx].gc_alloc_words
+    i = 0u64
+    while i < h.dirty_cards.len() {
+        h.dirty_cards[i] = 0u8
+        i += 1u64
+    }
+
+    let uptime = h.snapshots[target_idx].uptime_ns
+    let wall = h.snapshots[target_idx].wall_ns
+    h.active_cp_id = Option.Some(cp_id)
+    Option.Some((uptime, wall))
+}
+
+@overflow(wrap)
+pub fn heap_fnv1a_digest(h: ManagedHeap) -> u64 {
+    let hash: u64 = 14695981039346656037u64
+    let prime: u64 = 1099511628211u64
+    let i: u64 = 0u64
+    while i < h.words.len() {
+        hash = (hash ^ h.words[i]) * prime
+        i += 1u64
+    }
+    i = 0u64
+    while i < h.static_words.len() {
+        hash = (hash ^ h.static_words[i]) * prime
+        i += 1u64
+    }
+    hash ^ h.next_identity_hash.to_u64()
+}

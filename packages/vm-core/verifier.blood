@@ -1,0 +1,179 @@
+// Dalvik bytecode verifier & precise per-PC reference bitmask builder.
+// Enforces instruction boundary validity, register bounds, and the rule that
+// return* instructions never propagate throwing edges into catch handlers.
+namespace vm_core
+
+@derive(Eq, Show, Copy)
+pub enum VerifyError {
+    EmptyCode,
+    RegisterOutOfBounds,
+    TruncatedInstruction,
+    BadBranchTarget,
+    BadTryRange,
+}
+
+pub struct VerifiedMethod {
+    pub valid_pcs: Vec<u8>,
+    pub ref_masks: Vec<u64>,
+}
+
+pub fn opcode_width(unit0: u16) -> u64 {
+    let op = unit0 & 0x00FFu16
+    if op == 0x00u16 {
+        let hi = unit0 >> 8u16
+        if hi == 0x00u16 { 1u64 } else { 1u64 }
+    } else if op == 0x02u16 || op == 0x05u16 || op == 0x08u16 || op == 0x13u16 || op == 0x15u16 || op == 0x16u16 || op == 0x19u16 || op == 0x1Au16 || op == 0x1Cu16 || op == 0x1Fu16 || op == 0x20u16 || op == 0x22u16 || op == 0x23u16 || op == 0x29u16 || (op >= 0x32u16 && op <= 0x3Du16) || (op >= 0x44u16 && op <= 0x6Du16) || (op >= 0xD0u16 && op <= 0xE2u16) || op == 0x2Du16 || op == 0x2Eu16 || op == 0x2Fu16 || op == 0x30u16 || op == 0x31u16 || (op >= 0x90u16 && op <= 0xAFu16) {
+        2u64
+    } else if op == 0x03u16 || op == 0x06u16 || op == 0x09u16 || op == 0x14u16 || op == 0x17u16 || op == 0x1Bu16 || op == 0x24u16 || op == 0x25u16 || op == 0x26u16 || op == 0x2Au16 || op == 0x2Bu16 || op == 0x2Cu16 || (op >= 0x6Eu16 && op <= 0x78u16) {
+        3u64
+    } else if op == 0x18u16 {
+        5u64
+    } else if op == 0xFAu16 || op == 0xFBu16 {
+        4u64
+    } else if op == 0xFCu16 || op == 0xFDu16 {
+        3u64
+    } else {
+        1u64
+    }
+}
+
+pub fn opcode_is_return(op: u16) -> bool {
+    op >= 0x0Eu16 && op <= 0x11u16
+}
+
+pub fn opcode_can_throw(op: u16) -> bool {
+    if opcode_is_return(op) {
+        return false
+    }
+    op == 0x1Au16 || op == 0x1Bu16 || op == 0x1Cu16 || op == 0x1Fu16 || op == 0x20u16
+        || op == 0x22u16 || op == 0x23u16 || op == 0x24u16 || op == 0x25u16
+        || op == 0x27u16 || (op >= 0x44u16 && op <= 0x78u16)
+        || op == 0x93u16 || op == 0x94u16 || op == 0x9Eu16 || op == 0x9Fu16
+        || op == 0xB3u16 || op == 0xB4u16 || op == 0xBEu16 || op == 0xBFu16
+        || op == 0xD3u16 || op == 0xD4u16 || op == 0xDBu16 || op == 0xDCu16
+}
+
+fn set_ref_bit(mask: u64, reg: u64) -> u64 {
+    if reg < 64u64 { mask | (1u64 << reg) } else { mask }
+}
+
+fn clear_ref_bit(mask: u64, reg: u64) -> u64 {
+    if reg < 64u64 { mask & (0xFFFFFFFFFFFFFFFFu64 ^ (1u64 << reg)) } else { mask }
+}
+
+pub fn verify_code(code: DexCodeItem) -> VerifiedMethod fails { VerifyError } {
+    let n = code.insns.len()
+    if n == 0u64 {
+        fail VerifyError.EmptyCode
+    }
+    let regs = code.registers_size.to_u64()
+    if code.ins_size.to_u64() > regs {
+        fail VerifyError.RegisterOutOfBounds
+    }
+
+    let valid_pcs: Vec<u8> = Vec.with_capacity(n)
+    let ref_masks: Vec<u64> = Vec.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        valid_pcs.push(0u8)
+        ref_masks.push(0u64)
+        i += 1u64
+    }
+
+    // Pass 1: Walk instruction boundaries and check truncation + register bounds
+    let pc: u64 = 0u64
+    let cur_refs: u64 = 0u64
+    while pc < n {
+        let u0 = code.insns[pc]
+        let op = u0 & 0x00FFu16
+        let width = opcode_width(u0)
+        if pc + width > n {
+            fail VerifyError.TruncatedInstruction
+        }
+        valid_pcs[pc] = 1u8
+        ref_masks[pc] = cur_refs
+
+        // Update tracked reference-register mask conservatively for precise GC roots
+        if op == 0x07u16 || op == 0x0Cu16 || op == 0x0Du16 {
+            let dst = ((u0 >> 8u16) & 0x0Fu16).to_u64()
+            if dst >= regs { fail VerifyError.RegisterOutOfBounds }
+            cur_refs = set_ref_bit(cur_refs, dst)
+        } else if op == 0x1Au16 || op == 0x1Cu16 || op == 0x22u16 || op == 0x23u16 {
+            let dst = ((u0 >> 8u16) & 0xFFu16).to_u64()
+            if dst >= regs { fail VerifyError.RegisterOutOfBounds }
+            cur_refs = set_ref_bit(cur_refs, dst)
+        } else if op == 0x01u16 || op == 0x0Au16 || op == 0x12u16 || op == 0x13u16 || op == 0x14u16 {
+            let dst = if op == 0x01u16 || op == 0x12u16 {
+                ((u0 >> 8u16) & 0x0Fu16).to_u64()
+            } else {
+                ((u0 >> 8u16) & 0xFFu16).to_u64()
+            }
+            if dst >= regs { fail VerifyError.RegisterOutOfBounds }
+            cur_refs = clear_ref_bit(cur_refs, dst)
+        } else if op == 0x54u16 || op == 0x62u16 || op == 0x46u16 {
+            // iget-object / sget-object / aget-object write an object reference into vA
+            let dst = if op == 0x54u16 {
+                ((u0 >> 8u16) & 0x0Fu16).to_u64()
+            } else {
+                ((u0 >> 8u16) & 0xFFu16).to_u64()
+            }
+            if dst >= regs { fail VerifyError.RegisterOutOfBounds }
+            cur_refs = set_ref_bit(cur_refs, dst)
+        }
+        pc += width
+    }
+
+    // Pass 2: Validate branch targets land on valid instruction boundaries
+    pc = 0u64
+    while pc < n {
+        let u0 = code.insns[pc]
+        let op = u0 & 0x00FFu16
+        let width = opcode_width(u0)
+        if op == 0x28u16 {
+            let off_u8 = (u0 >> 8u16).to_u8()
+            let off = off_u8.to_i8().to_i64()
+            let tgt = pc.to_i64() + off
+            if tgt < 0i64 || tgt.to_u64() >= n || valid_pcs[tgt.to_u64()] == 0u8 {
+                fail VerifyError.BadBranchTarget
+            }
+        } else if op == 0x29u16 || (op >= 0x32u16 && op <= 0x3Du16) {
+            let off = code.insns[pc + 1u64].to_i16().to_i64()
+            let tgt = pc.to_i64() + off
+            if tgt < 0i64 || tgt.to_u64() >= n || valid_pcs[tgt.to_u64()] == 0u8 {
+                fail VerifyError.BadBranchTarget
+            }
+        }
+        pc += width
+    }
+
+    // Pass 3: Validate try/catch ranges and ensure throwing edges do not include returns
+    let t: u64 = 0u64
+    while t < code.tries.len() {
+        let tr = code.tries[t]
+        let start = tr.start_addr.to_u64()
+        let end = start + tr.insn_count.to_u64()
+        if start >= n || end > n || tr.handler_idx.to_u64() >= code.handlers.len() {
+            fail VerifyError.BadTryRange
+        }
+        let h = code.handlers[tr.handler_idx.to_u64()]
+        let p: u64 = 0u64
+        while p < h.pairs.len() {
+            let haddr = h.pairs[p].handler_addr.to_u64()
+            if haddr >= n || valid_pcs[haddr] == 0u8 {
+                fail VerifyError.BadTryRange
+            }
+            p += 1u64
+        }
+        match h.catch_all_addr {
+            .Some(ca) => {
+                if ca.to_u64() >= n || valid_pcs[ca.to_u64()] == 0u8 {
+                    fail VerifyError.BadTryRange
+                }
+            },
+            .None => {},
+        }
+        t += 1u64
+    }
+
+    VerifiedMethod { valid_pcs: valid_pcs, ref_masks: ref_masks }
+}

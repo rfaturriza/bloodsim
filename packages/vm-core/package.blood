@@ -1,0 +1,7 @@
+Package {
+    name: "vm_core"
+    caps: []
+    deps: [
+        Dep { name: "zip", source: .Blood },
+    ]
+}

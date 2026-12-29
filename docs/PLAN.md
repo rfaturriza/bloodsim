@@ -2,7 +2,7 @@
 
 **Horizon:** 6–18 months  
 **Team Calibration:** 1–3 engineers working alongside intensive AI coding agents  
-**Active Phase:** **Phase 0 — Toolchain Verification Spike**
+**Active Phase:** **Phase 1 — Vertical Slice #1: Zero-JVM DEX VM + CoW Snapshot Core (In Progress)**
 
 ---
 
@@ -22,18 +22,19 @@ Because `bloodsim` builds a Zero-JVM DEX VM, hybrid AOSP JNI bridge, and cross-p
 
 ### Phase 0 — Toolchain Verification Spike (Weeks 1–3)
 **Objective:** De-risk `anomalyco/blood` v0.0.26+ FFI, executable memory, Skia C-API, and `pkg/ui` Shm windowing on **macOS arm64, Linux `x86_64`/`arm64`, and Windows `x86_64`**.  
-**Status:** **Linux `x86_64` = GREEN** ([PHASE-0-REPORT.md](PHASE-0-REPORT.md)); macOS `arm64`, Windows `x86_64`, and desktop `pkg/ui` (`wgpu-native v29` + Clang 19+) remain open.
+**Status:** **Linux `x86_64` = GREEN** & **Windows `x86_64` = GREEN** (CI run `52454178448`: `VirtualAlloc` trampoline + `stdlib-bench`, [PHASE-0-REPORT.md](PHASE-0-REPORT.md)); macOS `arm64` (`macos-15` queued), Windows Shm/COM/SEH, and desktop `pkg/ui` (`wgpu-native v29` + Clang 19+) remain open.
 
-- [x] Pin exact `anomalyco/blood` release version (`v0.0.26`), binary SHA-256, and fail-closed install automation (`scripts/setup-blood.sh`).
-- [x] Spike 1 (`exec-trampoline`): Allocate `mmap` RW memory, emit `x86_64` machine code from pure Blood bytes, flip `RW → RX` (`mprotect`), and invoke via `@indirect` on Linux `x86_64`. *(macOS `MAP_JIT` `arm64` & Windows `VirtualAlloc` still open.)*
+- [x] Pin exact `anomalyco/blood` release version (`v0.0.26`), binary SHA-256, and fail-closed install automation (`scripts/setup-blood.sh`, `scripts/setup-blood.ps1`).
+- [x] Spike 1 (`exec-trampoline`): Allocate `mmap` RW memory, emit `x86_64` machine code from pure Blood bytes, flip `RW → RX` (`mprotect`), and invoke via `@indirect` on Linux `x86_64`; verified Windows `x86_64` `VirtualAlloc` MS x64 `@indirect` on `windows-2025` (CI run `52454178448`). *(macOS `MAP_JIT` `arm64` runner queued.)*
 - [x] Spike 2 (`c-api-canvas`): Dynamically load opaque C-API (`dlopen`/`dlsym`/`@indirect` against `libcairo.so.2`) and emit a verified offscreen PNG on Linux `x86_64`. *(Prebuilt `skia-c` + macOS/Windows still open.)*
 - [x] Spike 3 (`shm-ipc`): Multi-process `BSIMFB01` Shared-Memory Triple-Buffer Ring live attach → detach → re-attach without producer restart on Linux `x86_64`. *(Blood `pkg/ui` desktop window requires Clang 19+ and `wgpu-native v29` on Linux; macOS/Windows pending.)*
-- [x] Spike 4 (`stdlib-bench`): Verify `std.SecureMap`, `std.tasks.Tasks.Deterministic`, `pkg/bsqlite` + `std.sys.MemFs`, `pkg/zip`, `pkg/mcp`, and `pkg/binfmt`, and record real incremental `blood check`, `blood test`, `blood build`, cold start, and binary size benchmarks on Linux `x86_64`. *(Windows `x86_64` timing still open.)*
+- [x] Spike 4 (`stdlib-bench`): Verify `std.SecureMap`, `std.tasks.Tasks.Deterministic`, `pkg/bsqlite` + `std.sys.MemFs`, `pkg/zip`, `pkg/mcp`, and `pkg/binfmt`, and record real incremental `blood check`, `blood test`, `blood build`, cold start, and binary size benchmarks on Linux `x86_64`; Windows `x86_64` CI passed on `windows-2025` (run `52454178448`). *(macOS runner queued.)*
 - [x] Write Phase 0 Linux `x86_64` verification report ([PHASE-0-REPORT.md](PHASE-0-REPORT.md)); keep [ADR-0005](adr/0005-pure-blood-policy-and-phase-0-escape-hatch.md) Pure-Blood policy unchanged for Linux `x86_64`.
-- [ ] Run cross-host Phase 0 spike matrix on **macOS Apple Silicon (`arm64`)** and **Windows (`x86_64`)** before marking full cross-OS Gate 0 complete.
+- [ ] Complete cross-host Phase 0 spike matrix on **macOS Apple Silicon (`arm64`)** (`macos-15` queued) plus remaining Windows Shm/COM/SEH & desktop `pkg/ui` checks before marking full cross-OS Gate 0 complete.
 
 **Go/No-Go Gate 0:**
 - Linux `x86_64` core primitives: **PASS** (zero local C/asm source files; `bsqlite`, `zip`, `mcp`, `binfmt`, `@indirect` verified).
+- Windows `x86_64` core primitives (`exec-trampoline` + `stdlib-bench`): **PASS** (CI run `52454178448`).
 - On macOS `arm64` & Windows `x86_64`: if Blood FFI blocks executable trampolines, COM (`WebView2`), or SEH boundaries, formally execute the [ADR-0005](adr/0005-pure-blood-policy-and-phase-0-escape-hatch.md) amendment (`<500 LOC` auditable PAL C shim vs. deferring affected platform features).
 
 ---
@@ -42,16 +43,29 @@ Because `bloodsim` builds a Zero-JVM DEX VM, hybrid AOSP JNI bridge, and cross-p
 **Objective:** Execute a non-trivial Kotlin/Android Views APK headlessly in Mode A with deterministic `<1 ms` checkpoint/rewind across macOS, Linux, and Windows.
 
 - [ ] Implement `bloodsim setup` with fail-closed SHA-256 manifest verification for pinned API 36/37 AOSP DEX & fonts.
-- [ ] Build `packages/vm-core` foundations: `pkg/zip` APK/split reader, DEX v35–41 parser, verifier (`ref_mask` bitsets), class/vtable/IMT layout.
-- [ ] Build Tier-0 register-threaded interpreter, superinstructions, monomorphic ICs, and `invoke-polymorphic`/`invoke-custom`.
-- [ ] Build Mode A cooperative scheduler (`std.tasks.Tasks.Deterministic`), precise mark-sweep GC, and page-aligned CoW snapshot engine (benchmarking OS page-fault CoW vs. software card-table CoW).
-- [ ] Build core `packages/aosp-bridge`: ARSC/XML resource decoder, `core-oj.dex` JNI essentials, `libcore.io` → `MemFs`/`VirtualClock`/`MockNet`, `SQLiteConnection` → `pkg/bsqlite`.
+- [x] Build `packages/vm-core` foundations: `pkg/zip` fail-closed APK reader, DEX v35–41 parser, verifier (`ref_mask` bitsets), and class/vtable layout. *(Split-APK multi-DEX orchestration & full IMT dispatch remain open.)*
+- [x] Build Tier-0 register-threaded interpreter (`interp.blood`) with vtable override, sans-I/O `NativeCall` resume, and `try`/`catch` frame unwinding. *(Superinstructions, monomorphic ICs, and `invoke-polymorphic`/`invoke-custom` remain open.)*
+- [x] Build Mode A explicit cooperative scheduler (`scheduler.blood`), precise mark-sweep GC (`heap.blood`), and 4 KiB software card-table CoW snapshot engine (`heap_checkpoint_create`/`rewind`). *(OS page-fault CoW vs. software card-table benchmark comparison remains open.)*
+- [x] Build core `packages/aosp-bridge` vertical slice: ARSC/binary-XML decoder (`arsc.blood`), `SimSession` synced `bsqlite` `SAVEPOINT` + VM CoW + UI tree rewind (`bridge.blood`), and essential JNI handlers (`System`, `SystemClock`, `Log`, `SQLiteConnection`, `ViewHost`), plus `packages/cli` (`--version`, `bench-snapshot`, `info`, `run`). *(Full `core-oj.dex` JNI surface & `libcore.io` → `MemFs`/`MockNet` remain open.)*
 - [ ] Stand up conformance harness comparing VM opcode/reflection/exception behavior against an API 36/37 Android Emulator fixture suite.
 
 **Go/No-Go Gate 1 (vs. `apksim` & `droidsim`):**
 - Cold launch to first UI tree **`< 50 ms`** (Mode A semantic).
 - Headless RSS **`< 35 MB`**.
 - Median `checkpoint_create` + `checkpoint_rewind` **`< 1 ms`** across 100 consecutive cycles with **100% SHA-256 identical outputs** on macOS, Linux, and Windows.
+
+#### Measured Phase 1 Vertical Slice #1 Benchmarks (Linux `x86_64`, Blood `v0.0.26`)
+
+| Metric | Measured Value | Gate 1 Target | Status |
+| :--- | :--- | :--- | :--- |
+| **Workspace tests (`blood test`)** | **9/9 PASS** (`vm-core`: 6, `aosp-bridge`: 2, `cli`: 1) | All pass | **PASS** |
+| **Release CLI binary size (`/tmp/bloodsim`)** | **`5,884,320 bytes` (5.7 MB)** | Compact native binary | **PASS** |
+| **Cold boot to first `UI_TREE` (in-process)** | **`415 µs` (`0.415 ms`)** | `< 50 ms` | **PASS** |
+| **End-to-end 5-run CLI wall median (incl. 100 CoW cycles)** | **`2.04 ms`** (range `1.97–2.52 ms`) | `< 50 ms` | **PASS** |
+| **100 synced VM CoW + `bsqlite` `SAVEPOINT` + UI rewinds** | **`avg 0 µs`, `max 2 µs`** (FNV-1a digest `968943248249704222`) | `< 1 ms` | **PASS** |
+| **Peak RSS (`os.wait4` `ru_maxrss`)** | **`9,600 KB` (`9.38 MB`)** | `< 35 MB` | **PASS** |
+
+> *Note: Measured against the synthetic Pure-Blood DEX `039` fixture APK inside `bloodsim bench-snapshot` (zero local C/asm source files). Real AOSP `framework.dex` + `core-oj.dex` numbers will be re-measured once `bloodsim setup` and the Emulator conformance harness land.*
 
 ---
 

@@ -1,0 +1,106 @@
+name: phase1-verify
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  linux-x86_64:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Clang
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang
+      - name: Install pinned Blood v0.0.26 (SHA-256 verified)
+        run: bash scripts/setup-blood.sh
+      - name: Verify Phase 1 workspace, tests, CLI build, and snapshot determinism
+        run: |
+          export PATH="$HOME/.local/blood:$PATH"
+          blood check
+          blood test
+          blood build bloodsim_cli.main -o /tmp/bloodsim
+          /tmp/bloodsim --version
+          OUT=$(/tmp/bloodsim bench-snapshot)
+          echo "$OUT"
+          echo "$OUT" | grep -q "PASS bench-snapshot:"
+          echo "$OUT" | grep -q "digest=968943248249704222"
+
+  macos-arm64:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pinned Blood v0.0.26 (SHA-256 verified)
+        run: bash scripts/setup-blood.sh
+      - name: Verify Phase 1 workspace, tests, CLI build, and snapshot determinism
+        run: |
+          export PATH="$HOME/.local/blood:$PATH"
+          blood check
+          blood test
+          blood build bloodsim_cli.main -o /tmp/bloodsim
+          /tmp/bloodsim --version
+          OUT=$(/tmp/bloodsim bench-snapshot)
+          echo "$OUT"
+          echo "$OUT" | grep -q "PASS bench-snapshot:"
+          echo "$OUT" | grep -q "digest=968943248249704222"
+
+  windows-x86_64:
+    runs-on: windows-2025
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          clean: true
+      - name: Configure VS x64 Native Tools and LLVM (Clang + lld-link)
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if ([string]::IsNullOrWhiteSpace($vsPath)) {
+            throw "Visual Studio C++ Build Tools (x64) not found."
+          }
+          Import-Module (Join-Path $vsPath "Common7\Tools\Microsoft.VisualStudio.DevShell.dll")
+          $before = $env:PATH -split ';'
+          Enter-VsDevShell -VsInstallPath $vsPath -Arch amd64 -HostArch amd64 -SkipAutomaticLocation | Out-Null
+          ($env:PATH -split ';') | Where-Object { $_ -and ($before -notcontains $_) } | ForEach-Object {
+            $_ | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          }
+          foreach ($v in @("INCLUDE", "LIB", "LIBPATH", "WindowsSdkDir", "WindowsSDKVersion", "VCToolsInstallDir")) {
+            $val = [Environment]::GetEnvironmentVariable($v)
+            if (-not [string]::IsNullOrWhiteSpace($val)) {
+              "$v=$val" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+            }
+          }
+          if (-not (Get-Command clang -ErrorAction SilentlyContinue)) {
+            if (Test-Path "C:\Program Files\LLVM\bin\clang.exe") {
+              "C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+            } else {
+              choco install llvm -y --no-progress
+              "C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+            }
+          }
+      - name: Install pinned Blood v0.0.26 (SHA-256 verified)
+        run: pwsh -File scripts/setup-blood.ps1
+      - name: Verify Phase 1 workspace, tests, CLI build, and snapshot determinism
+        run: |
+          $env:PATH = "$env:USERPROFILE\.local\blood;$env:PATH"
+          blood check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          blood test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $bin = Join-Path $env:TEMP "bloodsim.exe"
+          blood build bloodsim_cli.main -o $bin
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $bin --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $out = (& $bin bench-snapshot | Out-String)
+          Write-Host $out
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($out -notmatch "PASS bench-snapshot:" -or $out -notmatch "digest=968943248249704222") {
+            throw "bench-snapshot determinism check failed"
+          }

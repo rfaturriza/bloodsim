@@ -1,0 +1,113 @@
+// Mode A Deterministic Cooperative Scheduler & VirtualClock.
+// Note: Phase 0 proved Blood's Tasks.Deterministic runs forks inline on native builds,
+// so blood-art maintains its own explicit single-threaded Looper/timer queue for exact replay.
+namespace vm_core
+
+pub const NS_PER_MS: u64 = 1000000u64
+
+@derive(Copy)
+pub struct VirtualClock {
+    pub uptime_ns: u64,
+    pub wall_ns: u64,
+}
+
+pub struct DelayedTask {
+    pub id: u64,
+    pub fire_at_ns: u64,
+    pub tag: str,
+    pub payload: i64,
+}
+
+pub struct Scheduler {
+    pub clock: VirtualClock,
+    pub next_task_id: u64,
+    pub queue: Vec<DelayedTask>,
+    pub executed_log: Vec<u64>,
+}
+
+pub fn new_scheduler(initial_wall_ns: u64) -> Scheduler {
+    Scheduler {
+        clock: VirtualClock { uptime_ns: 0u64, wall_ns: initial_wall_ns },
+        next_task_id: 1u64,
+        queue: Vec.new(),
+        executed_log: Vec.new(),
+    }
+}
+
+pub fn sched_post_delayed(mut s: Scheduler, delay_ms: u64, tag: str, payload: i64) -> u64 {
+    let id = s.next_task_id
+    s.next_task_id += 1u64
+    let fire_at = s.clock.uptime_ns + delay_ms * NS_PER_MS
+    s.queue.push(DelayedTask {
+        id: id,
+        fire_at_ns: fire_at,
+        tag: tag.clone(),
+        payload: payload,
+    })
+    id
+}
+
+fn pick_earliest_due(s: Scheduler, limit_ns: u64) -> Option<u64> {
+    let best_idx: Option<u64> = Option.None
+    let best_time: u64 = limit_ns + 1u64
+    let best_id: u64 = 0xFFFFFFFFFFFFFFFFu64
+    let i: u64 = 0u64
+    while i < s.queue.len() {
+        let t = s.queue[i]
+        if t.fire_at_ns <= limit_ns {
+            if t.fire_at_ns < best_time || (t.fire_at_ns == best_time && t.id < best_id) {
+                best_time = t.fire_at_ns
+                best_id = t.id
+                best_idx = Option.Some(i)
+            }
+        }
+        i += 1u64
+    }
+    best_idx
+}
+
+// Advance VirtualClock deterministically and return fired tasks in (fire_at_ns, id) FIFO order.
+pub fn sched_advance_ms(mut s: Scheduler, delta_ms: u64) -> Vec<DelayedTask> {
+    let delta_ns = delta_ms * NS_PER_MS
+    let target_ns = s.clock.uptime_ns + delta_ns
+    let fired: Vec<DelayedTask> = Vec.new()
+    let more = true
+    while more {
+        match pick_earliest_due(s, target_ns) {
+            .Some(idx) => {
+                let task = s.queue[idx].clone()
+                let step = if task.fire_at_ns > s.clock.uptime_ns {
+                    task.fire_at_ns - s.clock.uptime_ns
+                } else {
+                    0u64
+                }
+                s.clock.uptime_ns += step
+                s.clock.wall_ns += step
+                s.executed_log.push(task.id)
+                fired.push(task)
+                // Swap-remove cleanly (queue is small in Mode A tests)
+                let last = s.queue.len() - 1u64
+                if idx < last {
+                    s.queue[idx] = s.queue[last].clone()
+                }
+                try {
+                    let _ = s.queue.pop()?
+                } catch {
+                    std.NotFound => {},
+                }
+            },
+            .None => {
+                more = false
+            },
+        }
+    }
+    let rem = target_ns - s.clock.uptime_ns
+    s.clock.uptime_ns = target_ns
+    s.clock.wall_ns += rem
+    fired
+}
+
+pub fn sched_restore_clock(mut s: Scheduler, uptime_ns: u64, wall_ns: u64) {
+    s.clock.uptime_ns = uptime_ns
+    s.clock.wall_ns = wall_ns
+}

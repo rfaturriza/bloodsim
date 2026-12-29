@@ -1,0 +1,238 @@
+// Unit & integration tests for packages/vm-core (`blood-art`).
+namespace vm_core
+
+fn build_sample_dex() -> Vec<u8> {
+    let b = new_dex_builder()
+    let c_base = db_add_type(mut b, "Lcom/example/Base;")
+    let c_child = db_add_type(mut b, "Lcom/example/Child;")
+    let f_val = db_add_field(mut b, "Lcom/example/Base;", "I", "value")
+    let f_static = db_add_field(mut b, "Lcom/example/Child;", "I", "counter")
+
+    let m_base_compute = db_add_method(mut b, "Lcom/example/Base;", "I", "compute")
+    let m_child_compute = db_add_method(mut b, "Lcom/example/Child;", "I", "compute")
+    let m_loop_sum = db_add_method(mut b, "Lcom/example/Child;", "II", "sumTo")
+    let m_try_catch = db_add_method(mut b, "Lcom/example/Child;", "I", "tryCatchDemo")
+
+    // Base.compute(): return 10
+    let base_insns: Vec<u16> = [0x0A12u16, 0x000Fu16] // const/4 v0, 10 (wait: signed 4-bit max is 7) -> use const/16
+    base_insns = [0x0013u16, 10u16, 0x000Fu16]        // const/16 v0, 10; return v0
+
+    // Child.compute() overrides Base.compute(): return this.value + 32
+    let child_insns: Vec<u16> = [
+        0x1052u16, f_val.to_u16(), // iget v0, v1 (this), Base.value
+        0x00D8u16, 0x2000u16,      // add-int/lit8 v0, v0, 32
+        0x000Fu16,                 // return v0
+    ]
+
+    // Child.sumTo(n): sum 1..=n using loop + if-gt + goto
+    // regs: v0=sum, v1=i, v2=n
+    let loop_insns: Vec<u16> = [
+        0x0012u16, // 0: const/4 v0, 0 (sum)
+        0x1112u16, // 1: const/4 v1, 1 (i)
+        0x2136u16, // 2: if-gt v1, v2, +5 (target 7)
+        5u16,      // 3: offset
+        0x10B0u16, // 4: add-int/2addr v0, v1
+        0x01D8u16, // 5: add-int/lit8 v1, v1, 1
+        0x0101u16,
+        0xFB28u16, // 7? wait adjust offsets carefully below
+    ]
+    // Clean exact loop:
+    //   0: const/4 v0, 0         (w1) -> 0x0012
+    //   1: const/4 v1, 1         (w1) -> 0x1112
+    //   2: if-gt v1, v2, +5      (w2) -> 0x2136, 0x0005  (2 + 5 = 7)
+    //   4: add-int/2addr v0, v1  (w1) -> 0x10B0
+    //   5: add-int/lit8 v1, v1,1 (w2) -> 0x01D8, 0x0101
+    //   7: ... wait 4+1=5, 5+2=7, so goto at 7 back to 2 = -5 (0xFB)!
+    loop_insns = [
+        0x0012u16,
+        0x1112u16,
+        0x2136u16, 0x0006u16, // 2 + 6 = 8 (return)
+        0x10B0u16,
+        0x01D8u16, 0x0101u16,
+        0xFB28u16,            // 7 + (-5) = 2
+        0x000Fu16,            // 8: return v0
+    ]
+
+    // Child.tryCatchDemo(): throw inside try block, catch-all returns 77
+    //   0: const/4 v0, 0         (w1) -> 0x0012
+    //   1: throw v0              (w1) -> 0x0027
+    //   2: const/16 v0, 1        (w2) -> 0x0013, 1
+    //   4: return v0             (w1) -> 0x000F
+    //   5: move-exception v0     (w1) -> 0x000D
+    //   6: const/16 v0, 77       (w2) -> 0x0013, 77
+    //   8: return v0             (w1) -> 0x000F
+    let try_insns: Vec<u16> = [
+        0x0012u16,
+        0x0027u16,
+        0x0013u16, 1u16,
+        0x000Fu16,
+        0x000Du16,
+        0x0013u16, 77u16,
+        0x000Fu16,
+    ]
+
+    let base_cls = BuildClass {
+        class_idx: c_base,
+        access_flags: 1u32,
+        superclass_idx: NO_INDEX,
+        static_fields: Vec.new(),
+        instance_fields: [BuildEncodedField { field_idx: f_val, access_flags: 1u32 }],
+        direct_methods: Vec.new(),
+        virtual_methods: [BuildEncodedMethod {
+            method_idx: m_base_compute,
+            access_flags: 1u32,
+            registers_size: 2u16,
+            ins_size: 1u16,
+            outs_size: 0u16,
+            insns: base_insns,
+            try_start: 0u32,
+            try_count: 0u16,
+            catch_all_addr: Option.None,
+        }],
+    }
+
+    let child_cls = BuildClass {
+        class_idx: c_child,
+        access_flags: 1u32,
+        superclass_idx: c_base,
+        static_fields: [BuildEncodedField { field_idx: f_static, access_flags: ACC_STATIC }],
+        instance_fields: Vec.new(),
+        direct_methods: [
+            BuildEncodedMethod {
+                method_idx: m_loop_sum,
+                access_flags: ACC_STATIC,
+                registers_size: 3u16,
+                ins_size: 1u16,
+                outs_size: 0u16,
+                insns: loop_insns,
+                try_start: 0u32,
+                try_count: 0u16,
+                catch_all_addr: Option.None,
+            },
+            BuildEncodedMethod {
+                method_idx: m_try_catch,
+                access_flags: ACC_STATIC,
+                registers_size: 1u16,
+                ins_size: 0u16,
+                outs_size: 0u16,
+                insns: try_insns,
+                try_start: 0u32,
+                try_count: 2u16,
+                catch_all_addr: Option.Some(5u32),
+            },
+        ],
+        virtual_methods: [BuildEncodedMethod {
+            method_idx: m_child_compute,
+            access_flags: 1u32,
+            registers_size: 2u16,
+            ins_size: 1u16,
+            outs_size: 0u16,
+            insns: child_insns,
+            try_start: 0u32,
+            try_count: 0u16,
+            catch_all_addr: Option.None,
+        }],
+    }
+
+    b.classes.push(base_cls)
+    b.classes.push(child_cls)
+    db_build(b)
+}
+
+test "DEX parser and APK zip loader roundtrip" {
+    let dex_bytes = build_sample_dex()
+    let dex = parse_dex(dex_bytes)?
+    assert dex.version == 39u32
+    assert dex.classes.len() == 2u64
+
+    let arch = zip.Archive.new()
+    arch.put("classes.dex", dex_bytes, zip.Method.Deflated)?
+    arch.put("lib/x86_64/libdemo.so", [0x7Fu8, 0x45u8, 0x4Cu8, 0x46u8], zip.Method.Stored)?
+    let apk_bytes = arch.to_bytes()
+    let apk = load_apk(apk_bytes)?
+    assert apk.dex_files.len() == 1u64
+    assert apk.native_abis.len() == 1u64
+    assert apk.native_abis[0] == "x86_64"
+}
+
+test "interpreter executes override, loop, and try/catch cleanly" {
+    let dex = parse_dex(build_sample_dex())?
+    let vm = new_vm(1700000000000000000u64)
+    vm_load_dex(mut vm, dex)
+
+    // 1. Virtual override with instance field: value=10 -> Child.compute() = 42
+    let child_cid = match vm_find_class_id(vm, "Lcom/example/Child;") {
+        .Some(id) => id,
+        .None => 0u32,
+    }
+    assert child_cid != 0u32
+    let obj = alloc_object(mut vm.heap, child_cid, 1u64)
+    write_word(mut vm.heap, obj.to_u64() + HEADER_WORDS, 10u64)
+    vm_prepare_call(mut vm, "Lcom/example/Child;", "compute", "I", [Val.Ref(obj)])?
+    match vm_step(mut vm)? {
+        .Returned(v) => assert val_as_int(v) == 42,
+        _ => assert false,
+    }
+
+    // 2. Loop sum 1..=10 = 55
+    vm_prepare_call(mut vm, "Lcom/example/Child;", "sumTo", "II", [Val.Int(10)])?
+    match vm_step(mut vm)? {
+        .Returned(v) => assert val_as_int(v) == 55,
+        _ => assert false,
+    }
+
+    // 3. Try/catch unwind returns 77
+    vm_prepare_call(mut vm, "Lcom/example/Child;", "tryCatchDemo", "I", [])?
+    match vm_step(mut vm)? {
+        .Returned(v) => assert val_as_int(v) == 77,
+        _ => assert false,
+    }
+}
+
+test "verifier forbids return as throwing edge" {
+    assert opcode_is_return(0x0Fu16)
+    assert !opcode_can_throw(0x0Fu16)
+    assert opcode_can_throw(0x27u16)
+}
+
+test "precise mark-sweep GC reclaims unreachable objects" {
+    let h = new_heap()
+    let keep = alloc_object(mut h, 0u32, 2u64)
+    let _dead1 = alloc_object(mut h, 0u32, 4u64)
+    let _dead2 = alloc_array(mut h, 0u32, 8u64, false)
+    let reclaimed = gc_collect(mut h, [keep], [0u64])
+    assert reclaimed == 2u64
+}
+
+test "Mode A scheduler fires delayed tasks deterministically" {
+    let s = new_scheduler(1000u64)
+    let t_slow = sched_post_delayed(mut s, 50u64, "slow", 1i64)
+    let t_fast = sched_post_delayed(mut s, 10u64, "fast", 2i64)
+    let t_tie = sched_post_delayed(mut s, 10u64, "tie", 3i64)
+    let fired = sched_advance_ms(mut s, 100u64)
+    assert fired.len() == 3u64
+    assert fired[0].id == t_fast
+    assert fired[1].id == t_tie
+    assert fired[2].id == t_slow
+    assert s.clock.uptime_ns == 100u64 * NS_PER_MS
+}
+
+test "100 consecutive CoW checkpoint/mutate/rewind cycles stay bit-identical" {
+    let vm = new_vm(1700000000000000000u64)
+    let obj = alloc_object(mut vm.heap, 0u32, 4u64)
+    write_word(mut vm.heap, obj.to_u64() + HEADER_WORDS, 12345u64)
+    let base_digest = heap_fnv1a_digest(vm.heap)
+    let cp0 = vm_checkpoint_create(mut vm, "root")
+
+    let i: u64 = 0u64
+    while i < 100u64 {
+        write_word(mut vm.heap, obj.to_u64() + HEADER_WORDS, 99999u64 + i)
+        let _tmp = alloc_object(mut vm.heap, 0u32, 6u64)
+        let _ = sched_advance_ms(mut vm.scheduler, 16u64)
+        vm_checkpoint_rewind(mut vm, cp0)?
+        assert read_word(vm.heap, obj.to_u64() + HEADER_WORDS) == 12345u64
+        assert vm.scheduler.clock.uptime_ns == 0u64
+        assert heap_fnv1a_digest(vm.heap) == base_digest
+        i += 1u64
+    }
+}

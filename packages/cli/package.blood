@@ -1,0 +1,11 @@
+Package {
+    name: "bloodsim_cli"
+    entry: "bloodsim_cli.main"
+    caps: [.Clock, .Db, .Env, .Fs, .Random, .Stdio]
+    deps: [
+        Dep { name: "vm_core", source: .Path { path: "../vm-core" } },
+        Dep { name: "aosp_bridge", source: .Path { path: "../aosp-bridge" }, caps: [.Clock, .Fs, .Stdio] },
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] },
+        Dep { name: "zip", source: .Blood },
+    ]
+}

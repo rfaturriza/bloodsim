@@ -1,0 +1,111 @@
+// End-to-end integration tests for packages/aosp-bridge.
+namespace aosp_bridge
+
+fn build_app_fixture_dex() -> Vec<u8> {
+    let b = vm_core.new_dex_builder()
+    let c_main = vm_core.db_add_type(mut b, "Lcom/example/app/MainActivity;")
+    let _c_log = vm_core.db_add_type(mut b, "Landroid/util/Log;")
+    let _c_sql = vm_core.db_add_type(mut b, "Landroid/database/sqlite/SQLiteConnection;")
+    let _c_view = vm_core.db_add_type(mut b, "Landroid/view/ViewHost;")
+
+    let s_tag = vm_core.db_add_str(mut b, "MainActivity")
+    let s_msg = vm_core.db_add_str(mut b, "onCreate complete")
+    let s_ddl = vm_core.db_add_str(mut b, "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)")
+    let s_ins = vm_core.db_add_str(mut b, "INSERT INTO notes (id, body) VALUES (1, 'hello')")
+    let s_role = vm_core.db_add_str(mut b, "button")
+    let s_btn = vm_core.db_add_str(mut b, "Pay Now")
+    let s_ttag = vm_core.db_add_str(mut b, "btn_pay_now")
+
+    let m_on_create = vm_core.db_add_method(mut b, "Lcom/example/app/MainActivity;", "V", "onCreate")
+    let m_log_i = vm_core.db_add_method(mut b, "Landroid/util/Log;", "ILL", "i")
+    let m_sql_exec = vm_core.db_add_method(mut b, "Landroid/database/sqlite/SQLiteConnection;", "IL", "nativeExec")
+    let m_add_node = vm_core.db_add_method(mut b, "Landroid/view/ViewHost;", "ILLL", "addNode")
+
+    // MainActivity.onCreate():
+    //   Log.i("MainActivity", "onCreate complete")
+    //   SQLiteConnection.nativeExec(DDL)
+    //   SQLiteConnection.nativeExec(INSERT)
+    //   ViewHost.addNode("button", "Pay Now", "btn_pay_now")
+    let insns: Vec<u16> = [
+        0x001Au16, s_tag.to_u16(),
+        0x011Au16, s_msg.to_u16(),
+        0x2071u16, m_log_i.to_u16(), 0x0010u16,
+        0x001Au16, s_ddl.to_u16(),
+        0x1071u16, m_sql_exec.to_u16(), 0x0000u16,
+        0x001Au16, s_ins.to_u16(),
+        0x1071u16, m_sql_exec.to_u16(), 0x0000u16,
+        0x001Au16, s_role.to_u16(),
+        0x011Au16, s_btn.to_u16(),
+        0x021Au16, s_ttag.to_u16(),
+        0x3071u16, m_add_node.to_u16(), 0x0210u16,
+        0x000Eu16, // return-void
+    ]
+
+    b.classes.push(vm_core.BuildClass {
+        class_idx: c_main,
+        access_flags: 1u32,
+        superclass_idx: vm_core.NO_INDEX,
+        static_fields: Vec.new(),
+        instance_fields: Vec.new(),
+        direct_methods: [vm_core.BuildEncodedMethod {
+            method_idx: m_on_create,
+            access_flags: vm_core.ACC_STATIC,
+            registers_size: 3u16,
+            ins_size: 0u16,
+            outs_size: 3u16,
+            insns: insns,
+            try_start: 0u32,
+            try_count: 0u16,
+            catch_all_addr: Option.None,
+        }],
+        virtual_methods: Vec.new(),
+    })
+    vm_core.db_build(b)
+}
+
+test "ARSC UTF-8 string pool builder and parser roundtrip" {
+    let raw = build_simple_arsc(["bloodsim_app", "Pay Now", "Checkout"])
+    let tbl = parse_arsc(raw)?
+    assert tbl.package_count == 1u32
+    assert tbl.strings.len() == 3u64
+    assert tbl.strings[0] == "bloodsim_app"
+    assert tbl.strings[1] == "Pay Now"
+    assert tbl.strings[2] == "Checkout"
+}
+
+test "SimSession boots DEX, runs Log/bsqlite/ViewHost JNI, and rewinds atomically" {
+    provide { std.sys.MemFs() } {
+        let s = open_session("com.example.app", 1700000000000000000u64)?
+        defer { close_session(move s) }
+        let dex = vm_core.parse_dex(build_app_fixture_dex())?
+        vm_core.vm_load_dex(mut s.vm, dex)
+
+        let _ = session_invoke(mut s, "Lcom/example/app/MainActivity;", "onCreate", "V", [])?
+        assert s.logs.len() == 1u64
+        assert s.views.len() == 1u64
+        assert s.views[0].text == "Pay Now"
+        let rows1 = s.db.query("SELECT id, body FROM notes")?
+        assert rows1.len() == 1u64
+
+        // Snapshot synced across VM heap + VirtualClock + bsqlite SAVEPOINT + UI tree
+        let digest0 = session_state_digest(s)
+        let cp0 = session_checkpoint_create(mut s, "after_on_create")?
+
+        // Mutate every layer
+        let _ = vm_core.alloc_object(mut s.vm.heap, 0u32, 4u64)
+        let _ = vm_core.sched_advance_ms(mut s.vm.scheduler, 500u64)
+        let _ = s.db.exec("INSERT INTO notes (id, body) VALUES (2, 'dirty')")?
+        session_set_view_text(mut s, s.views[0].node_id, "MUTATED")
+        let _ = session_add_view(mut s, "text", "Extra", "extra", false)
+        assert s.views.len() == 2u64
+        assert s.db.query("SELECT id FROM notes")?.len() == 2u64
+
+        // Atomic rewind restores 100% of VM + DB + UI + Clock state
+        session_checkpoint_rewind(mut s, cp0)?
+        assert s.views.len() == 1u64
+        assert s.views[0].text == "Pay Now"
+        assert s.vm.scheduler.clock.uptime_ns == 0u64
+        assert s.db.query("SELECT id FROM notes")?.len() == 1u64
+        assert session_state_digest(s) == digest0
+    }
+}
