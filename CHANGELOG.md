@@ -3,6 +3,9 @@
 All notable changes to `bloodsim` are documented in this file.
 
 ## [Unreleased]
+- **All-4-Frameworks End-to-End `bloodsim test` & MCP Integration (`packages/cli/main.blood`, `packages/aosp-bridge/bridge.blood`)**:
+  - Auto-detects Flutter AOT APKs (`lib/<abi>/libflutter.so` + `lib/<abi>/libapp.so`) in `bloodsim test`, `bloodsim run --mcp`, `bloodsim adb`, and `bloodsim serve`, booting the live Flutter AOT engine, decoding `updateSemantics` into `SimSession.views`, syncing the display list, and bumping `ui_revision` on every semantics update.
+  - All 4 real production frameworks now pass `bloodsim test` (`PASS 1/1`) and return full live `ui_tree` via `bloodsim run <apk> --mcp`: Android XML (debug & release), Jetpack Compose + Material3 (debug & release), React Native 0.74.5 (debug), and Flutter 3.24.5 AOT (release).
 - **Flutter 3.24.5 Live Wire `updateSemantics` Decoder, Interactive Tapping & React Native 0.74.5 `0` Unresolved Symbols (`packages/ffi-external/exec_mem.blood`, `packages/aosp-bridge/bridge.blood`, `packages/cli/main.blood`)**:
   - Snapshotted `JNIEnv::NewDirectByteBuffer` payloads immediately into `OFF_JNI_BUF_DATA` (`32 x 4096B`) before C++ frees transient vectors, and wired `GetDirectBufferAddress` (slot 230), `GetDirectBufferCapacity` (slot 231), and `shim_alloc_jni_direct_buffer` so host-to-Dart platform channel messages (`flutter/lifecycle` `"AppLifecycleState.resumed"`) work natively.
   - Added pure-Blood Flutter 3.x `SemanticsNode.updateWith` wire decoder (`session_apply_flutter_wire_semantics_packet`) with IEEE-754 `f32` rect conversion, `isButton`/`isTextField`/`Action.TAP` role mapping, parent `Semantics(identifier: ...)` propagation onto clickable children, and incremental `sem_id` upserts.
