@@ -60,18 +60,22 @@ test "pkg/ui Desktop GUI Shell layout, button routing, InputArbiter takeover, an
     let k_insp = k_root.child("body").child("inspector")
     let k_theme = k_insp.child("cfg_row_1").child("btn_theme")
     let k_posture = k_insp.child("cfg_row_1").child("btn_posture")
-    let k_cp_add = k_insp.child("btn_cp_add")
+    let k_cp_add = k_insp.child("cp_actions").child("btn_cp_add")
+    let k_shell_theme = k_root.child("topbar").child("btn_shell_theme")
 
     assert (w.rect_of(k_take) ?? ui.Rect.zero()).w > 0.0
     assert (w.rect_of(k_fb) ?? ui.Rect.zero()).w > 0.0
     assert (w.rect_of(k_theme) ?? ui.Rect.zero()).w > 0.0
     assert (w.rect_of(k_posture) ?? ui.Rect.zero()).w > 0.0
     assert (w.rect_of(k_cp_add) ?? ui.Rect.zero()).w > 0.0
+    assert (w.rect_of(k_shell_theme) ?? ui.Rect.zero()).w > 0.0
 
     click_key(mut w, mut state, k_take)
     click_key(mut w, mut state, k_theme)
     click_key(mut w, mut state, k_posture)
     click_key(mut w, mut state, k_cp_add)
+    click_key(mut w, mut state, k_shell_theme)
+    assert state.shell_light_mode
 
     assert state.takeover && state.vm.lease_label == "HUMAN TAKEOVER"
     assert state.dark_mode
@@ -178,4 +182,18 @@ test "nonheadless_webview_live_html_bridge_injection_and_hydration" {
     assert aosp_bridge.str_index_of(html, "/webview/sync") >= 0
     assert aosp_bridge.str_index_of(html, "el.value='Rizky'") >= 0
     assert aosp_bridge.str_index_of(html, "el.textContent='Hello, Rizky!'") >= 0
+}
+
+test "bloodsim_studio_html_design_system_and_offline_contract" {
+    let html = wp_html_page()
+    assert aosp_bridge.str_index_of(html, "BloodSim Studio") >= 0
+    assert aosp_bridge.str_index_of(html, "#0F172A") >= 0
+    assert aosp_bridge.str_index_of(html, "#22C55E") >= 0
+    assert aosp_bridge.str_index_of(html, "[data-theme='light']") >= 0
+    assert aosp_bridge.str_index_of(html, "prefers-reduced-motion") >= 0
+    assert aosp_bridge.str_index_of(html, "fetch('/state')") >= 0
+    assert aosp_bridge.str_index_of(html, "fetch('/cmd'") >= 0
+    assert aosp_bridge.str_index_of(html, "src=\"/webview\"") >= 0
+    assert aosp_bridge.str_index_of(html, "https://") < 0
+    assert aosp_bridge.str_index_of(html, "http://") < 0
 }

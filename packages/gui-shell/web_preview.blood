@@ -1,5 +1,6 @@
-// Browser Live Preview (`bloodsim serve`) — HTTP + RFC 6455 WebSocket streaming off BSIMFB01 Shm Ring.
-// Zero FFI, zero std.Unsafe. Uses Blood std.crypto.sha1 + render_pipeline.base64_encode.
+// BloodSim Studio — Browser Live Preview & Non-Headless WebView Takeover (`bloodsim serve`).
+// 100% Pure Blood (ADR-0005), zero FFI, zero std.Unsafe, 100% offline self-contained UI.
+// Design System generated via ui-ux-pro-max-skill (Dark Mode OLED — Code Dark + Run Green + Light toggle).
 namespace gui_shell
 
 pub fn ws_compute_accept_key(client_key: str) -> str {
@@ -160,7 +161,6 @@ fn wp_build_frame_json(shm_path: str) -> str needs { std.sys.Fs } fails { std.sy
     "{\"type\":\"frame\",\"magic\":\"BSIMFB01\",\"width\":${hdr.width},\"height\":${hdr.height},\"seq\":${hdr.write_seq},\"render_state\":${hdr.render_state},\"lease\":\"${wp_lease_label(hdr.input_lease)}\",\"pixels_digest\":${p_dig},\"png_bytes\":${png.len()},\"png_base64\":\"${b64}\"}"
 }
 
-
 fn wp_http_body(req: str) -> str {
     let i: u64 = 0u64
     while i + 3u64 < req.len() {
@@ -182,6 +182,7 @@ fn wp_json_escape(s: str) -> str {
         else if c == 92u8 { out.push(92u8); out.push(92u8) }
         else if c == 10u8 { out.push(92u8); out.push(110u8) }
         else if c == 13u8 { out.push(92u8); out.push(114u8) }
+        else if c == 9u8 { out.push(92u8); out.push(116u8) }
         else { out.push(c) }
         i += 1u64
     }
@@ -204,16 +205,23 @@ fn wp_json_str(body: str, key: str) -> str {
             if p < body.len() && body.byte(p) == 34u8 {
                 p += 1u64
                 let out: Vec<u8> = Vec.new()
-                while p < body.len() && body.byte(p) != 34u8 {
-                    if body.byte(p) == 92u8 && p + 1u64 < body.len() {
+                while p < body.len() {
+                    let c = body.byte(p)
+                    if c == 92u8 && p + 1u64 < body.len() {
+                        let nx = body.byte(p + 1u64)
+                        if nx == 110u8 { out.push(10u8) }
+                        else if nx == 114u8 { out.push(13u8) }
+                        else if nx == 116u8 { out.push(9u8) }
+                        else { out.push(nx) }
+                        p += 2u64
+                    } else if c == 34u8 {
+                        return std.text.from_utf8_lossy(out)
+                    } else {
+                        out.push(c)
                         p += 1u64
                     }
-                    out.push(body.byte(p))
-                    p += 1u64
                 }
-                return std.text.from_utf8_lossy(out)
             }
-            return ""
         }
         i += 1u64
     }
@@ -241,14 +249,58 @@ fn wp_json_has_true(body: str, key: str) -> bool {
     false
 }
 
+fn wp_build_state_json(
+    mut ctrl_opt: Option<mcp_adb.McpController>,
+    shm_path: str,
+) -> str needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    let (hdr, rgba) = fs_shm_read_active_frame(shm_path)?
+    let p_dig = render_pipeline.pixels_fnv1a_digest(rgba)
+    let png = render_pipeline.png_encode_rgba(hdr.width, hdr.height, rgba)
+    let b64 = render_pipeline.base64_encode(png)
+    let wv_active = false
+    let wv_url = ""
+    let ui_tree_json = "null"
+    let cp_buf = std.bytes.Bytes.new()
+    cp_buf.push_str("[")
+    match move ctrl_opt {
+        .Some(ctrl) => {
+            wv_active = ctrl.session.webview.active
+            wv_url = ctrl.session.webview.current_url.clone()
+            let (_ok, _ec, ut) = try {
+                mcp_adb.controller_exec_tool(mut ctrl, "ui_tree", "{}", "human")?
+            } catch {
+                _ => (false, 0i32, "null"),
+            }
+            if ut.len() > 0u64 && ut.byte(0u64) == 123u8 {
+                ui_tree_json = ut
+            }
+            let ci: u64 = 0u64
+            while ci < ctrl.checkpoint_labels.len() {
+                if ci > 0u64 { cp_buf.push_str(",") }
+                let cm = ctrl.checkpoint_labels[ci]
+                cp_buf.push_str("{\"id\":${cm.id},\"label\":\"${wp_json_escape(cm.label)}\",\"uptime_ms\":${cm.uptime_ms}}")
+                ci += 1u64
+            }
+            ctrl_opt = Option.Some(ctrl)
+        },
+        .None => {
+            ctrl_opt = Option.None
+        },
+    }
+    cp_buf.push_str("]")
+    let wv_flag = if wv_active { "true" } else { "false" }
+    let cps = cp_buf.into_str_lossy()
+    "{\"magic\":\"BSIMFB01\",\"width\":${hdr.width},\"height\":${hdr.height},\"seq\":${hdr.write_seq},\"render_state\":${hdr.render_state},\"lease\":\"${wp_lease_label(hdr.input_lease)}\",\"pixels_digest\":${p_dig},\"png_bytes\":${png.len()},\"png_base64\":\"${b64}\",\"webview_active\":${wv_flag},\"webview_url\":\"${wp_json_escape(wv_url)}\",\"checkpoints\":${cps},\"ui_tree\":${ui_tree_json}}"
+}
+
 pub fn wp_build_live_webview_html(wv: aosp_bridge.WebViewState) -> str {
     if !wv.active {
-        return "<!doctype html><html><body style=\"font-family:sans-serif;padding:16px;color:#555\"><p>No active WebView in this session.</p></body></html>"
+        return "<!doctype html><html><body style=\"font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;padding:24px;background:#0F172A;color:#94A3B8;display:flex;align-items:center;justify-content:center;min-height:80vh;margin:0;text-align:center\"><div><div style=\"font-size:14px;font-weight:600;color:#F8FAFC;margin-bottom:6px\">No Active WebView</div><div style=\"font-size:12px\">This APK does not host an active android.webkit.WebView in the current screen.</div></div></body></html>"
     }
     let script = std.bytes.Bytes.new()
     script.push_str("<script>(function(){")
-    script.push_str("function bsimBridge(obj,m,args){var x=new XMLHttpRequest();x.open('POST','/webview/bridge',false);x.setRequestHeader('Content-Type','application/json');x.send(JSON.stringify({object:obj,method:m,arg:args.length>0?String(args[0]):'',has_arg:args.length>0}));try{return JSON.parse(x.responseText).result||'';}catch(e){return '';}}")
-    script.push_str("function bsimSync(p){try{fetch('/webview/sync',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(p)});}catch(e){}}")
+    script.push_str("function bsimBridge(obj,m,args){var x=new XMLHttpRequest();x.open('POST','/webview/bridge',false);x.setRequestHeader('Content-Type','application/json');x.send(JSON.stringify({object:obj,method:m,arg:args.length>0?String(args[0]):'',has_arg:args.length>0}));try{var r=JSON.parse(x.responseText);if(window.parent&&window.parent!==window){window.parent.postMessage({type:'bsim_bridge',object:obj,method:m,result:r.result||''},'*');}return r.result||'';}catch(e){return '';}}")
+    script.push_str("function bsimSync(p){try{fetch('/webview/sync',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(p)});if(window.parent&&window.parent!==window){window.parent.postMessage({type:'bsim_sync',payload:p},'*');}}catch(e){}}")
     let bi: u64 = 0u64
     while bi < wv.bindings.len() {
         let bname = wp_json_escape(wv.bindings[bi].object_name)
@@ -278,8 +330,230 @@ pub fn wp_build_live_webview_html(wv: aosp_bridge.WebViewState) -> str {
 ${inj}"
 }
 
-fn wp_html_page() -> str {
-    "<!doctype html><html><head><meta charset=\"utf-8\"><title>BloodSim Live Preview &amp; WebView Takeover</title><style>body{background:#111;color:#eee;font-family:sans-serif;text-align:center;margin:20px}canvas,iframe{border:1px solid #444;background:#fff}canvas{cursor:crosshair}button,a.btn{margin:4px;padding:6px 12px;color:#eee;background:#222;border:1px solid #555;text-decoration:none;cursor:pointer}.row{display:flex;justify-content:center;gap:20px;flex-wrap:wrap;margin-top:12px}</style></head><body><h2>BloodSim Live Preview &amp; Non-Headless WebView Takeover</h2><div id=\"meta\">connecting...</div><div><button onclick=\"send('PAUSE')\">Pause</button><button onclick=\"send('TAKEOVER')\">Take Over</button><button onclick=\"send('HANDBACK')\">Hand Back</button><button onclick=\"send('KEY BACK')\">Back</button><button onclick=\"document.getElementById('wv').src='/webview?t='+Date.now()\">Reload WebView</button><a class=\"btn\" href=\"/webview\" target=\"_blank\">Open Full WebView</a></div><div class=\"row\"><div><div>Framebuffer (BSIMFB01)</div><canvas id=\"fb\" width=\"360\" height=\"640\"></canvas></div><div><div>Live Non-Headless WebView (Human Takeover)</div><iframe id=\"wv\" src=\"/webview\" width=\"360\" height=\"640\"></iframe></div></div><script>const cv=document.getElementById('fb'),ctx=cv.getContext('2d'),meta=document.getElementById('meta');const ws=new WebSocket('ws://'+location.host+'/ws');function send(c){ws.send(c);}ws.onmessage=(e)=>{const m=JSON.parse(e.data);if(m.type==='frame'){meta.textContent='seq='+m.seq+' lease='+m.lease+' '+m.width+'x'+m.height;const img=new Image();img.onload=()=>{cv.width=m.width;cv.height=m.height;ctx.drawImage(img,0,0);};img.src='data:image/png;base64,'+m.png_base64;}};cv.onclick=(e)=>{const r=cv.getBoundingClientRect();send('TAP '+Math.round(e.clientX-r.left)+' '+Math.round(e.clientY-r.top));};</script></body></html>"
+pub fn wp_html_page() -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("<!doctype html><html lang=\"en\" data-theme=\"dark\"><head><meta charset=\"utf-8\">")
+    b.push_str("<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">")
+    b.push_str("<title>BloodSim Studio — Live Preview &amp; WebView Takeover</title>")
+    b.push_str("<style>")
+    // Design System Tokens (ui-ux-pro-max: Dark Mode OLED — Code Dark + Run Green + accessible Light counterpart)
+    b.push_str(":root,[data-theme='dark']{--bg:#0F172A;--surface:#1B2336;--surface-2:#1E293B;--control:#334155;--muted:#272F42;--fg:#F8FAFC;--fg-muted:#94A3B8;--border:rgba(148,163,184,0.18);--border-strong:#475569;--accent:#22C55E;--on-accent:#0F172A;--accent-soft:rgba(34,197,94,0.15);--warn:#F59E0B;--on-warn:#0F172A;--warn-soft:rgba(245,158,11,0.16);--danger:#EF4444;--on-danger:#FFFFFF;--danger-soft:rgba(239,68,68,0.16);--bezel:#020617;--shadow:0 20px 50px rgba(2,6,23,0.6);--ring:#38BDF8;}")
+    b.push_str("[data-theme='light']{--bg:#F8FAFC;--surface:#FFFFFF;--surface-2:#F1F5F9;--control:#E2E8F0;--muted:#E2E8F0;--fg:#0F172A;--fg-muted:#475569;--border:rgba(15,23,42,0.12);--border-strong:#CBD5E1;--accent:#16A34A;--on-accent:#FFFFFF;--accent-soft:rgba(22,163,74,0.12);--warn:#D97706;--on-warn:#FFFFFF;--warn-soft:rgba(217,119,6,0.14);--danger:#DC2626;--on-danger:#FFFFFF;--danger-soft:rgba(220,38,38,0.12);--bezel:#1E293B;--shadow:0 18px 42px rgba(15,23,42,0.14);--ring:#0284C7;}")
+    b.push_str("*{box-sizing:border-box}html,body{height:100%;margin:0;background:var(--bg);color:var(--fg);font-family:'IBM Plex Sans',-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;font-size:13px;line-height:1.45;-webkit-font-smoothing:antialiased}")
+    b.push_str("button,input,select,a{font-family:inherit;font-size:inherit;color:inherit}")
+    b.push_str("button,a.btn,[role='tab']{cursor:pointer;transition:background-color 160ms ease,border-color 160ms ease,color 160ms ease,box-shadow 160ms ease,transform 120ms ease}")
+    b.push_str("button:focus-visible,a:focus-visible,input:focus-visible,canvas:focus-visible{outline:2px solid var(--ring);outline-offset:2px}")
+    b.push_str(".mono{font-family:'JetBrains Mono',ui-monospace,'SFMono-Regular',Menlo,Consolas,monospace}")
+    b.push_str(".app{display:grid;grid-template-rows:52px 1fr 28px;height:100vh;overflow:hidden}")
+    // Top Studio Header
+    b.push_str(".topbar{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:0 14px;background:var(--surface);border-bottom:1px solid var(--border);min-width:0}")
+    b.push_str(".brand{display:flex;align-items:center;gap:10px;min-width:0}")
+    b.push_str(".logo{width:28px;height:28px;border-radius:7px;background:var(--accent-soft);border:1px solid var(--accent);color:var(--accent);display:grid;place-items:center;flex-shrink:0}")
+    b.push_str(".brand-txt{display:flex;flex-direction:column;min-width:0}.brand-title{font-weight:700;font-size:13px;letter-spacing:-0.01em;white-space:nowrap}.brand-sub{font-size:11px;color:var(--fg-muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:260px}")
+    b.push_str(".top-center{display:flex;align-items:center;gap:8px;flex-wrap:wrap}")
+    b.push_str(".top-right{display:flex;align-items:center;gap:6px}")
+    // Lease Pill
+    b.push_str(".lease-pill{display:inline-flex;align-items:center;gap:7px;padding:5px 11px;border-radius:999px;font-weight:600;font-size:12px;border:1px solid transparent;white-space:nowrap}")
+    b.push_str(".lease-pill .dot{width:8px;height:8px;border-radius:999px;flex-shrink:0}")
+    b.push_str(".lease-agent{background:var(--accent-soft);color:var(--accent);border-color:var(--accent)}.lease-agent .dot{background:var(--accent)}")
+    b.push_str(".lease-paused{background:var(--warn-soft);color:var(--warn);border-color:var(--warn)}.lease-paused .dot{background:var(--warn)}")
+    b.push_str(".lease-takeover{background:var(--danger-soft);color:var(--danger);border-color:var(--danger)}.lease-takeover .dot{background:var(--danger);animation:pulse 1.4s infinite}")
+    b.push_str("@keyframes pulse{0%,100%{opacity:1;transform:scale(1)}50%{opacity:.45;transform:scale(1.25)}}")
+    // Buttons & Segmented Control
+    b.push_str(".btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;height:32px;padding:0 11px;border-radius:7px;border:1px solid var(--border-strong);background:var(--surface-2);color:var(--fg);font-weight:500;text-decoration:none;white-space:nowrap}")
+    b.push_str(".btn:hover{background:var(--control)}.btn:active{transform:translateY(1px)}")
+    b.push_str(".btn-icon{width:32px;padding:0}.btn-sm{height:26px;padding:0 8px;font-size:11.5px;border-radius:6px}")
+    b.push_str(".btn-accent{background:var(--accent);color:var(--on-accent);border-color:var(--accent);font-weight:600}.btn-accent:hover{filter:brightness(1.08)}")
+    b.push_str(".btn-danger{background:var(--danger);color:var(--on-danger);border-color:var(--danger);font-weight:600}.btn-danger:hover{filter:brightness(1.08)}")
+    b.push_str(".btn-warn{background:var(--warn);color:var(--on-warn);border-color:var(--warn);font-weight:600}")
+    b.push_str(".seg{display:inline-flex;background:var(--bg);border:1px solid var(--border);border-radius:8px;padding:2px;gap:2px}")
+    b.push_str(".seg button{border:none;background:transparent;color:var(--fg-muted);height:26px;padding:0 10px;border-radius:6px;font-size:12px;font-weight:500;display:inline-flex;align-items:center;gap:5px}")
+    b.push_str(".seg button:hover{color:var(--fg)}.seg button.active{background:var(--surface-2);color:var(--fg);box-shadow:0 1px 2px rgba(0,0,0,0.25)}")
+    b.push_str(".seg button:disabled{opacity:.42;cursor:not-allowed}")
+    // Workspace 3-Pane Grid
+    b.push_str(".workspace{display:grid;grid-template-columns:52px 1fr 344px;min-height:0;overflow:hidden}")
+    b.push_str(".workspace.insp-collapsed{grid-template-columns:52px 1fr 0px}")
+    b.push_str(".rail{display:flex;flex-direction:column;align-items:center;gap:6px;padding:10px 6px;background:var(--surface);border-right:1px solid var(--border)}")
+    b.push_str(".rail-sep{width:24px;height:1px;background:var(--border);margin:4px 0}")
+    b.push_str(".rail .btn-icon{width:36px;height:36px;border-radius:8px;border-color:transparent;background:transparent;color:var(--fg-muted)}")
+    b.push_str(".rail .btn-icon:hover{background:var(--surface-2);color:var(--fg);border-color:var(--border)}")
+    b.push_str(".rail .btn-icon.on{background:var(--accent-soft);color:var(--accent);border-color:var(--accent)}")
+    // Center Stage
+    b.push_str(".stage{position:relative;overflow:auto;padding:20px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:16px;background-image:radial-gradient(var(--border) 1px,transparent 1px);background-size:20px 20px}")
+    b.push_str(".stage-row{display:flex;align-items:flex-start;justify-content:center;gap:24px;flex-wrap:wrap;width:100%}")
+    b.push_str(".pane-card{display:flex;flex-direction:column;align-items:center;gap:10px}")
+    b.push_str(".pane-head{display:flex;align-items:center;justify-content:space-between;gap:10px;width:100%;max-width:420px;font-size:11.5px;color:var(--fg-muted)}")
+    b.push_str(".pane-title{font-weight:600;color:var(--fg);display:inline-flex;align-items:center;gap:6px}")
+    // Realistic Device Frame
+    b.push_str(".device-bezel{position:relative;padding:12px;border-radius:26px;background:var(--bezel);box-shadow:var(--shadow);border:2px solid var(--border-strong);transition:border-color 200ms ease,box-shadow 200ms ease}")
+    b.push_str(".device-bezel.ring-agent{border-color:var(--accent);box-shadow:0 0 0 3px var(--accent-soft),var(--shadow)}")
+    b.push_str(".device-bezel.ring-paused{border-color:var(--warn);box-shadow:0 0 0 3px var(--warn-soft),var(--shadow)}")
+    b.push_str(".device-bezel.ring-takeover{border-color:var(--danger);box-shadow:0 0 0 4px var(--danger-soft),var(--shadow)}")
+    b.push_str(".device-screen{position:relative;border-radius:16px;overflow:hidden;background:#000;line-height:0}")
+    b.push_str("canvas#fb{display:block;cursor:crosshair;background:#000}canvas#ov{position:absolute;inset:0;pointer-events:none}")
+    b.push_str("iframe#wv{display:block;border:0;background:#fff;width:360px;height:640px}")
+    b.push_str(".wv-bar{display:flex;align-items:center;gap:6px;padding:6px 8px;background:var(--surface-2);border-bottom:1px solid var(--border);font-size:11px;color:var(--fg-muted)}")
+    b.push_str(".wv-url{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;background:var(--bg);padding:3px 7px;border-radius:5px;border:1px solid var(--border)}")
+    b.push_str(".hidden{display:none!important}")
+    // Right Inspector
+    b.push_str(".inspector{display:flex;flex-direction:column;background:var(--surface);border-left:1px solid var(--border);min-height:0;overflow:hidden}")
+    b.push_str(".tabs{display:grid;grid-template-columns:repeat(3,1fr);gap:4px;padding:8px;border-bottom:1px solid var(--border);background:var(--surface-2)}")
+    b.push_str(".tab{height:30px;border:1px solid transparent;border-radius:6px;background:transparent;color:var(--fg-muted);font-weight:600;font-size:12px;display:inline-flex;align-items:center;justify-content:center;gap:5px}")
+    b.push_str(".tab:hover{color:var(--fg)}.tab.active{background:var(--surface);color:var(--fg);border-color:var(--border-strong)}")
+    b.push_str(".tab-body{flex:1;overflow:auto;padding:12px;display:flex;flex-direction:column;gap:12px}")
+    b.push_str(".card{background:var(--surface-2);border:1px solid var(--border);border-radius:9px;padding:10px;display:flex;flex-direction:column;gap:8px}")
+    b.push_str(".card-title{font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:0.06em;color:var(--fg-muted);display:flex;align-items:center;justify-content:space-between}")
+    b.push_str(".inp{width:100%;height:32px;padding:0 10px;border-radius:7px;border:1px solid var(--border-strong);background:var(--bg);color:var(--fg)}")
+    b.push_str(".node-list{display:flex;flex-direction:column;gap:6px}")
+    b.push_str(".node-row{padding:8px;border-radius:8px;border:1px solid var(--border);background:var(--bg);display:flex;flex-direction:column;gap:5px}")
+    b.push_str(".node-row:hover{border-color:var(--accent)}")
+    b.push_str(".node-top{display:flex;align-items:center;justify-content:space-between;gap:6px}")
+    b.push_str(".chip{display:inline-flex;align-items:center;padding:1px 6px;border-radius:4px;font-size:10.5px;font-weight:600;background:var(--muted);color:var(--fg-muted);border:1px solid var(--border)}")
+    b.push_str(".chip-btn{background:var(--accent-soft);color:var(--accent);border-color:var(--accent)}")
+    b.push_str(".chip-inp{background:var(--warn-soft);color:var(--warn);border-color:var(--warn)}")
+    b.push_str(".node-txt{font-weight:500;word-break:break-word}.node-meta{font-size:11px;color:var(--fg-muted);display:flex;justify-content:space-between;gap:6px;flex-wrap:wrap}")
+    b.push_str(".node-acts{display:flex;gap:6px;flex-wrap:wrap;margin-top:2px}")
+    b.push_str(".grid-2{display:grid;grid-template-columns:1fr 1fr;gap:6px}.grid-3{display:grid;grid-template-columns:repeat(3,1fr);gap:6px}")
+    b.push_str(".log-list{display:flex;flex-direction:column;gap:5px;max-height:260px;overflow:auto}")
+    b.push_str(".log-item{font-size:11px;padding:6px 8px;border-radius:6px;background:var(--bg);border:1px solid var(--border);display:flex;justify-content:space-between;gap:8px}")
+    // Status Footer
+    b.push_str(".statusbar{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:0 12px;background:var(--surface);border-top:1px solid var(--border);font-size:11px;color:var(--fg-muted)}")
+    b.push_str(".status-group{display:flex;align-items:center;gap:12px;overflow:hidden;white-space:nowrap}")
+    // Responsive & Reduced Motion (ui-ux-pro-max checklist)
+    b.push_str("@media (max-width:1024px){.workspace{grid-template-columns:48px 1fr 290px}}")
+    b.push_str("@media (max-width:768px){.workspace{grid-template-columns:1fr;grid-template-rows:1fr auto;overflow:auto}.rail{display:none}.inspector{border-left:none;border-top:1px solid var(--border);max-height:48vh}.brand-sub{display:none}}")
+    b.push_str("@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}")
+    b.push_str("</style></head><body><div class=\"app\">")
+
+    // Topbar HTML
+    b.push_str("<header class=\"topbar\">")
+    b.push_str("<div class=\"brand\"><div class=\"logo\" aria-hidden=\"true\"><svg width=\"16\" height=\"16\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><rect x=\"5\" y=\"2\" width=\"14\" height=\"20\" rx=\"2\"/><line x1=\"12\" y1=\"18\" x2=\"12.01\" y2=\"18\"/></svg></div>")
+    b.push_str("<div class=\"brand-txt\"><span class=\"brand-title\">BloodSim Studio</span><span id=\"pkgSub\" class=\"brand-sub mono\">Connecting to local simulator...</span></div></div>")
+
+    b.push_str("<div class=\"top-center\">")
+    b.push_str("<span id=\"leasePill\" class=\"lease-pill lease-agent\" role=\"status\"><span class=\"dot\"></span><span id=\"leaseTxt\">Agent Owned</span></span>")
+    b.push_str("<button id=\"btnTakeover\" class=\"btn btn-accent\" onclick=\"toggleTakeover()\" title=\"Toggle Human Takeover (Hotkey: T)\"><svg width=\"14\" height=\"14\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M18 11V6a2 2 0 0 0-4 0v5\"/><path d=\"M14 10V4a2 2 0 0 0-4 0v6\"/><path d=\"M10 10.5V6a2 2 0 0 0-4 0v8\"/><path d=\"M18 8a2 2 0 1 1 4 0v6a8 8 0 0 1-8 8h-2c-2.8 0-4.5-.86-5.99-2.34l-3.6-3.6a2 2 0 0 1 2.83-2.82L7 15\"/></svg><span id=\"btnTakeoverTxt\">Take Over</span></button>")
+    b.push_str("<button id=\"btnPause\" class=\"btn\" onclick=\"togglePause()\" title=\"Pause or Resume Agent (Hotkey: P)\"><svg width=\"14\" height=\"14\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><rect x=\"6\" y=\"4\" width=\"4\" height=\"16\"/><rect x=\"14\" y=\"4\" width=\"4\" height=\"16\"/></svg><span id=\"btnPauseTxt\">Pause</span></button>")
+    b.push_str("<div class=\"seg\" role=\"group\" aria-label=\"Viewport Mode\">")
+    b.push_str("<button id=\"modeFb\" class=\"active\" onclick=\"setViewMode('fb')\">Framebuffer</button>")
+    b.push_str("<button id=\"modeSplit\" onclick=\"setViewMode('split')\">Split</button>")
+    b.push_str("<button id=\"modeWv\" onclick=\"setViewMode('wv')\">Live WebView</button>")
+    b.push_str("</div></div>")
+
+    b.push_str("<div class=\"top-right\">")
+    b.push_str("<button id=\"btnTheme\" class=\"btn btn-icon\" onclick=\"toggleStudioTheme()\" title=\"Toggle Studio Light/Dark Theme\" aria-label=\"Toggle Studio Theme\"><svg width=\"15\" height=\"15\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><circle cx=\"12\" cy=\"12\" r=\"4\"/><path d=\"M12 2v2\"/><path d=\"M12 20v2\"/><path d=\"m4.93 4.93 1.41 1.41\"/><path d=\"m17.66 17.66 1.41 1.41\"/><path d=\"M2 12h2\"/><path d=\"M20 12h2\"/><path d=\"m6.34 17.66-1.41 1.41\"/><path d=\"m19.07 4.93-1.41 1.41\"/></svg></button>")
+    b.push_str("<button id=\"btnInspToggle\" class=\"btn btn-icon\" onclick=\"toggleInspector()\" title=\"Toggle Inspector Panel\" aria-label=\"Toggle Inspector Panel\"><svg width=\"15\" height=\"15\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><rect x=\"3\" y=\"3\" width=\"18\" height=\"18\" rx=\"2\"/><line x1=\"15\" y1=\"3\" x2=\"15\" y2=\"21\"/></svg></button>")
+    b.push_str("</div></header>")
+
+    // Main 3-Pane Workspace
+    b.push_str("<div id=\"wsGrid\" class=\"workspace\">")
+    // Left Action Rail
+    b.push_str("<aside class=\"rail\" aria-label=\"Quick Device Actions\">")
+    b.push_str("<button class=\"btn btn-icon\" onclick=\"sendCmd('KEY BACK')\" title=\"Android Back (Esc)\" aria-label=\"Back\"><svg width=\"16\" height=\"16\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"m15 18-6-6 6-6\"/></svg></button>")
+    b.push_str("<button class=\"btn btn-icon\" onclick=\"sendCmd('KEY HOME')\" title=\"Android Home\" aria-label=\"Home\"><svg width=\"16\" height=\"16\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><circle cx=\"12\" cy=\"12\" r=\"7\"/></svg></button>")
+    b.push_str("<div class=\"rail-sep\"></div>")
+    b.push_str("<button id=\"railRot\" class=\"btn btn-icon\" onclick=\"toggleOrientation()\" title=\"Rotate Portrait / Landscape\" aria-label=\"Rotate\"><svg width=\"16\" height=\"16\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8\"/><path d=\"M21 3v5h-5\"/></svg></button>")
+    b.push_str("<button id=\"railFold\" class=\"btn btn-icon\" onclick=\"togglePosture()\" title=\"Fold / Unfold Tablet\" aria-label=\"Foldable Posture\"><svg width=\"16\" height=\"16\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><rect x=\"3\" y=\"4\" width=\"18\" height=\"16\" rx=\"2\"/><line x1=\"12\" y1=\"4\" x2=\"12\" y2=\"20\"/></svg></button>")
+    b.push_str("<button id=\"railBounds\" class=\"btn btn-icon\" onclick=\"toggleLayoutBounds()\" title=\"Toggle Layout Bounds Overlay\" aria-label=\"Layout Bounds\"><svg width=\"16\" height=\"16\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><rect x=\"3\" y=\"3\" width=\"18\" height=\"18\" rx=\"1\" stroke-dasharray=\"3 3\"/><rect x=\"8\" y=\"8\" width=\"8\" height=\"8\"/></svg></button>")
+    b.push_str("<div class=\"rail-sep\"></div>")
+    b.push_str("<button class=\"btn btn-icon\" onclick=\"createCheckpoint()\" title=\"Create Mode A CoW Checkpoint\" aria-label=\"Create Checkpoint\"><svg width=\"16\" height=\"16\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><circle cx=\"12\" cy=\"12\" r=\"9\"/><polyline points=\"12 7 12 12 15 15\"/></svg></button>")
+    b.push_str("<a class=\"btn btn-icon\" href=\"/frame.png\" download=\"bloodsim-frame.png\" title=\"Download Framebuffer PNG\" aria-label=\"Download PNG\"><svg width=\"16\" height=\"16\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4\"/><polyline points=\"7 10 12 15 17 10\"/><line x1=\"12\" y1=\"15\" x2=\"12\" y2=\"3\"/></svg></a>")
+    b.push_str("</aside>")
+
+    // Center Stage
+    b.push_str("<main class=\"stage\"><div class=\"stage-row\">")
+    // Framebuffer Device Card
+    b.push_str("<section id=\"paneFb\" class=\"pane-card\"><div class=\"pane-head\"><span class=\"pane-title\"><svg width=\"14\" height=\"14\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\"><rect x=\"2\" y=\"3\" width=\"20\" height=\"14\" rx=\"2\"/><line x1=\"8\" y1=\"21\" x2=\"16\" y2=\"21\"/><line x1=\"12\" y1=\"17\" x2=\"12\" y2=\"21\"/></svg>Framebuffer (BSIMFB01)</span><span id=\"dimBadge\" class=\"mono\">360x640</span></div>")
+    b.push_str("<div id=\"fbBezel\" class=\"device-bezel ring-agent\"><div class=\"device-screen\"><canvas id=\"fb\" width=\"360\" height=\"640\" tabindex=\"0\" aria-label=\"Android Framebuffer Viewport\"></canvas><canvas id=\"ov\" width=\"360\" height=\"640\"></canvas></div></div></section>")
+
+    // Live Non-Headless WebView Card
+    b.push_str("<section id=\"paneWv\" class=\"pane-card hidden\"><div class=\"pane-head\"><span class=\"pane-title\"><svg width=\"14\" height=\"14\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\"><circle cx=\"12\" cy=\"12\" r=\"10\"/><line x1=\"2\" y1=\"12\" x2=\"22\" y2=\"12\"/><path d=\"M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z\"/></svg>Live Non-Headless WebView</span><div style=\"display:flex;gap:4px\"><button class=\"btn btn-sm\" onclick=\"reloadWebView()\">Reload</button><a class=\"btn btn-sm\" href=\"/webview\" target=\"_blank\" rel=\"noopener\">Full Tab</a></div></div>")
+    b.push_str("<div id=\"wvBezel\" class=\"device-bezel ring-agent\"><div class=\"device-screen\"><div class=\"wv-bar\"><span id=\"wvUrl\" class=\"wv-url mono\">file:///android_asset/index.html</span></div><iframe id=\"wv\" src=\"/webview\" title=\"Live Non-Headless WebView\"></iframe></div></div></section>")
+    b.push_str("</div></main>")
+
+    // Right Collapsible Tabbed Inspector
+    b.push_str("<aside id=\"inspector\" class=\"inspector\" aria-label=\"Session Inspector\">")
+    b.push_str("<div class=\"tabs\" role=\"tablist\">")
+    b.push_str("<button id=\"tabTree\" class=\"tab active\" role=\"tab\" aria-selected=\"true\" onclick=\"setTab('tree')\">UI Tree</button>")
+    b.push_str("<button id=\"tabDev\" class=\"tab\" role=\"tab\" aria-selected=\"false\" onclick=\"setTab('dev')\">Device</button>")
+    b.push_str("<button id=\"tabTime\" class=\"tab\" role=\"tab\" aria-selected=\"false\" onclick=\"setTab('time')\">Timeline</button>")
+    b.push_str("</div>")
+
+    // Tab 1: UI Tree
+    b.push_str("<div id=\"bodyTree\" class=\"tab-body\">")
+    b.push_str("<input id=\"treeSearch\" class=\"inp\" type=\"search\" placeholder=\"Filter by text, tag, role, node_id...\" oninput=\"renderTree()\">")
+    b.push_str("<div class=\"card\"><div class=\"card-title\"><span>Interactive Nodes</span><span id=\"nodeCount\" class=\"mono\">0</span></div><div id=\"nodeList\" class=\"node-list\"></div></div>")
+    b.push_str("</div>")
+
+    // Tab 2: Device Config
+    b.push_str("<div id=\"bodyDev\" class=\"tab-body hidden\">")
+    b.push_str("<div class=\"card\"><div class=\"card-title\"><span>Display &amp; Posture</span></div><div class=\"grid-2\"><button class=\"btn\" onclick=\"sendCmd('CONFIG orientation portrait')\">Portrait</button><button class=\"btn\" onclick=\"sendCmd('CONFIG orientation landscape')\">Landscape</button><button class=\"btn\" onclick=\"sendCmd('CONFIG posture flat')\">Phone (Flat)</button><button class=\"btn\" onclick=\"sendCmd('CONFIG posture unfolded')\">Tablet (Unfold)</button></div></div>")
+    b.push_str("<div class=\"card\"><div class=\"card-title\"><span>App Appearance</span></div><div class=\"grid-2\"><button class=\"btn\" onclick=\"sendCmd('CONFIG theme light')\">App Light</button><button class=\"btn\" onclick=\"sendCmd('CONFIG theme dark')\">App Dark</button></div><div class=\"grid-3\"><button class=\"btn btn-sm\" onclick=\"sendCmd('CONFIG locale en-US')\">en-US</button><button class=\"btn btn-sm\" onclick=\"sendCmd('CONFIG locale id-ID')\">id-ID</button><button class=\"btn btn-sm\" onclick=\"sendCmd('CONFIG locale ar-EG')\">ar-EG</button></div><div class=\"grid-3\"><button class=\"btn btn-sm\" onclick=\"sendCmd('CONFIG font_scale 100')\">1.0x</button><button class=\"btn btn-sm\" onclick=\"sendCmd('CONFIG font_scale 125')\">1.25x</button><button class=\"btn btn-sm\" onclick=\"sendCmd('CONFIG font_scale 150')\">1.5x</button></div></div>")
+    b.push_str("<div class=\"card\"><div class=\"card-title\"><span>Quick Input</span></div><div style=\"display:flex;gap:6px\"><input id=\"quickText\" class=\"inp\" type=\"text\" placeholder=\"Type text into focused field...\" onkeydown=\"if(event.key==='Enter'&&!event.isComposing){sendQuickText();}\"><button class=\"btn btn-accent\" onclick=\"sendQuickText()\">Send</button></div><div class=\"grid-3\"><button class=\"btn btn-sm\" onclick=\"sendCmd('KEY BACK')\">Back</button><button class=\"btn btn-sm\" onclick=\"sendCmd('KEY ENTER')\">Enter</button><button class=\"btn btn-sm\" onclick=\"sendCmd('KEY BACKSPACE')\">Bksp</button></div></div>")
+    b.push_str("<div class=\"card\"><div class=\"card-title\"><span>Overlay</span></div><button id=\"btnBoundsCard\" class=\"btn\" onclick=\"toggleLayoutBounds()\">Layout Bounds: Off</button></div>")
+    b.push_str("</div>")
+
+    // Tab 3: Timeline & Checkpoints
+    b.push_str("<div id=\"bodyTime\" class=\"tab-body hidden\">")
+    b.push_str("<div class=\"card\"><div class=\"card-title\"><span>CoW Checkpoints (&lt;1ms)</span><button class=\"btn btn-sm btn-accent\" onclick=\"createCheckpoint()\">+ Snapshot</button></div><div id=\"cpList\" class=\"node-list\"></div></div>")
+    b.push_str("<div class=\"card\"><div class=\"card-title\"><span>Live Action &amp; Bridge Log</span><button class=\"btn btn-sm\" onclick=\"clearLog()\">Clear</button></div><div id=\"logList\" class=\"log-list mono\"></div></div>")
+    b.push_str("</div>")
+    b.push_str("</aside></div>")
+
+    // Status Footer
+    b.push_str("<footer class=\"statusbar mono\"><div class=\"status-group\"><span id=\"stSeq\">seq=0</span><span id=\"stRev\">rev=0</span><span id=\"stDig\">digest=0</span></div><div class=\"status-group\"><span>Hotkeys: T=Takeover P=Pause Esc=Back</span><span id=\"stConn\">Live HTTP</span></div></footer></div>")
+
+    // Studio JavaScript (100% offline, zero template literals so Blood never interpolates)
+    b.push_str("<script>(function(){")
+    b.push_str("var S={lease:'AgentOwned',wvActive:false,viewMode:'auto',tab:'tree',bounds:false,hoverNode:null,nodes:[],cps:[],seq:-1,w:360,h:640,orient:'portrait',posture:'flat',drag:null,logs:[],inspOpen:true};")
+    b.push_str("var fb=document.getElementById('fb'),ctx=fb.getContext('2d'),ov=document.getElementById('ov'),octx=ov.getContext('2d');")
+    b.push_str("function addLog(tag,msg){var d=new Date(),ts=d.toTimeString().slice(0,8);S.logs.unshift({ts:ts,tag:tag,msg:msg});if(S.logs.length>40)S.logs.pop();renderLogs();}")
+    b.push_str("function renderLogs(){var el=document.getElementById('logList');el.innerHTML='';if(!S.logs.length){el.innerHTML='<div style=\"color:var(--fg-muted)\">No events yet.</div>';return;}S.logs.forEach(function(it){var r=document.createElement('div');r.className='log-item';r.innerHTML='<span><strong>'+esc(it.tag)+'</strong> '+esc(it.msg)+'</span><span style=\"color:var(--fg-muted)\">'+it.ts+'</span>';el.appendChild(r);});}")
+    b.push_str("function esc(s){return String(s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/\"/g,'&quot;');}")
+    b.push_str("window.clearLog=function(){S.logs=[];renderLogs();};")
+    b.push_str("window.toggleStudioTheme=function(){var h=document.documentElement;h.setAttribute('data-theme',h.getAttribute('data-theme')==='dark'?'light':'dark');};")
+    b.push_str("window.toggleInspector=function(){S.inspOpen=!S.inspOpen;document.getElementById('wsGrid').classList.toggle('insp-collapsed',!S.inspOpen);};")
+    b.push_str("window.setTab=function(t){S.tab=t;['tree','dev','time'].forEach(function(k){var b=document.getElementById('tab'+k[0].toUpperCase()+k.slice(1)),p=document.getElementById('body'+k[0].toUpperCase()+k.slice(1));b.classList.toggle('active',k===t);b.setAttribute('aria-selected',k===t?'true':'false');p.classList.toggle('hidden',k!==t);});};")
+    b.push_str("window.setViewMode=function(m){S.viewMode=m;applyViewMode();};")
+    b.push_str("function applyViewMode(){var m=S.viewMode==='auto'?(S.wvActive?'split':'fb'):S.viewMode;document.getElementById('paneFb').classList.toggle('hidden',m==='wv');document.getElementById('paneWv').classList.toggle('hidden',m==='fb');document.getElementById('modeFb').classList.toggle('active',m==='fb');document.getElementById('modeSplit').classList.toggle('active',m==='split');document.getElementById('modeWv').classList.toggle('active',m==='wv');document.getElementById('modeSplit').disabled=!S.wvActive;document.getElementById('modeWv').disabled=!S.wvActive;}")
+    b.push_str("function updateLeaseUI(lease){S.lease=lease;var p=document.getElementById('leasePill'),tx=document.getElementById('leaseTxt'),bt=document.getElementById('btnTakeover'),btx=document.getElementById('btnTakeoverTxt'),bpt=document.getElementById('btnPauseTxt'),fbB=document.getElementById('fbBezel'),wvB=document.getElementById('wvBezel');")
+    b.push_str("p.className='lease-pill '+(lease==='HumanTakeover'?'lease-takeover':lease==='HumanPaused'?'lease-paused':'lease-agent');")
+    b.push_str("tx.textContent=lease==='HumanTakeover'?'Human Takeover':lease==='HumanPaused'?'Paused':'Agent Owned';")
+    b.push_str("bt.className='btn '+(lease==='HumanTakeover'?'btn-danger':'btn-accent');btx.textContent=lease==='HumanTakeover'?'Hand Back':'Take Over';")
+    b.push_str("bpt.textContent=lease==='HumanPaused'?'Resume':'Pause';")
+    b.push_str("var rc=lease==='HumanTakeover'?'ring-takeover':lease==='HumanPaused'?'ring-paused':'ring-agent';fbB.className='device-bezel '+rc;wvB.className='device-bezel '+rc;}")
+    b.push_str("function drawOverlay(){octx.clearRect(0,0,ov.width,ov.height);if(S.bounds){octx.strokeStyle='rgba(56,189,248,0.65)';octx.lineWidth=1;S.nodes.forEach(function(n){var r=n.bounds_px;if(r&&r.length===4){octx.strokeRect(r[0]+0.5,r[1]+0.5,Math.max(1,r[2]-r[0]),Math.max(1,r[3]-r[1]));}});}if(S.hoverNode&&S.hoverNode.bounds_px){var r=S.hoverNode.bounds_px;octx.fillStyle='rgba(34,197,94,0.18)';octx.strokeStyle='#22C55E';octx.lineWidth=2;octx.fillRect(r[0],r[1],r[2]-r[0],r[3]-r[1]);octx.strokeRect(r[0],r[1],r[2]-r[0],r[3]-r[1]);}}")
+    b.push_str("window.renderTree=function(){var q=(document.getElementById('treeSearch').value||'').toLowerCase(),el=document.getElementById('nodeList');el.innerHTML='';var filt=S.nodes.filter(function(n){if(!q)return true;return (n.text+' '+n.test_tag+' '+n.role+' '+n.node_id).toLowerCase().indexOf(q)>=0;});document.getElementById('nodeCount').textContent=filt.length+'/'+S.nodes.length;")
+    b.push_str("if(!filt.length){el.innerHTML='<div style=\"color:var(--fg-muted);font-size:12px\">No matching UI nodes.</div>';return;}")
+    b.push_str("filt.forEach(function(n){var row=document.createElement('div');row.className='node-row';row.onmouseenter=function(){S.hoverNode=n;drawOverlay();};row.onmouseleave=function(){S.hoverNode=null;drawOverlay();};")
+    b.push_str("var cc=n.role==='button'?'chip chip-btn':n.role==='input'?'chip chip-inp':'chip';var bstr=n.bounds_px?n.bounds_px.join(','):'';")
+    b.push_str("row.innerHTML='<div class=\"node-top\"><span class=\"'+cc+'\">'+esc(n.role)+'</span><span class=\"mono\" style=\"font-size:11px;color:var(--fg-muted)\">'+esc(n.test_tag||n.node_id)+'</span></div><div class=\"node-txt\">'+esc(n.text||'(empty)')+'</div><div class=\"node-meta mono\"><span>'+esc(n.node_id)+'</span><span>['+bstr+']</span></div>';")
+    b.push_str("var acts=document.createElement('div');acts.className='node-acts';if(n.clickable||n.role==='button'||n.role==='input'){var tb=document.createElement('button');tb.className='btn btn-sm';tb.textContent='Tap';tb.onclick=function(){sendCmd('TAP_NODE '+(n.test_tag||n.node_id));};acts.appendChild(tb);}if(n.role==='input'){var ti=document.createElement('button');ti.className='btn btn-sm';ti.textContent='Type...';ti.onclick=function(){var v=prompt('Type into '+(n.test_tag||n.node_id)+':','');if(v!==null)sendCmd('TYPE_NODE '+(n.test_tag||n.node_id)+' '+v);};acts.appendChild(ti);}if(acts.children.length)row.appendChild(acts);el.appendChild(row);});};")
+    b.push_str("function renderCheckpoints(){var el=document.getElementById('cpList');el.innerHTML='';if(!S.cps.length){el.innerHTML='<div style=\"color:var(--fg-muted);font-size:12px\">No snapshots yet. Click + Snapshot to capture CoW state.</div>';return;}S.cps.forEach(function(cp){var r=document.createElement('div');r.className='log-item';r.innerHTML='<span><strong>'+esc(cp.label)+'</strong> <span style=\"color:var(--fg-muted)\">#'+cp.id+'</span></span>';var b=document.createElement('button');b.className='btn btn-sm';b.textContent='Rewind';b.onclick=function(){sendCmd('REWIND '+cp.id);};r.appendChild(b);el.appendChild(r);});}")
+    b.push_str("function applyState(m){if(!m)return;updateLeaseUI(m.lease||'AgentOwned');S.wvActive=!!m.webview_active;applyViewMode();if(m.webview_url)document.getElementById('wvUrl').textContent=m.webview_url;")
+    b.push_str("document.getElementById('stSeq').textContent='seq='+(m.seq||0);document.getElementById('stDig').textContent='digest='+(m.pixels_digest||0);document.getElementById('dimBadge').textContent=(m.width||360)+'x'+(m.height||640);")
+    b.push_str("if(m.ui_tree){document.getElementById('pkgSub').textContent=(m.ui_tree.package||'')+' / '+(m.ui_tree.activity||'');document.getElementById('stRev').textContent='rev='+(m.ui_tree.revision||0);S.nodes=m.ui_tree.nodes||[];if(m.ui_tree.display&&m.ui_tree.display.orientation)S.orient=m.ui_tree.display.orientation;if(m.ui_tree.config&&m.ui_tree.config.posture)S.posture=m.ui_tree.config.posture;renderTree();}")
+    b.push_str("if(m.checkpoints){S.cps=m.checkpoints;renderCheckpoints();}")
+    b.push_str("if(m.png_base64&&m.seq!==S.seq){S.seq=m.seq;var img=new Image();img.onload=function(){S.w=m.width;S.h=m.height;fb.width=m.width;fb.height=m.height;ov.width=m.width;ov.height=m.height;ctx.drawImage(img,0,0);drawOverlay();};img.src='data:image/png;base64,'+m.png_base64;}else{drawOverlay();}}")
+    b.push_str("var busy=false;function pollState(){if(busy)return;busy=true;fetch('/state').then(function(r){return r.json();}).then(function(m){applyState(m);document.getElementById('stConn').textContent='Live HTTP';}).catch(function(){document.getElementById('stConn').textContent='Reconnecting...';}).finally(function(){busy=false;});}")
+    b.push_str("window.sendCmd=function(cmd){addLog('CMD',cmd);fetch('/cmd',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({cmd:cmd})}).then(function(r){return r.json();}).then(function(m){applyState(m);}).catch(function(e){addLog('ERR',String(e));});};")
+    b.push_str("window.toggleTakeover=function(){sendCmd(S.lease==='HumanTakeover'?'HANDBACK':'TAKEOVER');};")
+    b.push_str("window.togglePause=function(){sendCmd(S.lease==='HumanPaused'?'RESUME':'PAUSE');};")
+    b.push_str("window.toggleOrientation=function(){sendCmd('CONFIG orientation '+(S.orient==='landscape'?'portrait':'landscape'));};")
+    b.push_str("window.togglePosture=function(){sendCmd('CONFIG posture '+(S.posture==='unfolded'?'flat':'unfolded'));};")
+    b.push_str("window.toggleLayoutBounds=function(){S.bounds=!S.bounds;document.getElementById('railBounds').classList.toggle('on',S.bounds);document.getElementById('btnBoundsCard').textContent='Layout Bounds: '+(S.bounds?'On':'Off');drawOverlay();};")
+    b.push_str("window.createCheckpoint=function(){sendCmd('CHECKPOINT snap_'+S.cps.length);};")
+    b.push_str("window.reloadWebView=function(){document.getElementById('wv').src='/webview?t='+Date.now();addLog('WEBVIEW','Reloaded live iframe');};")
+    b.push_str("window.sendQuickText=function(){var i=document.getElementById('quickText'),v=i.value;if(!v)return;sendCmd('TYPE '+v);i.value='';};")
+    // Canvas pointer tap/swipe + keyboard
+    b.push_str("function canvasPt(e){var r=fb.getBoundingClientRect();return {x:Math.round((e.clientX-r.left)*(fb.width/r.width)),y:Math.round((e.clientY-r.top)*(fb.height/r.height))};}")
+    b.push_str("fb.addEventListener('pointerdown',function(e){S.drag=canvasPt(e);fb.focus();});")
+    b.push_str("fb.addEventListener('pointerup',function(e){if(!S.drag)return;var p=canvasPt(e),dx=p.x-S.drag.x,dy=p.y-S.drag.y;if(Math.abs(dx)+Math.abs(dy)<14){sendCmd('TAP '+p.x+' '+p.y);}else{sendCmd('SWIPE '+S.drag.x+' '+S.drag.y+' '+p.x+' '+p.y+' 180');}S.drag=null;});")
+    // IME-safe global shortcuts
+    b.push_str("window.addEventListener('keydown',function(e){if(e.isComposing||e.keyCode===229)return;var tag=(e.target&&e.target.tagName)||'';if(tag==='INPUT'||tag==='TEXTAREA')return;if(e.key==='t'||e.key==='T'){e.preventDefault();toggleTakeover();}else if(e.key==='p'||e.key==='P'){e.preventDefault();togglePause();}else if(e.key==='Escape'){e.preventDefault();sendCmd('KEY BACK');}});")
+    b.push_str("window.addEventListener('message',function(e){if(!e.data)return;if(e.data.type==='bsim_bridge'){addLog('BRIDGE',e.data.object+'.'+e.data.method+'() -> '+e.data.result);pollState();}else if(e.data.type==='bsim_sync'){addLog('SYNC',JSON.stringify(e.data.payload));}});")
+    b.push_str("renderLogs();pollState();setInterval(pollState,1200);})();</script></body></html>")
+    b.into_str_lossy()
 }
 
 fn wp_send_http_bytes(fd: std.os.Fd, status: str, ctype: str, body: [u8]) needs { std.sys.Net } fails { std.sys.IoError } {
@@ -308,6 +582,12 @@ fn wp_dispatch_cmd(
                     let _ = mcp_adb.arbiter_set_lease(mut ctrl.arbiter, mcp_adb.InputLease.AgentOwned)
                     ctrl.session.ui_revision += 1u64
                     update_header_state(ctrl, shm_path, write_seq)?
+                } else if str_starts(cmd, "TAP_NODE ") {
+                    let nid = substr_from(cmd, 9u64)
+                    let _ = try {
+                        let _ = mcp_adb.controller_exec_tool(mut ctrl, "tap", "{\"node_id\":\"${wp_json_escape(nid)}\"}", "human")?
+                    } catch { _ => {} }
+                    publish_if_live(mut ctrl, shm_path, mut write_seq)?
                 } else if str_starts(cmd, "TAP ") {
                     let toks = split_space_tokens(cmd)
                     if toks.len() >= 3u64 {
@@ -316,12 +596,68 @@ fn wp_dispatch_cmd(
                         } catch { _ => {} }
                         publish_if_live(mut ctrl, shm_path, mut write_seq)?
                     }
+                } else if str_starts(cmd, "SWIPE ") {
+                    let toks = split_space_tokens(cmd)
+                    if toks.len() >= 5u64 {
+                        let dur = if toks.len() >= 6u64 { toks[5] } else { "160" }
+                        let arg_json = "{\"x0\":${toks[1]},\"y0\":${toks[2]},\"x1\":${toks[3]},\"y1\":${toks[4]},\"duration_ms\":${dur}}"
+                        let _ = try {
+                            let _ = mcp_adb.controller_exec_tool(mut ctrl, "swipe", arg_json, "human")?
+                        } catch { _ => {} }
+                        publish_if_live(mut ctrl, shm_path, mut write_seq)?
+                    }
+                } else if str_starts(cmd, "TYPE_NODE ") {
+                    let rest = substr_from(cmd, 10u64)
+                    let sp = aosp_bridge.str_index_of(rest, " ")
+                    if sp > 0 {
+                        let nid = aosp_bridge.str_substr(rest, 0u64, sp.to_u64())
+                        let txt = substr_from(rest, sp.to_u64() + 1u64)
+                        let arg_json = "{\"node_id\":\"${wp_json_escape(nid)}\",\"text\":\"${wp_json_escape(txt)}\"}"
+                        let _ = try {
+                            let _ = mcp_adb.controller_exec_tool(mut ctrl, "type_text", arg_json, "human")?
+                        } catch { _ => {} }
+                        publish_if_live(mut ctrl, shm_path, mut write_seq)?
+                    }
+                } else if str_starts(cmd, "TYPE ") {
+                    let txt = substr_from(cmd, 5u64)
+                    let arg_json = "{\"text\":\"${wp_json_escape(txt)}\"}"
+                    let _ = try {
+                        let _ = mcp_adb.controller_exec_tool(mut ctrl, "type_text", arg_json, "human")?
+                    } catch { _ => {} }
+                    publish_if_live(mut ctrl, shm_path, mut write_seq)?
                 } else if str_starts(cmd, "KEY ") {
                     let key = substr_from(cmd, 4u64)
                     let _ = try {
-                        let _ = mcp_adb.controller_exec_tool(mut ctrl, "press_key", "{\"key\":\"${key}\"}", "human")?
+                        let _ = mcp_adb.controller_exec_tool(mut ctrl, "press_key", "{\"key\":\"${wp_json_escape(key)}\"}", "human")?
                     } catch { _ => {} }
                     publish_if_live(mut ctrl, shm_path, mut write_seq)?
+                } else if str_starts(cmd, "CONFIG ") {
+                    let toks = split_space_tokens(cmd)
+                    if toks.len() >= 3u64 {
+                        aosp_bridge.session_apply_config(mut ctrl.session, toks[1], toks[2], Option.None)
+                        publish_if_live(mut ctrl, shm_path, mut write_seq)?
+                    }
+                } else if str_starts(cmd, "CHECKPOINT ") {
+                    let lbl = substr_from(cmd, 11u64)
+                    try {
+                        let cp_id = aosp_bridge.session_checkpoint_create(mut ctrl.session, lbl)?
+                        ctrl.checkpoint_labels.push(mcp_adb.CheckpointMeta {
+                            id: cp_id,
+                            label: lbl,
+                            parent_id: Option.None,
+                            uptime_ms: ctrl.session.vm.scheduler.clock.uptime_ns / vm_core.NS_PER_MS,
+                        })
+                    } catch { _ => {} }
+                } else if str_starts(cmd, "REWIND ") {
+                    let cid = parse_i32_basic(substr_from(cmd, 7u64)).to_u32()
+                    let rewound = try {
+                        aosp_bridge.session_checkpoint_rewind(mut ctrl.session, cid)?
+                        true
+                    } catch { _ => false }
+                    if rewound {
+                        aosp_bridge.session_sync_display_list(mut ctrl.session, Option.None)
+                        publish_if_live(mut ctrl, shm_path, mut write_seq)?
+                    }
                 }
                 Option<std.sys.IoError>.None
             } catch {
@@ -455,6 +791,17 @@ pub fn run_web_preview_server(
                         wp_send_http_bytes(conn, "400 Bad Request", "text/plain", std.bytes.of_str("missing Sec-WebSocket-Key"))?
                     },
                 }
+            } else if str_starts(req_line, "GET /state") {
+                let st_json = wp_build_state_json(mut ctrl_opt, shm_path)?
+                wp_send_http_bytes(conn, "200 OK", "application/json", std.bytes.of_str(st_json))?
+            } else if str_starts(req_line, "POST /cmd") {
+                let body = wp_http_body(req)
+                let cmd = wp_json_str(body, "cmd")
+                if cmd.len() > 0u64 {
+                    wp_dispatch_cmd(mut ctrl_opt, producer_port, shm_path, mut write_seq, cmd)?
+                }
+                let st_json = wp_build_state_json(mut ctrl_opt, shm_path)?
+                wp_send_http_bytes(conn, "200 OK", "application/json", std.bytes.of_str(st_json))?
             } else if str_starts(req_line, "GET /webview") {
                 let wv_html = "<!doctype html><html><body><p>No session attached.</p></body></html>"
                 match move ctrl_opt {
