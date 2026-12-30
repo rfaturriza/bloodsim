@@ -2209,13 +2209,27 @@ pub fn bionic_shim_slab_new() -> BionicShimSlab needs { PosixExec, WinExec, Darw
         push_u32_le(mut a_ver, 0xD65F03C0u32)
         exec_region_write_bytes(code, off_getver, a_ver)?
 
-        // 7. stub_jni_find_class
+        // 7. stub_jni_find_class(x0=env, x1=name) -> handle (1..N) + records in OFF_JNI_CLASSES (128B: h@0, name@8[120])
         let a_fc: Vec<u8> = Vec.new()
         emit_arm64_mov_imm64(mut a_fc, 9u32, sb + OFF_FIND_CLASS_CNT)
-        push_u32_le(mut a_fc, 0xF9400120u32) // ldr x0, [x9]
-        push_u32_le(mut a_fc, 0x91000400u32) // add x0, x0, #1
+        push_u32_le(mut a_fc, 0xF940012Au32) // ldr x10, [x9]
+        push_u32_le(mut a_fc, 0x91000540u32) // add x0, x10, #1
         push_u32_le(mut a_fc, 0xF9000120u32) // str x0, [x9]
-        push_u32_le(mut a_fc, 0xD65F03C0u32)
+        push_u32_le(mut a_fc, 0xF102015Fu32) // cmp x10, #128
+        push_u32_le(mut a_fc, 0x54000202u32) // b.hs +16 (.done)
+        emit_arm64_mov_imm64(mut a_fc, 11u32, sb + OFF_JNI_CLASSES)
+        push_u32_le(mut a_fc, 0x8B0A1D6Bu32) // add x11, x11, x10, lsl #7
+        push_u32_le(mut a_fc, 0xF9000160u32) // str x0, [x11]
+        push_u32_le(mut a_fc, 0x9100216Du32) // add x13, x11, #8
+        push_u32_le(mut a_fc, 0xD2800EEEu32) // movz x14, #119
+        push_u32_le(mut a_fc, 0xB40000C1u32) // cbz x1, +6 (.end)
+        push_u32_le(mut a_fc, 0x3840142Fu32) // .cp: ldrb w15, [x1], #1
+        push_u32_le(mut a_fc, 0x380015AFu32) // strb w15, [x13], #1
+        push_u32_le(mut a_fc, 0x3400008Fu32) // cbz w15, +4 (.done)
+        push_u32_le(mut a_fc, 0xD10005CEu32) // sub x14, x14, #1
+        push_u32_le(mut a_fc, 0xB5FFFF8Eu32) // cbnz x14, -4 (.cp)
+        push_u32_le(mut a_fc, 0x390001BFu32) // .end: strb wzr, [x13]
+        push_u32_le(mut a_fc, 0xD65F03C0u32) // .done: ret
         exec_region_write_bytes(code, off_findcls, a_fc)?
 
         // 8. stub_jni_register_natives(env=x0, clazz=x1, methods=x2, n=w3)
@@ -2386,10 +2400,81 @@ pub fn bionic_shim_slab_new() -> BionicShimSlab needs { PosixExec, WinExec, Darw
         exec_region_write_bytes(code, off_alooper_poll, a_al_poll)?
         exec_region_write_bytes(code, off_alooper_add_fd, a_r1)?
         exec_region_write_bytes(code, off_alooper_rem_fd, a_r1)?
-        // 16. ARM64 GetMethodID / NewStringUTF / GetStringUTFChars / Upcall safe stubs
-        exec_region_write_bytes(code, off_get_mid, a_fc)?
-        exec_region_write_bytes(code, off_new_str, a_zero)?
-        exec_region_write_bytes(code, off_get_str, a_zero)?
+        // 16. ARM64 GetMethodID / NewStringUTF / GetStringUTFChars / Upcall stubs
+        // 16a. GetMethodID(x0=env, x1=clazz, x2=name, x3=sig) -> mid (1..N) + records in OFF_JNI_METHODS (128B)
+        let a_gm: Vec<u8> = Vec.new()
+        emit_arm64_mov_imm64(mut a_gm, 9u32, sb + OFF_JNI_METHOD_CNT)
+        push_u32_le(mut a_gm, 0xF940012Au32) // ldr x10, [x9]
+        push_u32_le(mut a_gm, 0x91000540u32) // add x0, x10, #1
+        push_u32_le(mut a_gm, 0xF9000120u32) // str x0, [x9]
+        push_u32_le(mut a_gm, 0xF104015Fu32) // cmp x10, #256
+        push_u32_le(mut a_gm, 0x54000342u32) // b.hs +26 (.done)
+        emit_arm64_mov_imm64(mut a_gm, 11u32, sb + OFF_JNI_METHODS)
+        push_u32_le(mut a_gm, 0x8B0A1D6Bu32) // add x11, x11, x10, lsl #7
+        push_u32_le(mut a_gm, 0xF9000160u32) // str x0, [x11] (mid)
+        push_u32_le(mut a_gm, 0xF9000561u32) // str x1, [x11, #8] (clazz)
+        push_u32_le(mut a_gm, 0x9100416Du32) // add x13, x11, #16
+        push_u32_le(mut a_gm, 0xD28006EEu32) // movz x14, #55
+        push_u32_le(mut a_gm, 0xB40000C2u32) // cbz x2, +6 (.nend)
+        push_u32_le(mut a_gm, 0x3840144Fu32) // .ncp: ldrb w15, [x2], #1
+        push_u32_le(mut a_gm, 0x380015AFu32) // strb w15, [x13], #1
+        push_u32_le(mut a_gm, 0x3400008Fu32) // cbz w15, +4 (.sig)
+        push_u32_le(mut a_gm, 0xD10005CEu32) // sub x14, x14, #1
+        push_u32_le(mut a_gm, 0xB5FFFF8Eu32) // cbnz x14, -4 (.ncp)
+        push_u32_le(mut a_gm, 0x390001BFu32) // .nend: strb wzr, [x13]
+        push_u32_le(mut a_gm, 0x9101216Du32) // .sig: add x13, x11, #72
+        push_u32_le(mut a_gm, 0xD28006EEu32) // movz x14, #55
+        push_u32_le(mut a_gm, 0xB40000C3u32) // cbz x3, +6 (.send)
+        push_u32_le(mut a_gm, 0x3840146Fu32) // .scp: ldrb w15, [x3], #1
+        push_u32_le(mut a_gm, 0x380015AFu32) // strb w15, [x13], #1
+        push_u32_le(mut a_gm, 0x3400008Fu32) // cbz w15, +4 (.done)
+        push_u32_le(mut a_gm, 0xD10005CEu32) // sub x14, x14, #1
+        push_u32_le(mut a_gm, 0xB5FFFF8Eu32) // cbnz x14, -4 (.scp)
+        push_u32_le(mut a_gm, 0x390001BFu32) // .send: strb wzr, [x13]
+        push_u32_le(mut a_gm, 0xD65F03C0u32) // .done: ret
+        exec_region_write_bytes(code, off_get_mid, a_gm)?
+
+        // 16b. NewStringUTF(x0=env, x1=utf8) -> (JNI_STRING_HANDLE_TAG | idx) + copies into OFF_JNI_STRINGS (256B)
+        let a_ns: Vec<u8> = Vec.new()
+        emit_arm64_mov_imm64(mut a_ns, 9u32, sb + OFF_JNI_STRING_CNT)
+        push_u32_le(mut a_ns, 0xF940012Au32) // ldr x10, [x9]
+        push_u32_le(mut a_ns, 0xF102015Fu32) // cmp x10, #128
+        push_u32_le(mut a_ns, 0x54000262u32) // b.hs +19 (.ret_zero)
+        push_u32_le(mut a_ns, 0x9100054Cu32) // add x12, x10, #1
+        push_u32_le(mut a_ns, 0xF900012Cu32) // str x12, [x9]
+        emit_arm64_mov_imm64(mut a_ns, 11u32, sb + OFF_JNI_STRINGS)
+        push_u32_le(mut a_ns, 0x8B0A216Du32) // add x13, x11, x10, lsl #8
+        push_u32_le(mut a_ns, 0xD2801FEEu32) // movz x14, #255
+        push_u32_le(mut a_ns, 0xB40000C1u32) // cbz x1, +6 (.end)
+        push_u32_le(mut a_ns, 0x3840142Fu32) // .cp: ldrb w15, [x1], #1
+        push_u32_le(mut a_ns, 0x380015AFu32) // strb w15, [x13], #1
+        push_u32_le(mut a_ns, 0x3400008Fu32) // cbz w15, +4 (.ret_h)
+        push_u32_le(mut a_ns, 0xD10005CEu32) // sub x14, x14, #1
+        push_u32_le(mut a_ns, 0xB5FFFF8Eu32) // cbnz x14, -4 (.cp)
+        push_u32_le(mut a_ns, 0x390001BFu32) // .end: strb wzr, [x13]
+        push_u32_le(mut a_ns, 0xD2A80000u32) // .ret_h: movz x0, #0x4000, lsl #16
+        push_u32_le(mut a_ns, 0xAA0A0000u32) // orr x0, x0, x10
+        push_u32_le(mut a_ns, 0xD65F03C0u32) // ret
+        push_u32_le(mut a_ns, 0xD2800000u32) // .ret_zero: movz x0, #0
+        push_u32_le(mut a_ns, 0xD65F03C0u32) // ret
+        exec_region_write_bytes(code, off_new_str, a_ns)?
+
+        // 16c. GetStringUTFChars(x0=env, x1=jstr, x2=isCopy) -> ptr into OFF_JNI_STRINGS
+        let a_gs: Vec<u8> = Vec.new()
+        push_u32_le(mut a_gs, 0xB4000042u32) // cbz x2, +2
+        push_u32_le(mut a_gs, 0x3900005Fu32) // strb wzr, [x2]
+        push_u32_le(mut a_gs, 0xD2A80009u32) // movz x9, #0x4000, lsl #16
+        push_u32_le(mut a_gs, 0xEA09003Fu32) // tst x1, x9
+        push_u32_le(mut a_gs, 0x54000140u32) // b.eq +10 (.ret_zero)
+        push_u32_le(mut a_gs, 0x8A29002Au32) // bic x10, x1, x9
+        push_u32_le(mut a_gs, 0xF102015Fu32) // cmp x10, #128
+        push_u32_le(mut a_gs, 0x540000E2u32) // b.hs +7 (.ret_zero)
+        emit_arm64_mov_imm64(mut a_gs, 11u32, sb + OFF_JNI_STRINGS)
+        push_u32_le(mut a_gs, 0x8B0A2160u32) // add x0, x11, x10, lsl #8
+        push_u32_le(mut a_gs, 0xD65F03C0u32) // ret
+        push_u32_le(mut a_gs, 0xD2800000u32) // .ret_zero: movz x0, #0
+        push_u32_le(mut a_gs, 0xD65F03C0u32) // ret
+        exec_region_write_bytes(code, off_get_str, a_gs)?
         let a_up: Vec<u8> = Vec.new()
         emit_arm64_mov_imm64(mut a_up, 9u32, sb + OFF_JNI_UPCALL_CNT)
         push_u32_le(mut a_up, 0xF940012Au32) // ldr x10, [x9]
