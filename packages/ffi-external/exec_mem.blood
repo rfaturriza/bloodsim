@@ -486,6 +486,8 @@ const OFF_ANDROID_ROOT_PATH: u64 = 0x44200u64
 const OFF_SW_FB_POSTS: u64 = 0x44300u64
 const OFF_SW_FB: u64 = 0x80000u64
 const SW_FB_BYTES: u64 = 921600u64 // 360 * 640 * 4
+const OFF_JNI_BUF_DATA: u64 = 0x170000u64
+const JNI_BUF_MAX_CAP: u64 = 4096u64
 
 pub struct JniUpcallRecord {
     pub obj_or_cls: u64,
@@ -815,7 +817,9 @@ pub fn bionic_shim_slab_new() -> BionicShimSlab needs { PosixExec, WinExec, Darw
     let off_is_same_obj: u64 = 0x2A40u64
     let off_new_obj_arr: u64 = 0x3100u64
     let off_set_obj_arr: u64 = 0x3180u64
-    let off_new_dir_buf: u64 = 0x3200u64
+    let off_new_dir_buf: u64 = 0x3900u64
+    let off_get_dir_addr: u64 = 0x39C0u64
+    let off_get_dir_cap: u64 = 0x3A00u64
     let off_upcall_v: u64 = 0x3280u64
     let off_ret_f60: u64 = 0x3400u64
     let off_path_remap: u64 = 0x3480u64
@@ -1835,25 +1839,83 @@ pub fn bionic_shim_slab_new() -> BionicShimSlab needs { PosixExec, WinExec, Darw
         exec_region_write_bytes(code, off_set_obj_arr, s_soa)?
 
         // 27. stub_jni_new_direct_byte_buffer(env=rdi, addr=rsi, cap=rdx) -> jobject (0x60000000 | idx)
+        // Snapshots up to 4096 bytes into OFF_JNI_BUF_DATA + idx*4096 immediately before C++ frees stack/heap buffers.
         let s_ndb: Vec<u8> = [0x49u8, 0xB8u8]
         push_u64_le(mut s_ndb, sb + OFF_JNI_BUF_CNT)
         s_ndb.push(0x41u8); s_ndb.push(0xB9u8); push_u32_le(mut s_ndb, 1u32)
-        s_ndb.push(0xF0u8); s_ndb.push(0x4Du8); s_ndb.push(0x0Fu8); s_ndb.push(0xC1u8); s_ndb.push(0x08u8) // lock xadd [r8], r9
+        s_ndb.push(0xF0u8); s_ndb.push(0x4Du8); s_ndb.push(0x0Fu8); s_ndb.push(0xC1u8); s_ndb.push(0x08u8) // lock xadd [r8], r9 (r9=idx)
         s_ndb.push(0x49u8); s_ndb.push(0x83u8); s_ndb.push(0xF9u8); s_ndb.push(MAX_JNI_BUFFERS.to_u8())
         let ndb_full = s_ndb.len() + 1u64
         s_ndb.push(0x73u8); s_ndb.push(0x00u8)
-        s_ndb.push(0x4Cu8); s_ndb.push(0x89u8); s_ndb.push(0xC8u8) // mov rax, r9
+        s_ndb.push(0x4Cu8); s_ndb.push(0x89u8); s_ndb.push(0xC8u8) // mov rax, r9 (save idx)
+        // r10 = sb + OFF_JNI_BUF_DATA + (idx << 12)
+        s_ndb.push(0x4Du8); s_ndb.push(0x89u8); s_ndb.push(0xCAu8) // mov r10, r9
+        s_ndb.push(0x49u8); s_ndb.push(0xC1u8); s_ndb.push(0xE2u8); s_ndb.push(0x0Cu8) // shl r10, 12 (*4096)
+        s_ndb.push(0x49u8); s_ndb.push(0xBBu8); push_u64_le(mut s_ndb, sb + OFF_JNI_BUF_DATA)
+        s_ndb.push(0x4Du8); s_ndb.push(0x01u8); s_ndb.push(0xDAu8) // add r10, r11 (dst)
+        // cap in rdx: clamp to 4096 (if <= 0 -> 0)
+        s_ndb.push(0x48u8); s_ndb.push(0x85u8); s_ndb.push(0xD2u8) // test rdx, rdx
+        s_ndb.push(0x7Fu8); s_ndb.push(0x02u8) // jg +2
+        s_ndb.push(0x31u8); s_ndb.push(0xD2u8) // xor edx, edx
+        s_ndb.push(0x48u8); s_ndb.push(0x81u8); s_ndb.push(0xFAu8); push_u32_le(mut s_ndb, 4096u32) // cmp rdx, 4096
+        s_ndb.push(0x76u8); s_ndb.push(0x05u8) // jbe +5
+        s_ndb.push(0xBAu8); push_u32_le(mut s_ndb, 4096u32) // mov edx, 4096
+        // record descriptor at OFF_JNI_BUFFERS + idx*16: [0]=dst(r10), [8]=cap(rdx)
+        s_ndb.push(0x49u8); s_ndb.push(0xC1u8); s_ndb.push(0xE1u8); s_ndb.push(0x04u8) // shl r9, 4
+        s_ndb.push(0x49u8); s_ndb.push(0xB8u8); push_u64_le(mut s_ndb, sb + OFF_JNI_BUFFERS)
+        s_ndb.push(0x4Du8); s_ndb.push(0x01u8); s_ndb.push(0xC8u8) // add r8, r9
+        s_ndb.push(0x4Du8); s_ndb.push(0x89u8); s_ndb.push(0x10u8) // mov [r8], r10
+        s_ndb.push(0x49u8); s_ndb.push(0x89u8); s_ndb.push(0x50u8); s_ndb.push(0x08u8) // mov [r8+8], rdx
+        // copy rdx bytes from rsi -> r10 if rsi != 0 && rdx > 0
+        s_ndb.push(0x48u8); s_ndb.push(0x85u8); s_ndb.push(0xF6u8) // test rsi, rsi
+        let ndb_nocp1 = s_ndb.len() + 1u64
+        s_ndb.push(0x74u8); s_ndb.push(0x00u8)
+        s_ndb.push(0x48u8); s_ndb.push(0x85u8); s_ndb.push(0xD2u8) // test rdx, rdx
+        let ndb_nocp2 = s_ndb.len() + 1u64
+        s_ndb.push(0x74u8); s_ndb.push(0x00u8)
+        let ndb_lp = s_ndb.len()
+        s_ndb.push(0x8Au8); s_ndb.push(0x0Eu8) // mov cl, [rsi]
+        s_ndb.push(0x41u8); s_ndb.push(0x88u8); s_ndb.push(0x0Au8) // mov [r10], cl
+        s_ndb.push(0x48u8); s_ndb.push(0xFFu8); s_ndb.push(0xC6u8) // inc rsi
+        s_ndb.push(0x49u8); s_ndb.push(0xFFu8); s_ndb.push(0xC2u8) // inc r10
+        s_ndb.push(0x48u8); s_ndb.push(0xFFu8); s_ndb.push(0xCAu8) // dec rdx
+        let ndb_back = (0i64 - (s_ndb.len() + 2u64 - ndb_lp).to_i64()).to_u64() & 0xFFu64
+        s_ndb.push(0x75u8); s_ndb.push(ndb_back.to_u8())
+        let ndb_done = s_ndb.len()
+        s_ndb[ndb_nocp1] = (ndb_done - (ndb_nocp1 + 1u64)).to_u8()
+        s_ndb[ndb_nocp2] = (ndb_done - (ndb_nocp2 + 1u64)).to_u8()
         s_ndb.push(0x48u8); s_ndb.push(0x0Du8); push_u32_le(mut s_ndb, JNI_BUFFER_HANDLE_TAG.to_u32())
-        s_ndb.push(0x49u8); s_ndb.push(0xC1u8); s_ndb.push(0xE1u8); s_ndb.push(0x04u8) // shl r9, 4 (16B slot)
-        s_ndb.push(0x49u8); s_ndb.push(0xBAu8); push_u64_le(mut s_ndb, sb + OFF_JNI_BUFFERS)
-        s_ndb.push(0x4Du8); s_ndb.push(0x01u8); s_ndb.push(0xCAu8)
-        s_ndb.push(0x49u8); s_ndb.push(0x89u8); s_ndb.push(0x32u8) // mov [r10], rsi (addr)
-        s_ndb.push(0x49u8); s_ndb.push(0x89u8); s_ndb.push(0x52u8); s_ndb.push(0x08u8) // mov [r10+8], rdx (cap)
         s_ndb.push(0xC3u8)
         let ndb_fail = s_ndb.len()
         s_ndb[ndb_full] = (ndb_fail - (ndb_full + 1u64)).to_u8()
         s_ndb.push(0x31u8); s_ndb.push(0xC0u8); s_ndb.push(0xC3u8)
         exec_region_write_bytes(code, off_new_dir_buf, s_ndb)?
+
+        // 27b. GetDirectBufferAddress(env=rdi, buf=rsi) -> void* (0 if invalid)
+        // buf handle = 0x60000000 + idx; descriptor at OFF_JNI_BUFFERS + idx*16: [0]=ptr, [8]=cap
+        let s_gda: Vec<u8> = [0x48u8, 0x89u8, 0xF0u8] // mov rax, rsi
+        s_gda.push(0x48u8); s_gda.push(0x2Du8); push_u32_le(mut s_gda, 0x60000000u32) // sub rax, 0x60000000
+        s_gda.push(0x48u8); s_gda.push(0x83u8); s_gda.push(0xF8u8); s_gda.push(MAX_JNI_BUFFERS.to_u8()) // cmp rax, 32
+        s_gda.push(0x72u8); s_gda.push(0x03u8) // jb +3
+        s_gda.push(0x31u8); s_gda.push(0xC0u8); s_gda.push(0xC3u8) // xor eax, eax; ret
+        s_gda.push(0x48u8); s_gda.push(0xC1u8); s_gda.push(0xE0u8); s_gda.push(0x04u8) // shl rax, 4
+        s_gda.push(0x49u8); s_gda.push(0xB8u8); push_u64_le(mut s_gda, sb + OFF_JNI_BUFFERS) // movabs r8, &OFF_JNI_BUFFERS
+        s_gda.push(0x49u8); s_gda.push(0x8Bu8); s_gda.push(0x04u8); s_gda.push(0x00u8) // mov rax, [r8+rax]
+        s_gda.push(0xC3u8) // ret
+        exec_region_write_bytes(code, off_get_dir_addr, s_gda)?
+
+        // 27c. GetDirectBufferCapacity(env=rdi, buf=rsi) -> jlong (-1 if invalid)
+        let s_gdc: Vec<u8> = [0x48u8, 0x89u8, 0xF0u8] // mov rax, rsi
+        s_gdc.push(0x48u8); s_gdc.push(0x2Du8); push_u32_le(mut s_gdc, 0x60000000u32)
+        s_gdc.push(0x48u8); s_gdc.push(0x83u8); s_gdc.push(0xF8u8); s_gdc.push(MAX_JNI_BUFFERS.to_u8())
+        s_gdc.push(0x72u8); s_gdc.push(0x06u8) // jb +6
+        s_gdc.push(0x48u8); s_gdc.push(0xC7u8); s_gdc.push(0xC0u8); push_u32_le(mut s_gdc, 0xFFFFFFFFu32) // mov rax, -1
+        s_gdc.push(0xC3u8)
+        s_gdc.push(0x48u8); s_gdc.push(0xC1u8); s_gdc.push(0xE0u8); s_gdc.push(0x04u8)
+        s_gdc.push(0x49u8); s_gdc.push(0xB8u8); push_u64_le(mut s_gdc, sb + OFF_JNI_BUFFERS)
+        s_gdc.push(0x49u8); s_gdc.push(0x8Bu8); s_gdc.push(0x44u8); s_gdc.push(0x00u8); s_gdc.push(0x08u8) // mov rax, [r8+rax+8]
+        s_gdc.push(0xC3u8)
+        exec_region_write_bytes(code, off_get_dir_cap, s_gdc)?
 
         // 28. stub_jni_upcall_v(env=rdi, obj_or_cls=rsi, mid=rdx, va_list=rcx) -> 0
         let s_uv: Vec<u8> = [0x49u8, 0xB8u8]
@@ -2355,6 +2417,8 @@ pub fn bionic_shim_slab_new() -> BionicShimSlab needs { PosixExec, WinExec, Darw
         exec_region_write_bytes(code, off_new_obj_arr, a_zero)?
         exec_region_write_bytes(code, off_set_obj_arr, a_zero)?
         exec_region_write_bytes(code, off_new_dir_buf, a_zero)?
+        exec_region_write_bytes(code, off_get_dir_addr, a_zero)?
+        exec_region_write_bytes(code, off_get_dir_cap, a_zero)?
         exec_region_write_bytes(code, off_upcall_v, a_zero)?
         exec_region_write_bytes(code, off_ret_f60, a_zero)?
     }
@@ -2450,6 +2514,8 @@ pub fn bionic_shim_slab_new() -> BionicShimSlab needs { PosixExec, WinExec, Darw
     exec_region_write_u64(state, OFF_JNIENV_VTABLE + 174u64 * 8u64, cb + off_set_obj_arr)?    // SetObjectArrayElement
     exec_region_write_u64(state, OFF_JNIENV_VTABLE + 226u64 * 8u64, stub_identity_ref_fp)?    // NewWeakGlobalRef
     exec_region_write_u64(state, OFF_JNIENV_VTABLE + 229u64 * 8u64, cb + off_new_dir_buf)?    // NewDirectByteBuffer
+    exec_region_write_u64(state, OFF_JNIENV_VTABLE + 230u64 * 8u64, cb + off_get_dir_addr)?   // GetDirectBufferAddress
+    exec_region_write_u64(state, OFF_JNIENV_VTABLE + 231u64 * 8u64, cb + off_get_dir_cap)?    // GetDirectBufferCapacity
     exec_region_write_u64(state, OFF_JNIENV_VTABLE + 35u64 * 8u64, cb + off_upcall_v)?        // CallObjectMethodV
     exec_region_write_u64(state, OFF_JNIENV_VTABLE + 38u64 * 8u64, cb + off_upcall_v)?        // CallBooleanMethodV
     exec_region_write_u64(state, OFF_JNIENV_VTABLE + 50u64 * 8u64, cb + off_upcall_v)?        // CallIntMethodV
@@ -2604,7 +2670,7 @@ pub fn shim_lookup_stub(slab: BionicShimSlab, sym: str) -> u64 {
         slab.stub_errno_fp
     } else if sym == "__system_property_get" {
         slab.stub_sysprop_get_fp
-    } else if sym == "__sF" {
+    } else if sym == "__sF" || sym == "kJSClassDefinitionEmpty" {
         slab.stub_bionic_sf_ptr
     } else if sym == "__strlen_chk" {
         slab.stub_strlen_chk_fp
@@ -2652,6 +2718,25 @@ pub fn shim_lookup_stub(slab: BionicShimSlab, sym: str) -> u64 {
         || sym == "AndroidBitmap_unlockPixels"
         || sym == "eglCreateImageKHR" || sym == "eglDestroyImageKHR" || sym == "glEGLImageTargetTexture2DOES"
         || sym == "OPENSSL_memory_get_size"
+        || sym == "JSGlobalContextCreateInGroup" || sym == "JSGlobalContextRetain" || sym == "JSGlobalContextRelease"
+        || sym == "JSStringCreateWithUTF8CString" || sym == "JSEvaluateScript" || sym == "JSStringRelease"
+        || sym == "JSValueGetType" || sym == "JSValueToBoolean" || sym == "JSValueToNumber"
+        || sym == "JSValueToStringCopy" || sym == "JSValueToObject" || sym == "JSObjectMake"
+        || sym == "JSContextGetGlobalObject" || sym == "JSValueIsSymbol" || sym == "JSValueProtect"
+        || sym == "JSValueUnprotect" || sym == "JSStringRetain" || sym == "JSStringGetMaximumUTF8CStringSize"
+        || sym == "JSStringGetUTF8CString" || sym == "JSStringIsEqual" || sym == "JSObjectGetPrivate"
+        || sym == "JSValueMakeSymbol" || sym == "JSObjectGetPropertyForKey" || sym == "JSValueIsObjectOfClass"
+        || sym == "JSClassCreate" || sym == "JSValueIsUndefined" || sym == "JSObjectSetPropertyForKey"
+        || sym == "JSObjectGetProperty" || sym == "JSObjectHasProperty" || sym == "JSObjectSetProperty"
+        || sym == "JSValueMakeUndefined" || sym == "JSValueMakeNull" || sym == "JSValueMakeString"
+        || sym == "JSValueMakeBoolean" || sym == "JSValueMakeNumber" || sym == "JSValueIsArray"
+        || sym == "JSValueGetTypedArrayType" || sym == "JSObjectGetArrayBufferBytesPtr" || sym == "JSObjectGetArrayBufferByteLength"
+        || sym == "JSObjectIsFunction" || sym == "JSObjectCopyPropertyNames" || sym == "JSPropertyNameArrayGetCount"
+        || sym == "JSPropertyNameArrayGetNameAtIndex" || sym == "JSPropertyNameArrayRelease" || sym == "JSObjectMakeArray"
+        || sym == "JSObjectGetPropertyAtIndex" || sym == "JSObjectSetPropertyAtIndex" || sym == "JSObjectCallAsFunction"
+        || sym == "JSObjectCallAsConstructor" || sym == "JSValueIsEqual" || sym == "JSValueIsInstanceOfConstructor"
+        || sym == "JSObjectSetPrivate" || sym == "JSPropertyNameAccumulatorAddName" || sym == "JSObjectGetPrototype"
+        || sym == "JSObjectSetPrototype"
     {
         slab.stub_zero_fp
     } else {
@@ -2840,6 +2925,30 @@ pub fn shim_read_jni_direct_buffer(slab: BionicShimSlab, handle: u64) -> Vec<u8>
         let _ = PosixExec.memcpy_from(mut out, addr, csz)
     }
     out
+}
+
+
+// Allocates a host-side DirectByteBuffer handle (0x60000000 + idx) backed by OFF_JNI_BUF_DATA
+// so native JNI methods (e.g. FlutterJNI.nativeDispatchPlatformMessage) can read it via
+// GetDirectBufferAddress / GetDirectBufferCapacity.
+pub fn shim_alloc_jni_direct_buffer(slab: BionicShimSlab, data: [u8]) -> u64 needs { PosixExec, WinExec, DarwinJit } {
+    let idx = try { exec_region_read_u64(slab.state, OFF_JNI_BUF_CNT)? } catch { _ => MAX_JNI_BUFFERS }
+    if idx >= MAX_JNI_BUFFERS { return 0u64 }
+    let copy_len = if data.len() > 4096u64 { 4096u64 } else { data.len() }
+    let data_off = OFF_JNI_BUF_DATA + idx * 4096u64
+    let trimmed: Vec<u8> = Vec.with_capacity(copy_len)
+    let i: u64 = 0u64
+    while i < copy_len {
+        trimmed.push(data[i])
+        i += 1u64
+    }
+    let _ = try { exec_region_write_bytes(slab.state, data_off, trimmed)? } catch { _ => {} }
+    let sb = exec_region_base(slab.state)
+    let desc_off = OFF_JNI_BUFFERS + idx * 16u64
+    let _ = try { exec_region_write_u64(slab.state, desc_off, sb + data_off)? } catch { _ => {} }
+    let _ = try { exec_region_write_u64(slab.state, desc_off + 8u64, copy_len)? } catch { _ => {} }
+    let _ = try { exec_region_write_u64(slab.state, OFF_JNI_BUF_CNT, idx + 1u64)? } catch { _ => {} }
+    0x60000000u64 + idx
 }
 
 pub fn shim_read_jni_string_array(slab: BionicShimSlab, handle: u64) -> Vec<str> needs { PosixExec, WinExec } {
