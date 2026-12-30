@@ -3,6 +3,9 @@
 All notable changes to `bloodsim` are documented in this file.
 
 ## [Unreleased]
+
+## [0.5.0-alpha.1] - 2026-12-30 (Experimental)
+- **ARM64 macOS JNI Stubs (`packages/ffi-external/exec_mem.blood`)**: Implemented full ARM64 `FindClass`, `GetMethodID`, `NewStringUTF`, and `GetStringUTFChars` recording stubs so `ffi_external` and all 57/57 workspace tests pass natively on Apple Silicon (`macos-arm64`).
 - **Repository Cleanup & Honest Testing/Limitations Documentation (`docs/TESTING-LIMITATIONS.md`, `README.md`, `docs/RISK-REGISTER.md`, `scripts/README.md`)**:
   - Added [docs/TESTING-LIMITATIONS.md](docs/TESTING-LIMITATIONS.md) documenting the exact CI vs. local Linux `x86_64` test matrix, per-framework functional boundaries (XML, Compose, Flutter 3.24.5 AOT, React Native HBC v96 subset, headless vs. non-headless WebView), platform gaps (Windows real-APK validation, no macOS `arm64` CI runner, unit-tested-only native GUI), and non-goals.
   - Refreshed `README.md` status banner and added an upfront Test Coverage & Known Limitations table; updated `docs/RISK-REGISTER.md` (R-11) and `scripts/README.md` (`real-apk-e2e-verify.py`).
