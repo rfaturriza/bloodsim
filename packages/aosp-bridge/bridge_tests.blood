@@ -752,3 +752,18 @@ test "flutter_mcp_tap_and_type_text_queue" {
         assert s.ui_revision > rev0
     }
 }
+
+
+test "rn_hbc_magic_and_slp_helpers" {
+    let bad: Vec<u8> = Vec.new()
+    bad.push(0x00u8)
+    assert !is_hbc_bundle(bad)
+
+    let hdr: Vec<u8> = Vec.with_capacity(128u64)
+    hdr.push(0xC6u8); hdr.push(0x1Fu8); hdr.push(0xBCu8); hdr.push(0x03u8)
+    hdr.push(0xC1u8); hdr.push(0x03u8); hdr.push(0x19u8); hdr.push(0x1Fu8)
+    // version = 96u32 LE
+    hdr.push(96u8); hdr.push(0u8); hdr.push(0u8); hdr.push(0u8)
+    while hdr.len() < 128u64 { hdr.push(0u8) }
+    assert is_hbc_bundle(hdr)
+}
