@@ -201,3 +201,20 @@ test "elf_is_non_weak_undef gates unresolved global symbols while allowing weak 
     assert !elf_is_non_weak_undef(SHN_UNDEF, (2u8 << 4u8) | 2u8) // STB_WEAK | STT_FUNC
     assert !elf_is_non_weak_undef(1u16, (1u8 << 4u8) | 2u8) // defined section
 }
+
+test "React Native Bionic/POSIX/fortify shims are supported in is_supported_bionic_symbol" {
+    assert is_supported_bionic_symbol("__assert2")
+    assert is_supported_bionic_symbol("__android_log_assert")
+    assert is_supported_bionic_symbol("AAsset_read")
+    assert is_supported_bionic_symbol("__memchr_chk")
+    assert is_supported_bionic_symbol("__memset_chk")
+    assert is_supported_bionic_symbol("__poll_chk")
+    assert is_supported_bionic_symbol("__strchr_chk")
+    assert is_supported_bionic_symbol("__strncpy_chk2")
+    assert is_supported_bionic_symbol("__vsprintf_chk")
+    assert is_supported_bionic_symbol("__gnu_strerror_r")
+    assert is_supported_bionic_symbol("posix_memalign")
+    assert is_supported_bionic_symbol("dl_iterate_phdr")
+    assert is_supported_bionic_symbol("sigaltstack")
+    assert !is_supported_bionic_symbol("JSContextGroupCreate")
+}

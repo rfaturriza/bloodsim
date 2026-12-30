@@ -445,7 +445,8 @@ const OFF_JAVAVM_STRUCT: u64 = 0x100u64
 const OFF_JNIENV_STRUCT: u64 = 0x180u64
 const OFF_JAVAVM_VTABLE: u64 = 0x200u64
 const OFF_JNIENV_VTABLE: u64 = 0x400u64
-const OFF_REG_RING: u64 = 0x1000u64
+const OFF_REG_ENTRIES: u64 = 0x3000u64
+const MAX_REG_ENTRIES: u64 = 448u64
 const OFF_WIN_THREAD_SLOTS: u64 = 0x1600u64
 const OFF_SDK_PROP_NAME: u64 = 0x1E00u64
 const OFF_BIONIC_SF: u64 = 0x2000u64
@@ -625,12 +626,21 @@ pub fn bionic_resolve_host_symbol(slab: BionicShimSlab, name: str) -> u64 needs 
     if name == "OPENSSL_memory_free" || name == "sdallocx" {
         return lookup_host_sym_in_libs(slab.host_libs, "free")
     }
+    if name == "__memchr_chk" { return lookup_host_sym_in_libs(slab.host_libs, "memchr") }
+    if name == "__memrchr_chk" { return lookup_host_sym_in_libs(slab.host_libs, "memrchr") }
+    if name == "__memset_chk" { return lookup_host_sym_in_libs(slab.host_libs, "memset") }
+    if name == "__poll_chk" { return lookup_host_sym_in_libs(slab.host_libs, "poll") }
+    if name == "__strchr_chk" { return lookup_host_sym_in_libs(slab.host_libs, "strchr") }
+    if name == "__strncat_chk" { return lookup_host_sym_in_libs(slab.host_libs, "strncat") }
+    if name == "__strncpy_chk" || name == "__strncpy_chk2" { return lookup_host_sym_in_libs(slab.host_libs, "strncpy") }
+    if name == "__vsprintf_chk" { return lookup_host_sym_in_libs(slab.host_libs, "vsprintf") }
+    if name == "__gnu_strerror_r" { return lookup_host_sym_in_libs(slab.host_libs, "strerror_r") }
     lookup_host_sym_in_libs(slab.host_libs, name)
 }
 
 pub fn bionic_shim_slab_new() -> BionicShimSlab needs { PosixExec, WinExec, DarwinJit, CApiDynLib } fails { ExecMemError } {
-    let state = exec_region_alloc_rw(16384u64)?
-    exec_region_zero(state, 0u64, 16384u64)?
+    let state = exec_region_alloc_rw(131072u64)?
+    exec_region_zero(state, 0u64, 131072u64)?
     let code = exec_region_alloc(32768u64)?
     let sb = exec_region_base(state)
     let cb = exec_region_base(code)
@@ -691,7 +701,7 @@ pub fn bionic_shim_slab_new() -> BionicShimSlab needs { PosixExec, WinExec, Darw
     let off_getenv: u64 = 0x140u64
     let off_getver: u64 = 0x1C0u64
     let off_findcls: u64 = 0x200u64
-    let off_regnat: u64 = 0x280u64
+    let off_regnat: u64 = 0xC00u64
     let off_sysprop: u64 = 0x340u64
     let off_strlen_chk: u64 = 0x3C0u64
     let off_idref: u64 = 0x400u64
@@ -984,24 +994,101 @@ pub fn bionic_shim_slab_new() -> BionicShimSlab needs { PosixExec, WinExec, Darw
         exec_region_write_bytes(code, off_findcls, s_fc)?
 
         // 8. stub_jni_register_natives(env=rdi, clazz=rsi, methods_ptr=rdx, n_methods=rcx)
-        let s_rn: Vec<u8> = [0x49u8, 0xB8u8] // movabs r8, state+OFF_REG_NATIVES_CNT
-        push_u64_le(mut s_rn, sb + OFF_REG_NATIVES_CNT)
+        // Deep-copies each JNINativeMethod (clazz, fn_ptr, name[<=63], sig[<=175]) into 256B slab slots
+        // so stack/temporary std::vector<JNINativeMethod> buffers (e.g. fbjni) never dangle after JNI_OnLoad.
+        let s_rn: Vec<u8> = [0x53u8, 0x89u8, 0xCBu8] // push rbx; mov ebx, ecx
+        s_rn.push(0x48u8); s_rn.push(0x85u8); s_rn.push(0xD2u8) // test rdx, rdx
+        s_rn.push(0x0Fu8); s_rn.push(0x84u8)
+        let rn_jz_null = s_rn.len()
+        push_u32_le(mut s_rn, 0u32) // jz .done
+        s_rn.push(0x49u8); s_rn.push(0xB8u8); push_u64_le(mut s_rn, sb + OFF_REG_NATIVES_CNT) // movabs r8, &cnt
+        let rn_loop_pos = s_rn.len()
+        s_rn.push(0x85u8); s_rn.push(0xDBu8) // test ebx, ebx
+        s_rn.push(0x0Fu8); s_rn.push(0x8Eu8)
+        let rn_jle_done = s_rn.len()
+        push_u32_le(mut s_rn, 0u32) // jle .done
         s_rn.push(0x4Du8); s_rn.push(0x8Bu8); s_rn.push(0x08u8) // mov r9, [r8]
-        s_rn.push(0x49u8); s_rn.push(0x83u8); s_rn.push(0xF9u8); s_rn.push(0x40u8) // cmp r9, 64
-        s_rn.push(0x73u8); s_rn.push(0x29u8) // jae fail (41 bytes ahead)
-        s_rn.push(0x4Fu8); s_rn.push(0x8Du8); s_rn.push(0x14u8); s_rn.push(0x49u8) // lea r10, [r9+r9*2]
-        s_rn.push(0x49u8); s_rn.push(0xC1u8); s_rn.push(0xE2u8); s_rn.push(0x03u8) // shl r10, 3
-        s_rn.push(0x49u8); s_rn.push(0xBBu8) // movabs r11, state+OFF_REG_RING
-        push_u64_le(mut s_rn, sb + OFF_REG_RING)
-        s_rn.push(0x4Du8); s_rn.push(0x01u8); s_rn.push(0xD3u8) // add r11, r10
-        s_rn.push(0x49u8); s_rn.push(0x89u8); s_rn.push(0x33u8) // mov [r11], rsi
-        s_rn.push(0x49u8); s_rn.push(0x89u8); s_rn.push(0x53u8); s_rn.push(0x08u8) // mov [r11+8], rdx
-        s_rn.push(0x49u8); s_rn.push(0x89u8); s_rn.push(0x4Bu8); s_rn.push(0x10u8) // mov [r11+16], rcx
+        s_rn.push(0x49u8); s_rn.push(0x81u8); s_rn.push(0xF9u8); push_u32_le(mut s_rn, MAX_REG_ENTRIES.to_u32()) // cmp r9, 448
+        s_rn.push(0x0Fu8); s_rn.push(0x83u8)
+        let rn_jae_done = s_rn.len()
+        push_u32_le(mut s_rn, 0u32) // jae .done
+        s_rn.push(0x4Du8); s_rn.push(0x89u8); s_rn.push(0xCAu8) // mov r10, r9
+        s_rn.push(0x49u8); s_rn.push(0xC1u8); s_rn.push(0xE2u8); s_rn.push(0x08u8) // shl r10, 8 (256B slot)
+        s_rn.push(0x49u8); s_rn.push(0xBBu8); push_u64_le(mut s_rn, sb + OFF_REG_ENTRIES) // movabs r11, &entries
+        s_rn.push(0x4Du8); s_rn.push(0x01u8); s_rn.push(0xDAu8) // add r10, r11
+        s_rn.push(0x49u8); s_rn.push(0x89u8); s_rn.push(0x32u8) // mov [r10], rsi (clazz)
+        s_rn.push(0x48u8); s_rn.push(0x8Bu8); s_rn.push(0x42u8); s_rn.push(0x10u8) // mov rax, [rdx+16] (fn_ptr)
+        s_rn.push(0x49u8); s_rn.push(0x89u8); s_rn.push(0x42u8); s_rn.push(0x08u8) // mov [r10+8], rax
+        // Copy name_ptr ([rdx]) -> [r10+16], max 63 bytes + NUL
+        s_rn.push(0x4Cu8); s_rn.push(0x8Bu8); s_rn.push(0x1Au8) // mov r11, [rdx]
+        s_rn.push(0x49u8); s_rn.push(0x8Du8); s_rn.push(0x7Au8); s_rn.push(0x10u8) // lea rdi, [r10+16]
+        s_rn.push(0xB9u8); push_u32_le(mut s_rn, 63u32) // mov ecx, 63
+        s_rn.push(0x4Du8); s_rn.push(0x85u8); s_rn.push(0xDBu8) // test r11, r11
+        let rn_name_null = s_rn.len() + 1u64
+        s_rn.push(0x74u8); s_rn.push(0x00u8) // jz .name_end
+        let rn_name_cp = s_rn.len()
+        s_rn.push(0x41u8); s_rn.push(0x8Au8); s_rn.push(0x03u8) // mov al, [r11]
+        s_rn.push(0x88u8); s_rn.push(0x07u8) // mov [rdi], al
+        s_rn.push(0x84u8); s_rn.push(0xC0u8) // test al, al
+        let rn_name_nul = s_rn.len() + 1u64
+        s_rn.push(0x74u8); s_rn.push(0x00u8) // jz .name_done
+        s_rn.push(0x49u8); s_rn.push(0xFFu8); s_rn.push(0xC3u8) // inc r11
+        s_rn.push(0x48u8); s_rn.push(0xFFu8); s_rn.push(0xC7u8) // inc rdi
+        s_rn.push(0xFFu8); s_rn.push(0xC9u8) // dec ecx
+        let rn_name_back = (0i64 - (s_rn.len() + 2u64 - rn_name_cp).to_i64()).to_u64() & 0xFFu64
+        s_rn.push(0x75u8); s_rn.push(rn_name_back.to_u8()) // jnz .name_cp
+        let rn_name_end = s_rn.len()
+        s_rn[rn_name_null] = (rn_name_end - (rn_name_null + 1u64)).to_u8()
+        s_rn.push(0xC6u8); s_rn.push(0x07u8); s_rn.push(0x00u8) // mov byte [rdi], 0
+        let rn_name_done = s_rn.len()
+        s_rn[rn_name_nul] = (rn_name_done - (rn_name_nul + 1u64)).to_u8()
+        // Copy sig_ptr ([rdx+8]) -> [r10+80], max 175 bytes + NUL
+        s_rn.push(0x4Cu8); s_rn.push(0x8Bu8); s_rn.push(0x5Au8); s_rn.push(0x08u8) // mov r11, [rdx+8]
+        s_rn.push(0x49u8); s_rn.push(0x8Du8); s_rn.push(0x7Au8); s_rn.push(0x50u8) // lea rdi, [r10+80]
+        s_rn.push(0xB9u8); push_u32_le(mut s_rn, 175u32) // mov ecx, 175
+        s_rn.push(0x4Du8); s_rn.push(0x85u8); s_rn.push(0xDBu8) // test r11, r11
+        let rn_sig_null = s_rn.len() + 1u64
+        s_rn.push(0x74u8); s_rn.push(0x00u8) // jz .sig_end
+        let rn_sig_cp = s_rn.len()
+        s_rn.push(0x41u8); s_rn.push(0x8Au8); s_rn.push(0x03u8) // mov al, [r11]
+        s_rn.push(0x88u8); s_rn.push(0x07u8) // mov [rdi], al
+        s_rn.push(0x84u8); s_rn.push(0xC0u8) // test al, al
+        let rn_sig_nul = s_rn.len() + 1u64
+        s_rn.push(0x74u8); s_rn.push(0x00u8) // jz .sig_done
+        s_rn.push(0x49u8); s_rn.push(0xFFu8); s_rn.push(0xC3u8) // inc r11
+        s_rn.push(0x48u8); s_rn.push(0xFFu8); s_rn.push(0xC7u8) // inc rdi
+        s_rn.push(0xFFu8); s_rn.push(0xC9u8) // dec ecx
+        let rn_sig_back = (0i64 - (s_rn.len() + 2u64 - rn_sig_cp).to_i64()).to_u64() & 0xFFu64
+        s_rn.push(0x75u8); s_rn.push(rn_sig_back.to_u8()) // jnz .sig_cp
+        let rn_sig_end = s_rn.len()
+        s_rn[rn_sig_null] = (rn_sig_end - (rn_sig_null + 1u64)).to_u8()
+        s_rn.push(0xC6u8); s_rn.push(0x07u8); s_rn.push(0x00u8) // mov byte [rdi], 0
+        let rn_sig_done = s_rn.len()
+        s_rn[rn_sig_nul] = (rn_sig_done - (rn_sig_nul + 1u64)).to_u8()
+        // Advance counter & pointer
         s_rn.push(0x49u8); s_rn.push(0xFFu8); s_rn.push(0xC1u8) // inc r9
         s_rn.push(0x4Du8); s_rn.push(0x89u8); s_rn.push(0x08u8) // mov [r8], r9
-        s_rn.push(0x31u8); s_rn.push(0xC0u8); s_rn.push(0xC3u8) // xor eax, eax; ret
-        s_rn.push(0xB8u8); push_u32_le(mut s_rn, 0xFFFFFFFFu32) // mov eax, -1
-        s_rn.push(0xC3u8)
+        s_rn.push(0x48u8); s_rn.push(0x83u8); s_rn.push(0xC2u8); s_rn.push(0x18u8) // add rdx, 24
+        s_rn.push(0xFFu8); s_rn.push(0xCBu8) // dec ebx
+        let rn_jmp_back = (0i64 - (s_rn.len() + 5u64 - rn_loop_pos).to_i64()).to_u64().to_u32()
+        s_rn.push(0xE9u8); push_u32_le(mut s_rn, rn_jmp_back) // jmp .loop
+        let rn_done_pos = s_rn.len()
+        let patch_rel32_a = (rn_done_pos - (rn_jz_null + 4u64)).to_u32()
+        s_rn[rn_jz_null] = (patch_rel32_a & 0xFFu32).to_u8()
+        s_rn[rn_jz_null + 1u64] = ((patch_rel32_a >> 8u32) & 0xFFu32).to_u8()
+        s_rn[rn_jz_null + 2u64] = ((patch_rel32_a >> 16u32) & 0xFFu32).to_u8()
+        s_rn[rn_jz_null + 3u64] = ((patch_rel32_a >> 24u32) & 0xFFu32).to_u8()
+        let patch_rel32_b = (rn_done_pos - (rn_jle_done + 4u64)).to_u32()
+        s_rn[rn_jle_done] = (patch_rel32_b & 0xFFu32).to_u8()
+        s_rn[rn_jle_done + 1u64] = ((patch_rel32_b >> 8u32) & 0xFFu32).to_u8()
+        s_rn[rn_jle_done + 2u64] = ((patch_rel32_b >> 16u32) & 0xFFu32).to_u8()
+        s_rn[rn_jle_done + 3u64] = ((patch_rel32_b >> 24u32) & 0xFFu32).to_u8()
+        let patch_rel32_c = (rn_done_pos - (rn_jae_done + 4u64)).to_u32()
+        s_rn[rn_jae_done] = (patch_rel32_c & 0xFFu32).to_u8()
+        s_rn[rn_jae_done + 1u64] = ((patch_rel32_c >> 8u32) & 0xFFu32).to_u8()
+        s_rn[rn_jae_done + 2u64] = ((patch_rel32_c >> 16u32) & 0xFFu32).to_u8()
+        s_rn[rn_jae_done + 3u64] = ((patch_rel32_c >> 24u32) & 0xFFu32).to_u8()
+        s_rn.push(0x31u8); s_rn.push(0xC0u8); s_rn.push(0x5Bu8); s_rn.push(0xC3u8) // xor eax,eax; pop rbx; ret
         exec_region_write_bytes(code, off_regnat, s_rn)?
 
         // 9. stub_sysprop_get(rdi=name, rsi=value) -> eax (returns "36" / 2 for ro.build.version.sdk)
@@ -1117,23 +1204,75 @@ pub fn bionic_shim_slab_new() -> BionicShimSlab needs { PosixExec, WinExec, Darw
         push_u32_le(mut a_fc, 0xD65F03C0u32)
         exec_region_write_bytes(code, off_findcls, a_fc)?
 
-        // 8. stub_jni_register_natives(env=x0, clazz=x1, methods=x2, n=x3)
+        // 8. stub_jni_register_natives(env=x0, clazz=x1, methods=x2, n=w3)
+        // Deep-copies each JNINativeMethod into 256B slab slots (ARM64).
         let a_rn: Vec<u8> = Vec.new()
+        let a_cbz_null = a_rn.len()
+        push_u32_le(mut a_rn, 0xB4000002u32) // cbz x2, .done (patched)
         emit_arm64_mov_imm64(mut a_rn, 9u32, sb + OFF_REG_NATIVES_CNT)
+        let a_loop = a_rn.len()
+        push_u32_le(mut a_rn, 0x7100007Fu32) // cmp w3, #0
+        let a_ble_done = a_rn.len()
+        push_u32_le(mut a_rn, 0x5400000Du32) // b.le .done (patched)
         push_u32_le(mut a_rn, 0xF940012Au32) // ldr x10, [x9]
-        push_u32_le(mut a_rn, 0xF101015Fu32) // cmp x10, #64
-        push_u32_le(mut a_rn, 0x540001C2u32) // b.hs +56 (14 insns)
-        emit_arm64_mov_imm64(mut a_rn, 11u32, sb + OFF_REG_RING)
-        push_u32_le(mut a_rn, 0xD280030Cu32) // movz x12, #24
-        push_u32_le(mut a_rn, 0x9B0C2D4Bu32) // madd x11, x10, x12, x11
-        push_u32_le(mut a_rn, 0xF9000161u32) // str x1, [x11]
-        push_u32_le(mut a_rn, 0xF9000562u32) // str x2, [x11, #8]
-        push_u32_le(mut a_rn, 0xF9000963u32) // str x3, [x11, #16]
+        push_u32_le(mut a_rn, 0xF107015Fu32) // cmp x10, #448
+        let a_bhs_done = a_rn.len()
+        push_u32_le(mut a_rn, 0x54000002u32) // b.hs .done (patched)
+        emit_arm64_mov_imm64(mut a_rn, 11u32, sb + OFF_REG_ENTRIES)
+        push_u32_le(mut a_rn, 0x8B0A216Bu32) // add x11, x11, x10, lsl #8
+        push_u32_le(mut a_rn, 0xF9000161u32) // str x1, [x11] (clazz)
+        push_u32_le(mut a_rn, 0xF940084Cu32) // ldr x12, [x2, #16] (fn_ptr)
+        push_u32_le(mut a_rn, 0xF900056Cu32) // str x12, [x11, #8]
+        // Copy name_ptr ([x2]) -> [x11+16], max 63 bytes + NUL
+        push_u32_le(mut a_rn, 0xF940004Cu32) // ldr x12, [x2]
+        push_u32_le(mut a_rn, 0x9100416Du32) // add x13, x11, #16
+        push_u32_le(mut a_rn, 0xD28007EEu32) // movz x14, #63
+        push_u32_le(mut a_rn, 0xB40000CCu32) // cbz x12, +6 insns (.name_end)
+        push_u32_le(mut a_rn, 0x3840158Fu32) // .name_cp: ldrb w15, [x12], #1
+        push_u32_le(mut a_rn, 0x380015AFu32) // strb w15, [x13], #1
+        push_u32_le(mut a_rn, 0x3400008Fu32) // cbz w15, +4 insns (.name_done -> skip sub/cbnz/strb)
+        push_u32_le(mut a_rn, 0xD10005CEu32) // sub x14, x14, #1
+        push_u32_le(mut a_rn, 0xB5FFFF8Eu32) // cbnz x14, -4 insns (.name_cp)
+        push_u32_le(mut a_rn, 0x390001BFu32) // .name_end: strb wzr, [x13]
+        // Copy sig_ptr ([x2+8]) -> [x11+80], max 175 bytes + NUL
+        push_u32_le(mut a_rn, 0xF940044Cu32) // ldr x12, [x2, #8]
+        push_u32_le(mut a_rn, 0x9101416Du32) // add x13, x11, #80
+        push_u32_le(mut a_rn, 0xD28015EEu32) // movz x14, #175
+        push_u32_le(mut a_rn, 0xB40000CCu32) // cbz x12, +6 insns (.sig_end)
+        push_u32_le(mut a_rn, 0x3840158Fu32) // .sig_cp: ldrb w15, [x12], #1
+        push_u32_le(mut a_rn, 0x380015AFu32) // strb w15, [x13], #1
+        push_u32_le(mut a_rn, 0x3400008Fu32) // cbz w15, +4 insns (.sig_done)
+        push_u32_le(mut a_rn, 0xD10005CEu32) // sub x14, x14, #1
+        push_u32_le(mut a_rn, 0xB5FFFF8Eu32) // cbnz x14, -4 insns (.sig_cp)
+        push_u32_le(mut a_rn, 0x390001BFu32) // .sig_end: strb wzr, [x13]
+        // Advance
         push_u32_le(mut a_rn, 0x9100054Au32) // add x10, x10, #1
         push_u32_le(mut a_rn, 0xF900012Au32) // str x10, [x9]
+        push_u32_le(mut a_rn, 0x91006042u32) // add x2, x2, #24
+        push_u32_le(mut a_rn, 0x51000463u32) // sub w3, w3, #1
+        let a_back_insns = ((0i64 - ((a_rn.len() - a_loop) / 4u64).to_i64()).to_u64() & 0x03FFFFFFu64).to_u32()
+        push_u32_le(mut a_rn, 0x14000000u32 | a_back_insns) // b .loop
+        let a_done = a_rn.len()
+        // Patch cbz/b.cond imm19
+        let p1 = (((a_done - a_cbz_null) / 4u64).to_u32() & 0x7FFFFu32) << 5u32
+        let w_p1 = 0xB4000002u32 | p1
+        a_rn[a_cbz_null] = (w_p1 & 0xFFu32).to_u8()
+        a_rn[a_cbz_null + 1u64] = ((w_p1 >> 8u32) & 0xFFu32).to_u8()
+        a_rn[a_cbz_null + 2u64] = ((w_p1 >> 16u32) & 0xFFu32).to_u8()
+        a_rn[a_cbz_null + 3u64] = ((w_p1 >> 24u32) & 0xFFu32).to_u8()
+        let p2 = (((a_done - a_ble_done) / 4u64).to_u32() & 0x7FFFFu32) << 5u32
+        let w_p2 = 0x5400000Du32 | p2
+        a_rn[a_ble_done] = (w_p2 & 0xFFu32).to_u8()
+        a_rn[a_ble_done + 1u64] = ((w_p2 >> 8u32) & 0xFFu32).to_u8()
+        a_rn[a_ble_done + 2u64] = ((w_p2 >> 16u32) & 0xFFu32).to_u8()
+        a_rn[a_ble_done + 3u64] = ((w_p2 >> 24u32) & 0xFFu32).to_u8()
+        let p3 = (((a_done - a_bhs_done) / 4u64).to_u32() & 0x7FFFFu32) << 5u32
+        let w_p3 = 0x54000002u32 | p3
+        a_rn[a_bhs_done] = (w_p3 & 0xFFu32).to_u8()
+        a_rn[a_bhs_done + 1u64] = ((w_p3 >> 8u32) & 0xFFu32).to_u8()
+        a_rn[a_bhs_done + 2u64] = ((w_p3 >> 16u32) & 0xFFu32).to_u8()
+        a_rn[a_bhs_done + 3u64] = ((w_p3 >> 24u32) & 0xFFu32).to_u8()
         push_u32_le(mut a_rn, 0xD2800000u32) // mov x0, #0
-        push_u32_le(mut a_rn, 0xD65F03C0u32) // ret
-        push_u32_le(mut a_rn, 0x92800000u32) // mov x0, #-1
         push_u32_le(mut a_rn, 0xD65F03C0u32) // ret
         exec_region_write_bytes(code, off_regnat, a_rn)?
 
@@ -1358,25 +1497,16 @@ pub fn shim_sysprop_count(slab: BionicShimSlab) -> u64 needs { PosixExec, WinExe
 pub fn shim_read_registered_natives(slab: BionicShimSlab) -> Vec<(u64, str, str, u64)> needs { PosixExec, WinExec } {
     let out: Vec<(u64, str, str, u64)> = Vec.new()
     let count = try { exec_region_read_u64(slab.state, OFF_REG_NATIVES_CNT)? } catch { _ => 0u64 }
-    let capped = if count > 64u64 { 64u64 } else { count }
+    let capped = if count > MAX_REG_ENTRIES { MAX_REG_ENTRIES } else { count }
+    let sb = exec_region_base(slab.state)
     let i: u64 = 0u64
     while i < capped {
-        let base_off = OFF_REG_RING + i * 24u64
+        let base_off = OFF_REG_ENTRIES + i * 256u64
         let clazz = try { exec_region_read_u64(slab.state, base_off)? } catch { _ => 0u64 }
-        let methods_ptr = try { exec_region_read_u64(slab.state, base_off + 8u64)? } catch { _ => 0u64 }
-        let n_methods = try { exec_region_read_u64(slab.state, base_off + 16u64)? } catch { _ => 0u64 }
-        let cap_m = if n_methods > 32u64 { 32u64 } else { n_methods }
-        let m: u64 = 0u64
-        while m < cap_m && methods_ptr != 0u64 {
-            let entry_addr = methods_ptr + m * 24u64
-            let name_ptr = exec_read_u64_from_addr(entry_addr)
-            let sig_ptr = exec_read_u64_from_addr(entry_addr + 8u64)
-            let fn_ptr = exec_read_u64_from_addr(entry_addr + 16u64)
-            let mname = exec_read_cstr_from_addr(name_ptr, 128u64)
-            let msig = exec_read_cstr_from_addr(sig_ptr, 256u64)
-            out.push((clazz, mname, msig, fn_ptr))
-            m += 1u64
-        }
+        let fn_ptr = try { exec_region_read_u64(slab.state, base_off + 8u64)? } catch { _ => 0u64 }
+        let mname = exec_read_cstr_from_addr(sb + base_off + 16u64, 64u64)
+        let msig = exec_read_cstr_from_addr(sb + base_off + 80u64, 176u64)
+        out.push((clazz, mname, msig, fn_ptr))
         i += 1u64
     }
     out
@@ -1393,7 +1523,7 @@ pub fn shim_lookup_stub(slab: BionicShimSlab, sym: str) -> u64 {
         slab.stub_mutex_unlock_fp
     } else if sym == "clock_gettime" && std.os.target() is .Windows {
         slab.stub_clock_gettime_fp
-    } else if sym == "__android_log_print" || sym == "__android_log_write" || sym == "__android_log_vprint" {
+    } else if sym == "__android_log_print" || sym == "__android_log_write" || sym == "__android_log_vprint" || sym == "__android_log_assert" || sym == "__assert2" {
         slab.stub_log_fp
     } else if sym == "__errno" || sym == "__errno_location" {
         slab.stub_errno_fp
@@ -1423,7 +1553,7 @@ pub fn shim_lookup_stub(slab: BionicShimSlab, sym: str) -> u64 {
         || sym == "android_set_abort_message" || sym == "__stack_chk_fail" || sym == "getauxval"
         || sym == "ANativeWindow_fromSurface" || sym == "ANativeWindow_release" || sym == "ANativeWindow_unlockAndPost"
         || sym == "AAssetManager_fromJava" || sym == "AAssetManager_open"
-        || sym == "AAsset_close" || sym == "AAsset_getLength" || sym == "AAsset_getBuffer" || sym == "AAsset_isAllocated"
+        || sym == "AAsset_close" || sym == "AAsset_read" || sym == "AAsset_getLength" || sym == "AAsset_getBuffer" || sym == "AAsset_isAllocated"
         || sym == "ALooper_forThread" || sym == "ALooper_prepare" || sym == "ALooper_acquire"
         || sym == "ALooper_release" || sym == "ALooper_wake"
         || sym == "AndroidBitmap_unlockPixels"
