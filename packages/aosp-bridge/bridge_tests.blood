@@ -611,3 +611,110 @@ test "React Native Metro bundle evaluator renders useState JSX tree and handles 
         assert s.views[5].text == "Hello, Guest!"
     }
 }
+
+
+fn push_i32_le_test(mut out: Vec<u8>, v: i32) {
+    let u = v.to_u64()
+    out.push((u & 0xFFu64).to_u8())
+    out.push(((u >> 8u64) & 0xFFu64).to_u8())
+    out.push(((u >> 16u64) & 0xFFu64).to_u8())
+    out.push(((u >> 24u64) & 0xFFu64).to_u8())
+}
+
+fn append_flutter_wire_node(
+    mut out: Vec<u8>,
+    sem_id: i32,
+    flags: i32,
+    actions: i32,
+    ident_idx: i32,
+    label_idx: i32,
+    r_f32_bits: i32,
+    b_f32_bits: i32,
+    children: [i32],
+) {
+    push_i32_le_test(mut out, sem_id)
+    push_i32_le_test(mut out, flags)
+    push_i32_le_test(mut out, actions)
+    // 10 int32/f32 fields (maxValueLength..scrollExtentMin)
+    let k: u64 = 0u64
+    while k < 10u64 {
+        push_i32_le_test(mut out, 0)
+        k += 1u64
+    }
+    push_i32_le_test(mut out, ident_idx)
+    // label + 0 attrs
+    push_i32_le_test(mut out, label_idx)
+    push_i32_le_test(mut out, -1)
+    // value, inc, dec, hint each -1 + -1 attrs
+    let sfi: u64 = 0u64
+    while sfi < 4u64 {
+        push_i32_le_test(mut out, -1)
+        push_i32_le_test(mut out, -1)
+        sfi += 1u64
+    }
+    // tooltip (-1) + textDirection (2)
+    push_i32_le_test(mut out, -1)
+    push_i32_le_test(mut out, 2)
+    // rect: l=0.0, t=0.0, r=r_f32_bits, b=b_f32_bits
+    push_i32_le_test(mut out, 0)
+    push_i32_le_test(mut out, 0)
+    push_i32_le_test(mut out, r_f32_bits)
+    push_i32_le_test(mut out, b_f32_bits)
+    // 4x4 transform matrix (16 x 0)
+    let mi: u64 = 0u64
+    while mi < 16u64 {
+        push_i32_le_test(mut out, 0)
+        mi += 1u64
+    }
+    // childrenInTraversalOrder + childrenInHitTestOrder
+    push_i32_le_test(mut out, children.len().to_i32())
+    let ci: u64 = 0u64
+    while ci < children.len() {
+        push_i32_le_test(mut out, children[ci])
+        ci += 1u64
+    }
+    let hi: u64 = 0u64
+    while hi < children.len() {
+        push_i32_le_test(mut out, children[hi])
+        hi += 1u64
+    }
+    // customActionCount = 0
+    push_i32_le_test(mut out, 0)
+}
+
+test "Flutter 3.x wire updateSemantics decoder parses nodes, propagates parent identifiers, and merges incremental updates" {
+    provide { std.sys.MemFs() } {
+        let s = open_session("com.bloodsim.flutter.wire", 1700000000000000000u64)?
+        defer { close_session(move s) }
+        // IEEE-754 f32: 328.0 = 0x43A40000, 48.0 = 0x42400000, 20.0 = 0x41A00000
+        let pkt1: Vec<u8> = Vec.new()
+        // Parent Semantics(identifier: 'btn_increment') wrapping child button sem_id=6
+        append_flutter_wire_node(mut pkt1, 5, 0, 0, 0, -1, 0x43A40000, 0x42400000, [6])
+        // Child ElevatedButton: label='Increment', flags=0xC8 (isButton|hasEnabled|isEnabled), actions=1 (TAP)
+        append_flutter_wire_node(mut pkt1, 6, 0x000000C8, 1, -1, 1, 0x43A40000, 0x42400000, [])
+        // Counter Text node sem_id=9: label='Count: 0'
+        append_flutter_wire_node(mut pkt1, 9, 0, 0, -1, 2, 0x43A40000, 0x41A00000, [])
+
+        let n1 = session_apply_flutter_wire_semantics_packet(mut s, pkt1, ["btn_increment", "Increment", "Count: 0"])
+        assert n1 == 3u64
+        assert s.views.len() == 3u64
+        assert s.views[1].role == "button"
+        assert s.views[1].text == "Increment"
+        assert s.views[1].test_tag == "btn_increment"
+        assert s.views[1].clickable
+        assert s.views[1].right == 328 && s.views[1].bottom == 48
+        assert s.views[2].role == "text"
+        assert s.views[2].text == "Count: 0"
+        assert s.views[2].bottom == 20
+
+        // Incremental post-tap updateSemantics: only dirty node sem_id=9 ('Count: 1') is sent.
+        let pkt2: Vec<u8> = Vec.new()
+        append_flutter_wire_node(mut pkt2, 9, 0, 0, -1, 0, 0x43A40000, 0x41A00000, [])
+        let n2 = session_apply_flutter_wire_semantics_packet(mut s, pkt2, ["Count: 1"])
+        assert n2 == 1u64
+        // Sibling button survives and counter node updates in place.
+        assert s.views.len() == 3u64
+        assert s.views[1].text == "Increment" && s.views[1].test_tag == "btn_increment"
+        assert s.views[2].text == "Count: 1"
+    }
+}

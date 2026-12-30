@@ -785,11 +785,24 @@ fn load_apk_native_into_session(
                 let j_empty = ffi_external.shim_alloc_jni_string(reg.shim, "")
                 let _ = elf_abi.elf_registry_call_jni_8(
                     mut reg, "nativeRunBundleAndSnapshotFromLibrary", 1u64,
-                    shell_id, j_bundle.to_i64(), j_main.to_i64(), j_empty.to_i64(), 3i64, 0i64,
+                    shell_id, j_bundle.to_i64(), j_main.to_i64(), j_empty.to_i64(), 0i64, 0i64,
                 )
                 let _ = elf_abi.elf_registry_call_jni_8(mut reg, "nativeSurfaceCreated", 1u64, shell_id, 4i64, 0i64, 0i64, 0i64, 0i64)
                 let _ = elf_abi.elf_registry_call_jni_8(mut reg, "nativeSurfaceChanged", 1u64, shell_id, 360i64, 640i64, 0i64, 0i64, 0i64)
                 let vp_ok = elf_abi.elf_registry_call_flutter_viewport(mut reg, shell_id, 360i64, 640i64)
+                let j_lc_ch = ffi_external.shim_alloc_jni_string(reg.shim, "flutter/lifecycle")
+                let lc_msg = "AppLifecycleState.resumed"
+                let lc_bytes: Vec<u8> = Vec.with_capacity(lc_msg.len())
+                let lbi: u64 = 0u64
+                while lbi < lc_msg.len() {
+                    lc_bytes.push(lc_msg.byte(lbi))
+                    lbi += 1u64
+                }
+                let j_lc_buf = ffi_external.shim_alloc_jni_direct_buffer(reg.shim, lc_bytes)
+                let _ = elf_abi.elf_registry_call_jni_8(
+                    mut reg, "nativeDispatchPlatformMessage", 1u64,
+                    shell_id, j_lc_ch.to_i64(), j_lc_buf.to_i64(), lc_bytes.len().to_i64(), 0i64, 0i64,
+                )
                 let _ = elf_abi.elf_registry_call_jni_8(mut reg, "nativeScheduleFrame", 1u64, shell_id, 0i64, 0i64, 0i64, 0i64, 0i64)
                 let j_meths = ffi_external.shim_read_jni_methods(reg.shim)
                 let total_upcalls: u64 = 0u64
@@ -835,7 +848,9 @@ fn load_apk_native_into_session(
                             let sstrs = ffi_external.shim_read_jni_string_array(reg.shim, u.arg1)
                             sem_bytes += sbuf.len()
                             sem_strings += sstrs.len()
+                            let dec_n = aosp_bridge.session_apply_flutter_wire_semantics_packet(mut s, sbuf, sstrs)
                             if dump_jni {
+                                let _ = std.sys.Stdio.eprintln("  [flutter-sem-decoded] nodes=${dec_n} views=${s.views.len()} sem_ids=${s.flutter_semantics_ids.len()}")
                                 let si: u64 = 0u64
                                 while si < sstrs.len() {
                                     let _ = std.sys.Stdio.eprintln("    [sem-str ${si}] ${sstrs[si]}")
@@ -853,6 +868,91 @@ fn load_apk_native_into_session(
                     }
                     round += 1u64
                 }
+                let tap_target = find_flag_value("--tap-semantics")
+                let tap_sem_id: i32 = -1
+                if tap_target.len() > 0u64 {
+                    let tvi: u64 = 0u64
+                    while tvi < s.views.len() {
+                        let vn = s.views[tvi]
+                        if vn.source == "flutter" && (vn.text == tap_target || vn.test_tag == tap_target) {
+                            let fi: u64 = 0u64
+                            while fi < s.flutter_semantics_ids.len() {
+                                let (fnid, fsid) = s.flutter_semantics_ids[fi]
+                                if fnid == vn.node_id && vn.clickable {
+                                    tap_sem_id = fsid
+                                    break
+                                }
+                                fi += 1u64
+                            }
+                            if tap_sem_id >= 0 { break }
+                        }
+                        tvi += 1u64
+                    }
+                    if dump_jni {
+                        let _ = std.sys.Stdio.eprintln("[flutter-tap] target=${tap_target} resolved_sem_id=${tap_sem_id}")
+                    }
+                    if tap_sem_id >= 0 {
+                        let _ = elf_abi.elf_registry_call_jni_8(
+                            mut reg, "nativeDispatchSemanticsAction", 1u64,
+                            shell_id, tap_sem_id.to_i64(), 1i64, 0i64, 0i64, 0i64,
+                        )
+                        let _ = elf_abi.elf_registry_call_jni_8(mut reg, "nativeScheduleFrame", 1u64, shell_id, 0i64, 0i64, 0i64, 0i64, 0i64)
+                        let prev_sem = sem_updates
+                        let tr: u64 = 0u64
+                        while tr < 8u64 && sem_updates == prev_sem {
+                            let tp: u64 = 0u64
+                            while tp < 15u64 {
+                                let pr = ffi_external.shim_poll_alooper(reg.shim, 10)
+                                if pr == -2 { cb_hits += 1u64 }
+                                tp += 1u64
+                            }
+                            let ups2 = ffi_external.shim_drain_jni_upcalls(reg.shim)
+                            let u2i: u64 = 0u64
+                            while u2i < ups2.len() {
+                                let u2 = ups2[u2i]
+                                total_upcalls += 1u64
+                                let mn2 = "?"
+                                let m2j: u64 = 0u64
+                                while m2j < j_meths.len() {
+                                    let (mid, _mc, mn, _ms) = j_meths[m2j]
+                                    if mid == u2.method_id { mn2 = mn.clone(); break }
+                                    m2j += 1u64
+                                }
+                                if dump_jni {
+                                    let _ = std.sys.Stdio.eprintln("  [post-tap-upcall tr=${tr}] ${mn2} a0=${u2.arg0} a1=${u2.arg1}")
+                                }
+                                if mn2 == "asyncWaitForVsync" && u2.arg0 != 0u64 {
+                                    let vr = elf_abi.elf_registry_call_jni_8(
+                                        mut reg, "nativeOnVsync", 1u64,
+                                        0i64, 16666667i64, u2.arg0.to_i64(), 0i64, 0i64, 0i64,
+                                    )
+                                    if dump_jni {
+                                        let _ = std.sys.Stdio.eprintln("  [post-tap nativeOnVsync] dispatched cookie=${u2.arg0} fb_posts=${ffi_external.shim_sw_fb_posts(reg.shim)}")
+                                    }
+                                    let _ = vr
+                                    vsync_dispatched += 1u64
+                                } else if mn2 == "updateSemantics" {
+                                    sem_updates += 1u64
+                                    let sbuf2 = ffi_external.shim_read_jni_direct_buffer(reg.shim, u2.arg0)
+                                    let sstrs2 = ffi_external.shim_read_jni_string_array(reg.shim, u2.arg1)
+                                    sem_bytes += sbuf2.len()
+                                    sem_strings += sstrs2.len()
+                                    let _dec2 = aosp_bridge.session_apply_flutter_wire_semantics_packet(mut s, sbuf2, sstrs2)
+                                    if dump_jni {
+                                        let _ = std.sys.Stdio.eprintln("  [post-tap updateSemantics] strings=${sstrs2.len()} bytes=${sbuf2.len()}")
+                                        let si2: u64 = 0u64
+                                        while si2 < sstrs2.len() {
+                                            let _ = std.sys.Stdio.eprintln("    [post-tap sem-str ${si2}] ${sstrs2[si2]}")
+                                            si2 += 1u64
+                                        }
+                                    }
+                                }
+                                u2i += 1u64
+                            }
+                            tr += 1u64
+                        }
+                    }
+                }
                 if dump_jni {
                     let fb_posts = ffi_external.shim_sw_fb_posts(reg.shim)
                     let fb_nz = ffi_external.shim_sw_fb_nonzero_samples(reg.shim)
@@ -860,6 +960,20 @@ fn load_apk_native_into_session(
                 }
             }
             native_res = shell_id
+        }
+    }
+    if dump_jni {
+        let uli: u64 = 0u64
+        while uli < reg.libs.len() {
+            if reg.libs[uli].unresolved_symbols.len() > 0u64 {
+                let _ = std.sys.Stdio.eprintln("  [unresolved] ${reg.libs[uli].soname}: ${reg.libs[uli].unresolved_symbols.len()} symbols")
+                let usi: u64 = 0u64
+                while usi < reg.libs[uli].unresolved_symbols.len() {
+                    let _ = std.sys.Stdio.eprintln("    - ${reg.libs[uli].unresolved_symbols[usi]}")
+                    usi += 1u64
+                }
+            }
+            uli += 1u64
         }
     }
     let reg_nat_total: u64 = 0u64
