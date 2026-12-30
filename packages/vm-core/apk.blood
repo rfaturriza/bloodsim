@@ -16,6 +16,18 @@ pub struct ApkArchive {
     pub native_libs: Vec<str>,
 }
 
+// Raised ZIP bounds supporting large multi-ABI debug APKs (e.g. >100 MiB React Native
+// or game APKs whose uncompressed native libraries exceed pkg/zip's 128 MiB default).
+pub fn apk_zip_options() -> zip.Options {
+    zip.Options {
+        max_entries: 65_536u64,
+        max_archive_bytes: 512u64 * 1024u64 * 1024u64,
+        max_entry_bytes: 256u64 * 1024u64 * 1024u64,
+        max_inflated_bytes: 1024u64 * 1024u64 * 1024u64,
+        max_inflate_bytes: 256u64 * 1024u64 * 1024u64,
+    }
+}
+
 fn starts_with_str(s: str, prefix: str) -> bool {
     if s.len() < prefix.len() {
         return false
@@ -78,7 +90,7 @@ fn push_unique_str(mut list: Vec<str>, item: str) {
 }
 
 pub fn load_apk(bytes: [u8]) -> ApkArchive fails { ApkError } {
-    let opts = zip.Options {}
+    let opts = apk_zip_options()
     let archive = try {
         zip.Archive.from_bytes_with(bytes, opts)?
     } catch {
@@ -197,7 +209,7 @@ pub struct ApkRawEntry {
 }
 
 pub fn apk_extract_native_libs(bytes: [u8]) -> Vec<ApkRawEntry> fails { ApkError } {
-    let opts = zip.Options {}
+    let opts = apk_zip_options()
     let archive = try {
         zip.Archive.from_bytes_with(bytes, opts)?
     } catch {
@@ -222,7 +234,7 @@ pub fn apk_extract_native_libs(bytes: [u8]) -> Vec<ApkRawEntry> fails { ApkError
 }
 
 pub fn apk_read_asset(bytes: [u8], asset_path: str) -> Option<Vec<u8>> fails { ApkError } {
-    let opts = zip.Options {}
+    let opts = apk_zip_options()
     let archive = try {
         zip.Archive.from_bytes_with(bytes, opts)?
     } catch {
@@ -244,3 +256,27 @@ pub fn apk_read_asset(bytes: [u8], asset_path: str) -> Option<Vec<u8>> fails { A
     Option.None
 }
 
+pub fn apk_read_entries_by_prefix(bytes: [u8], prefix: str, suffix: str) -> Vec<ApkRawEntry> fails { ApkError } {
+    let opts = apk_zip_options()
+    let archive = try {
+        zip.Archive.from_bytes_with(bytes, opts)?
+    } catch {
+        e => fail ApkError.Zip(e)
+    }
+    let out: Vec<ApkRawEntry> = Vec.new()
+    let entries = archive.entries()
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let name = entries[i].path
+        if starts_with_str(name, prefix) && ends_with_str(name, suffix) {
+            let raw = try {
+                archive.bytes_at(i, opts)?
+            } catch {
+                e => fail ApkError.Zip(e)
+            }
+            out.push(ApkRawEntry { path: name.clone(), bytes: raw })
+        }
+        i += 1u64
+    }
+    out
+}

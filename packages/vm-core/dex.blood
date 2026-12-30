@@ -74,12 +74,20 @@ pub struct DexEncodedMethod {
     pub code: Option<DexCodeItem>,
 }
 
+@derive(Copy, Eq, Show)
+pub enum DexStaticValue {
+    Int(i64),
+    Str(u32),
+    Null,
+}
+
 pub struct DexClassDef {
     pub class_idx: u32,
     pub access_flags: u32,
     pub superclass_idx: u32,
     pub interfaces: Vec<u32>,
     pub static_fields: Vec<DexEncodedField>,
+    pub static_values: Vec<DexStaticValue>,
     pub instance_fields: Vec<DexEncodedField>,
     pub direct_methods: Vec<DexEncodedMethod>,
     pub virtual_methods: Vec<DexEncodedMethod>,
@@ -286,6 +294,98 @@ fn parse_code_item(b: [u8], code_off: u64) -> DexCodeItem fails { DexError } {
     }
 }
 
+fn parse_encoded_static_values(b: [u8], off: u64) -> Vec<DexStaticValue> {
+    let out: Vec<DexStaticValue> = Vec.new()
+    if off == 0u64 || off >= b.len() {
+        return out
+    }
+    let pos = off
+    let count = try {
+        read_uleb128(b, mut pos)?.to_u64()
+    } catch {
+        _ => return out,
+    }
+    let i: u64 = 0u64
+    while i < count && pos < b.len() {
+        let hdr = b[pos]
+        pos += 1u64
+        let vtype = hdr & 0x1Fu8
+        let varg = (hdr >> 5u8) & 0x07u8
+        let blen = varg.to_u64() + 1u64
+        if vtype == 0x1Eu8 { // VALUE_NULL
+            out.push(DexStaticValue.Null)
+        } else if vtype == 0x1Fu8 { // VALUE_BOOLEAN
+            out.push(DexStaticValue.Int(if varg != 0u8 { 1i64 } else { 0i64 }))
+        } else if vtype == 0x00u8 || vtype == 0x02u8 || vtype == 0x04u8 || vtype == 0x06u8 {
+            // Signed little-endian integers (BYTE, SHORT, INT, LONG)
+            if pos + blen > b.len() { break }
+            let raw: u64 = 0u64
+            let k: u64 = 0u64
+            while k < blen {
+                raw = raw | (b[pos + k].to_u64() << (k * 8u64))
+                k += 1u64
+            }
+            let sign_bit = 1u64 << (blen * 8u64 - 1u64)
+            let signed_val: u64 = if blen < 8u64 && (raw & sign_bit) != 0u64 {
+                raw | (0xFFFFFFFFFFFFFFFFu64 << (blen * 8u64))
+            } else {
+                raw
+            }
+            pos += blen
+            out.push(DexStaticValue.Int(signed_val.to_i64()))
+        } else if vtype == 0x03u8 { // VALUE_CHAR (unsigned)
+            if pos + blen > b.len() { break }
+            let raw: u64 = 0u64
+            let k: u64 = 0u64
+            while k < blen {
+                raw = raw | (b[pos + k].to_u64() << (k * 8u64))
+                k += 1u64
+            }
+            pos += blen
+            out.push(DexStaticValue.Int(raw.to_i64()))
+        } else if vtype == 0x10u8 { // VALUE_FLOAT (right-zero-extended 32-bit)
+            if pos + blen > b.len() { break }
+            let raw: u64 = 0u64
+            let k: u64 = 0u64
+            while k < blen {
+                raw = raw | (b[pos + k].to_u64() << ((4u64 - blen + k) * 8u64))
+                k += 1u64
+            }
+            pos += blen
+            out.push(DexStaticValue.Int(raw.to_i64()))
+        } else if vtype == 0x11u8 { // VALUE_DOUBLE (right-zero-extended 64-bit)
+            if pos + blen > b.len() { break }
+            let raw: u64 = 0u64
+            let k: u64 = 0u64
+            while k < blen {
+                raw = raw | (b[pos + k].to_u64() << ((8u64 - blen + k) * 8u64))
+                k += 1u64
+            }
+            pos += blen
+            out.push(DexStaticValue.Int(raw.to_i64()))
+        } else if vtype == 0x17u8 { // VALUE_STRING
+            if pos + blen > b.len() { break }
+            let sidx: u64 = 0u64
+            let k: u64 = 0u64
+            while k < blen {
+                sidx = sidx | (b[pos + k].to_u64() << (k * 8u64))
+                k += 1u64
+            }
+            pos += blen
+            out.push(DexStaticValue.Str(sidx.to_u32()))
+        } else if vtype == 0x18u8 || vtype == 0x19u8 || vtype == 0x1Au8 || vtype == 0x1Bu8 || vtype == 0x15u8 || vtype == 0x16u8 {
+            if pos + blen > b.len() { break }
+            pos += blen
+            out.push(DexStaticValue.Null)
+        } else {
+            // Nested VALUE_ARRAY / VALUE_ANNOTATION: stop safely
+            break
+        }
+        i += 1u64
+    }
+    out
+}
+
 pub fn parse_dex(b: [u8]) -> DexFile fails { DexError } {
     if b.len() < 112u64 {
         fail DexError.TooShort
@@ -464,12 +564,15 @@ pub fn parse_dex(b: [u8]) -> DexFile fails { DexError } {
             }
         }
 
+        let static_values_off = read_u32_le(b, coff + 28u64)?.to_u64()
+        let static_values = parse_encoded_static_values(b, static_values_off)
         classes.push(DexClassDef {
             class_idx: class_idx,
             access_flags: access_flags,
             superclass_idx: superclass_idx,
             interfaces: interfaces,
             static_fields: static_fields,
+            static_values: static_values,
             instance_fields: instance_fields,
             direct_methods: direct_methods,
             virtual_methods: virtual_methods,

@@ -245,7 +245,7 @@ fn open_controller_for_apk(path: str, cache_dir: str) -> mcp_adb.McpController n
         init_demo_compose_session(mut s)
         return mcp_adb.new_mcp_controller(move s, pkg_name, "demo", 42u64)?
     }
-    let raw = std.sys.Fs.read_regular_bounded(path, 256u64 * 1024u64 * 1024u64)?.into_vec()
+    let raw = std.sys.Fs.read_regular_bounded(path, 512u64 * 1024u64 * 1024u64)?.into_vec()
     let sha = aosp_bridge.sha256_hex(raw)
     let apk = vm_core.load_apk(raw)?
     let s = aosp_bridge.open_session(pkg_name, 1700000000000000000u64)?
@@ -253,8 +253,26 @@ fn open_controller_for_apk(path: str, cache_dir: str) -> mcp_adb.McpController n
         if cache_dir.len() > 0u64 {
             let _ = aosp_bridge.session_load_cached_framework(mut s, cache_dir)?
         }
+        let has_manifest = apk.manifest_bytes.len() > 0u64
         aosp_bridge.session_load_apk_with_assets(mut s, apk, raw)?
-        if vm_core.vm_find_class_id(s.vm, "LComposeShopApp;") is .Some(_) {
+        if has_manifest {
+            let (booted, act_name) = aosp_bridge.session_boot_launcher_activity(mut s)?
+            if !booted {
+                s.logs.push(aosp_bridge.LogEntry {
+                    level: "W",
+                    tag: "BloodSimBoot",
+                    message: "No runnable MAIN/LAUNCHER Activity class found in AndroidManifest.xml/DEX",
+                    uptime_ms: s.vm.scheduler.clock.uptime_ns / vm_core.NS_PER_MS,
+                })
+            } else if s.views.len() == 0u64 {
+                s.logs.push(aosp_bridge.LogEntry {
+                    level: "W",
+                    tag: "BloodSimBoot",
+                    message: "Launcher activity ${act_name} booted with 0 UI nodes (non-XML or unsupported UI runtime)",
+                    uptime_ms: s.vm.scheduler.clock.uptime_ns / vm_core.NS_PER_MS,
+                })
+            }
+        } else if vm_core.vm_find_class_id(s.vm, "LComposeShopApp;") is .Some(_) {
             let _ = aosp_bridge.session_invoke(mut s, "LComposeShopApp;", "boot", "V", [])?
         } else if vm_core.vm_find_class_id(s.vm, "LComposeUiTestSuite;") is .Some(_) {
             let _ = aosp_bridge.session_invoke(mut s, "LComposeUiTestSuite;", "boot", "V", [])?
@@ -272,11 +290,12 @@ fn open_controller_for_apk(path: str, cache_dir: str) -> mcp_adb.McpController n
             fail e
         }
     }
-    mcp_adb.new_mcp_controller(move s, pkg_name, sha, 42u64)?
+    let resolved_pkg = if s.package_name.len() > 0u64 { s.package_name.clone() } else { pkg_name }
+    mcp_adb.new_mcp_controller(move s, resolved_pkg, sha, 42u64)?
 }
 
 fn cmd_info(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, vm_core.ApkError, aosp_bridge.ArscError } {
-    let raw = std.sys.Fs.read_regular_bounded(path, 256u64 * 1024u64 * 1024u64)?.into_vec()
+    let raw = std.sys.Fs.read_regular_bounded(path, 512u64 * 1024u64 * 1024u64)?.into_vec()
     let apk_opt = try {
         Option.Some(vm_core.load_apk(raw)?)
     } catch {
@@ -358,7 +377,7 @@ fn cmd_exec_dex(dex_path: str, cls_name: str, m_name: str, shorty: str) -> u8 ne
 }
 
 fn cmd_run_apk(path: str, cls_name: str, m_name: str, shorty: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, vm_core.ApkError, vm_core.VmError, aosp_bridge.ArscError, bsqlite.Error } {
-    let raw = std.sys.Fs.read_regular_bounded(path, 256u64 * 1024u64 * 1024u64)?
+    let raw = std.sys.Fs.read_regular_bounded(path, 512u64 * 1024u64 * 1024u64)?
     let apk = vm_core.load_apk(raw.into_vec())?
     provide { std.sys.MemFs() } {
         let s = aosp_bridge.open_session(path, 1700000000000000000u64)?
@@ -433,7 +452,7 @@ fn cmd_setup() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.St
         } else {
             Option.None
         }
-        let raw = std.sys.Fs.read_regular_bounded(offline, 256u64 * 1024u64 * 1024u64)?
+        let raw = std.sys.Fs.read_regular_bounded(offline, 512u64 * 1024u64 * 1024u64)?
         let m = aosp_bridge.install_offline_bundle(raw.into_vec(), cache_dir, pk_opt)?
         let aot = aosp_bridge.aot_load_verified_cache(cache_dir)
         let aot_methods = match aot { .Some(h) => h.verified_methods, .None => 0u64 }
@@ -713,7 +732,7 @@ fn load_apk_native_into_session(
 }
 
 fn cmd_compat(path: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, vm_core.ApkError } {
-    let raw = std.sys.Fs.read_regular_bounded(path, 256u64 * 1024u64 * 1024u64)?.into_vec()
+    let raw = std.sys.Fs.read_regular_bounded(path, 512u64 * 1024u64 * 1024u64)?.into_vec()
     let rep = elf_abi.analyze_apk_compat(path, raw)?
     if has_flag("--json") {
         std.sys.Stdio.write_out("${elf_abi.compat_report_json(rep)}\n")?
@@ -726,7 +745,7 @@ fn cmd_compat(path: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } 
 }
 
 fn cmd_elf_verify(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, ffi_external.PosixExec, ffi_external.WinExec, ffi_external.DarwinJit, ffi_external.CApiDynLib } fails { std.sys.IoError, vm_core.ApkError, vm_core.DexError, vm_core.VmError, aosp_bridge.ArscError, aosp_bridge.SetupError, bsqlite.Error, elf_abi.ElfLoadError } {
-    let raw = std.sys.Fs.read_regular_bounded(path, 256u64 * 1024u64 * 1024u64)?.into_vec()
+    let raw = std.sys.Fs.read_regular_bounded(path, 512u64 * 1024u64 * 1024u64)?.into_vec()
     let apk = vm_core.load_apk(raw)?
     let s = aosp_bridge.open_session(path, 1700000000000000000u64)?
     defer { aosp_bridge.close_session(move s) }
@@ -855,11 +874,11 @@ fn cmd_test_parallel(path: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.S
     let apk_bytes: Vec<u8> = if is_demo {
         Vec.new()
     } else {
-        std.sys.Fs.read_regular_bounded(path, 256u64 * 1024u64 * 1024u64)?.into_vec()
+        std.sys.Fs.read_regular_bounded(path, 512u64 * 1024u64 * 1024u64)?.into_vec()
     }
     let test_apk_path = find_flag_value("--test-apk")
     let test_apk_bytes: Vec<u8> = if test_apk_path.len() > 0u64 {
-        std.sys.Fs.read_regular_bounded(test_apk_path, 256u64 * 1024u64 * 1024u64)?.into_vec()
+        std.sys.Fs.read_regular_bounded(test_apk_path, 512u64 * 1024u64 * 1024u64)?.into_vec()
     } else {
         Vec.new()
     }
@@ -903,8 +922,9 @@ fn cmd_test_parallel(path: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.S
             "{\"total\":${summary.total},\"passed\":${summary.passed},\"failed\":${summary.failed},\"workers\":${summary.workers},\"elapsed_us\":${summary.elapsed_us},\"tests_per_sec\":${summary.tests_per_sec},\"digest\":${summary.digest}}\n",
         )?
     } else {
+        let verdict = if summary.failed > 0u64 { "FAIL" } else { "PASS" }
         std.sys.Stdio.write_out(
-            "PASS test: passed=${summary.passed}/${summary.total} failed=${summary.failed} workers=${summary.workers} elapsed_us=${summary.elapsed_us} tests_per_sec=${summary.tests_per_sec} digest=${summary.digest}\n",
+            "${verdict} test: passed=${summary.passed}/${summary.total} failed=${summary.failed} workers=${summary.workers} elapsed_us=${summary.elapsed_us} tests_per_sec=${summary.tests_per_sec} digest=${summary.digest}\n",
         )?
     }
     if summary.failed > 0u64 { 1u8 } else { 0u8 }
@@ -1075,14 +1095,14 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random
         let max_conns = parse_u64_str(find_flag_value("--max-conns"), 0u64)
         let tapk_path = find_flag_value("--test-apk")
         let tapk_opt: Option<Vec<u8>> = if tapk_path.len() > 0u64 {
-            Option.Some(std.sys.Fs.read_regular_bounded(tapk_path, 256u64 * 1024u64 * 1024u64)?.into_vec())
+            Option.Some(std.sys.Fs.read_regular_bounded(tapk_path, 512u64 * 1024u64 * 1024u64)?.into_vec())
         } else {
             Option.None
         }
         let ctrl = open_controller_for_apk(path, cache_dir)?
         defer { mcp_adb.close_mcp_controller(move ctrl) }
         if path.len() > 0u64 && path != "--demo" {
-            let raw = std.sys.Fs.read_regular_bounded(path, 256u64 * 1024u64 * 1024u64)?.into_vec()
+            let raw = std.sys.Fs.read_regular_bounded(path, 512u64 * 1024u64 * 1024u64)?.into_vec()
             let _ = provide { std.Unsafe } {
                 provide { ffi_external.PosixExec } {
                     provide { ffi_external.WinExec } {
@@ -1108,7 +1128,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random
         } else {
             let has_apk = path.len() > 0u64 && path != "--demo"
             let raw_opt: Option<Vec<u8>> = if has_apk {
-                Option.Some(std.sys.Fs.read_regular_bounded(path, 256u64 * 1024u64 * 1024u64)?.into_vec())
+                Option.Some(std.sys.Fs.read_regular_bounded(path, 512u64 * 1024u64 * 1024u64)?.into_vec())
             } else {
                 Option.None
             }
@@ -1176,7 +1196,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random
             let ctrl = open_controller_for_apk(path, cache_dir)?
             defer { mcp_adb.close_mcp_controller(move ctrl) }
             if path.len() > 0u64 && path != "--demo" {
-                let raw = std.sys.Fs.read_regular_bounded(path, 256u64 * 1024u64 * 1024u64)?.into_vec()
+                let raw = std.sys.Fs.read_regular_bounded(path, 512u64 * 1024u64 * 1024u64)?.into_vec()
                 let _ = provide { std.Unsafe } {
                     provide { ffi_external.PosixExec } {
                         provide { ffi_external.WinExec } {
@@ -1213,7 +1233,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random
         let ctrl = open_controller_for_apk(path, cache_dir)?
         defer { mcp_adb.close_mcp_controller(move ctrl) }
         if path.len() > 0u64 && path != "--demo" {
-            let raw = std.sys.Fs.read_regular_bounded(path, 256u64 * 1024u64 * 1024u64)?.into_vec()
+            let raw = std.sys.Fs.read_regular_bounded(path, 512u64 * 1024u64 * 1024u64)?.into_vec()
             let _ = provide { std.Unsafe } {
                 provide { ffi_external.PosixExec } {
                     provide { ffi_external.WinExec } {

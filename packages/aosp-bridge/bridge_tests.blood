@@ -407,3 +407,20 @@ test "session_dispatch_swipe scrolls overflowing base views within bounds and ig
 }
 
 
+
+test "AXML java class descriptor and ARSC resource lookups" {
+    assert java_class_to_descriptor("com.example.MainActivity") == "Lcom/example/MainActivity;"
+    assert java_class_to_descriptor("") == ""
+    let tbl = ArscTable {
+        package_count: 1u32,
+        strings: ["res/layout/activity_main.xml", "Hello"],
+        packages: Vec.new(),
+        id_names: [(0x7f080001u32, "btn_increment")],
+        layout_paths: [(0x7f0b0001u32, "res/layout/activity_main.xml")],
+        string_values: [(0x7f0c0001u32, "Hello")],
+    }
+    assert arsc_find_id_name(tbl, 0x7f080001u32) == Option.Some("btn_increment")
+    assert arsc_find_layout_path(tbl, 0x7f0b0001u32) == Option.Some("res/layout/activity_main.xml")
+    assert arsc_find_string_value(tbl, 0x7f0c0001u32) == Option.Some("Hello")
+    assert arsc_find_id_name(tbl, 0x7f089999u32) == Option.None
+}

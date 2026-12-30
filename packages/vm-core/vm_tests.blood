@@ -416,3 +416,12 @@ test "Tier-2 native emitter supports 3 ABIs, deopts cleanly, and BSIMT201 roundt
     assert tier2_compile_code_item(unsupported, Tier2Arch.LinuxX64) is .DeoptUnsupported { opcode: _, pc: _ }
 }
 
+
+test "apk_zip_options supports large multi-ABI APKs" {
+    let opts = apk_zip_options()
+    assert opts.max_entries >= 65_536u64
+    assert opts.max_archive_bytes >= 512u64 * 1024u64 * 1024u64
+    assert opts.max_inflated_bytes >= 1024u64 * 1024u64 * 1024u64
+    assert opts.max_entry_bytes >= 256u64 * 1024u64 * 1024u64
+    assert opts.max_inflate_bytes >= 256u64 * 1024u64 * 1024u64
+}

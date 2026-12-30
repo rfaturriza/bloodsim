@@ -1,6 +1,7 @@
 // Pure-Blood Android binary resources.arsc & binary XML header parser.
 // Supports RES_TABLE_TYPE (0x0002), RES_STRING_POOL_TYPE (0x0001, UTF-8 & UTF-16LE),
-// and RES_XML_TYPE (0x0003) validation.
+// RES_TABLE_PACKAGE_TYPE (0x0200), RES_TABLE_TYPE_TYPE (0x0201) resource ID/layout/string
+// resolution, and RES_XML_TYPE (0x0003) validation.
 namespace aosp_bridge
 
 pub const RES_STRING_POOL_TYPE: u16 = 0x0001u16
@@ -29,6 +30,9 @@ pub struct ArscTable {
     pub package_count: u32,
     pub strings: Vec<str>,
     pub packages: Vec<ArscPackageSummary>,
+    pub id_names: Vec<(u32, str)>,
+    pub layout_paths: Vec<(u32, str)>,
+    pub string_values: Vec<(u32, str)>,
 }
 
 fn r_u16(b: [u8], off: u64) -> u16 fails { ArscError } {
@@ -83,6 +87,107 @@ fn push_utf8_bmp(mut buf: Vec<u8>, unit: u16) {
     }
 }
 
+pub fn parse_string_pool_chunk(b: [u8], pool_off: u64, limit: u64) -> (Vec<str>, u64) fails { ArscError } {
+    if pool_off + 28u64 > limit || limit > b.len() {
+        fail ArscError.BadBounds
+    }
+    let ctype = r_u16(b, pool_off)?
+    if ctype != RES_STRING_POOL_TYPE {
+        fail ArscError.BadChunkType
+    }
+    let phdr = r_u16(b, pool_off + 2u64)?.to_u64()
+    let psize = r_u32(b, pool_off + 4u64)?.to_u64()
+    if pool_off + psize > limit || phdr < 28u64 || psize < phdr {
+        fail ArscError.BadBounds
+    }
+    let str_count = r_u32(b, pool_off + 8u64)?.to_u64()
+    let flags = r_u32(b, pool_off + 16u64)?
+    let str_start = r_u32(b, pool_off + 20u64)?.to_u64()
+    let is_utf8 = (flags & STRING_POOL_UTF8_FLAG) != 0u32
+    if pool_off + phdr + str_count * 4u64 > pool_off + psize {
+        fail ArscError.BadBounds
+    }
+    let strings: Vec<str> = Vec.with_capacity(str_count)
+
+    let i: u64 = 0u64
+    while i < str_count {
+        let rel = r_u32(b, pool_off + phdr + i * 4u64)?.to_u64()
+        let pos = pool_off + str_start + rel
+        if pos > pool_off + psize {
+            fail ArscError.BadBounds
+        }
+        if is_utf8 {
+            let _u16_len = decode_len8(b, mut pos)?
+            let byte_len = decode_len8(b, mut pos)?
+            if pos + byte_len > pool_off + psize {
+                fail ArscError.BadBounds
+            }
+            let buf: Vec<u8> = Vec.with_capacity(byte_len)
+            let k: u64 = 0u64
+            while k < byte_len {
+                buf.push(b[pos + k])
+                k += 1u64
+            }
+            strings.push(std.text.from_utf8_lossy(buf))
+        } else {
+            let char_len = decode_len16(b, mut pos)?
+            if pos + char_len * 2u64 > pool_off + psize {
+                fail ArscError.BadBounds
+            }
+            let buf: Vec<u8> = Vec.with_capacity(char_len)
+            let k: u64 = 0u64
+            while k < char_len {
+                let unit = r_u16(b, pos + k * 2u64)?
+                push_utf8_bmp(mut buf, unit)
+                k += 1u64
+            }
+            strings.push(std.text.from_utf8_lossy(buf))
+        }
+        i += 1u64
+    }
+    (strings, psize)
+}
+
+fn push_res_entry_if_absent(mut list: Vec<(u32, str)>, res_id: u32, val: str) {
+    let i: u64 = 0u64
+    while i < list.len() {
+        let (k, _v) = list[i]
+        if k == res_id { return }
+        i += 1u64
+    }
+    list.push((res_id, val.clone()))
+}
+
+pub fn arsc_find_id_name(t: ArscTable, res_id: u32) -> Option<str> {
+    let i: u64 = 0u64
+    while i < t.id_names.len() {
+        let (k, v) = t.id_names[i]
+        if k == res_id { return Option.Some(v.clone()) }
+        i += 1u64
+    }
+    Option.None
+}
+
+pub fn arsc_find_layout_path(t: ArscTable, res_id: u32) -> Option<str> {
+    let i: u64 = 0u64
+    while i < t.layout_paths.len() {
+        let (k, v) = t.layout_paths[i]
+        if k == res_id { return Option.Some(v.clone()) }
+        i += 1u64
+    }
+    Option.None
+}
+
+pub fn arsc_find_string_value(t: ArscTable, res_id: u32) -> Option<str> {
+    let i: u64 = 0u64
+    while i < t.string_values.len() {
+        let (k, v) = t.string_values[i]
+        if k == res_id { return Option.Some(v.clone()) }
+        i += 1u64
+    }
+    Option.None
+}
+
 pub fn parse_arsc(b: [u8]) -> ArscTable fails { ArscError } {
     if b.len() < 12u64 {
         fail ArscError.TooShort
@@ -99,62 +204,17 @@ pub fn parse_arsc(b: [u8]) -> ArscTable fails { ArscError } {
     let package_count = r_u32(b, 8u64)?
     let strings: Vec<str> = Vec.new()
     let packages: Vec<ArscPackageSummary> = Vec.new()
+    let id_names: Vec<(u32, str)> = Vec.new()
+    let layout_paths: Vec<(u32, str)> = Vec.new()
+    let string_values: Vec<(u32, str)> = Vec.new()
     let next_off = hdr_size
 
     if hdr_size + 28u64 <= total_size {
         let pool_off = hdr_size
         let ctype = r_u16(b, pool_off)?
         if ctype == RES_STRING_POOL_TYPE {
-            let phdr = r_u16(b, pool_off + 2u64)?.to_u64()
-            let psize = r_u32(b, pool_off + 4u64)?.to_u64()
-            if pool_off + psize > total_size || phdr < 28u64 || psize < phdr {
-                fail ArscError.BadBounds
-            }
-            let str_count = r_u32(b, pool_off + 8u64)?.to_u64()
-            let flags = r_u32(b, pool_off + 16u64)?
-            let str_start = r_u32(b, pool_off + 20u64)?.to_u64()
-            let is_utf8 = (flags & STRING_POOL_UTF8_FLAG) != 0u32
-            if pool_off + phdr + str_count * 4u64 > pool_off + psize {
-                fail ArscError.BadBounds
-            }
-            strings = Vec.with_capacity(str_count)
-
-            let i: u64 = 0u64
-            while i < str_count {
-                let rel = r_u32(b, pool_off + phdr + i * 4u64)?.to_u64()
-                let pos = pool_off + str_start + rel
-                if pos > pool_off + psize {
-                    fail ArscError.BadBounds
-                }
-                if is_utf8 {
-                    let _u16_len = decode_len8(b, mut pos)?
-                    let byte_len = decode_len8(b, mut pos)?
-                    if pos + byte_len > pool_off + psize {
-                        fail ArscError.BadBounds
-                    }
-                    let buf: Vec<u8> = Vec.with_capacity(byte_len)
-                    let k: u64 = 0u64
-                    while k < byte_len {
-                        buf.push(b[pos + k])
-                        k += 1u64
-                    }
-                    strings.push(std.text.from_utf8_lossy(buf))
-                } else {
-                    let char_len = decode_len16(b, mut pos)?
-                    if pos + char_len * 2u64 > pool_off + psize {
-                        fail ArscError.BadBounds
-                    }
-                    let buf: Vec<u8> = Vec.with_capacity(char_len)
-                    let k: u64 = 0u64
-                    while k < char_len {
-                        let unit = r_u16(b, pos + k * 2u64)?
-                        push_utf8_bmp(mut buf, unit)
-                        k += 1u64
-                    }
-                    strings.push(std.text.from_utf8_lossy(buf))
-                }
-                i += 1u64
-            }
+            let (parsed_strs, psize) = parse_string_pool_chunk(b, pool_off, total_size)?
+            strings = parsed_strs
             next_off = pool_off + psize
         }
     }
@@ -177,18 +237,123 @@ pub fn parse_arsc(b: [u8]) -> ArscTable fails { ArscError } {
                 push_utf8_bmp(mut name_buf, unit)
                 u += 1u64
             }
+            let pkg_end = off + csize
+            let type_strings: Vec<str> = Vec.new()
+            let key_strings: Vec<str> = Vec.new()
+            if chdr >= 280u64 {
+                let type_str_off = r_u32(b, off + 268u64)?.to_u64()
+                let key_str_off = r_u32(b, off + 276u64)?.to_u64()
+                if type_str_off > 0u64 && off + type_str_off + 28u64 <= pkg_end {
+                    try {
+                        let (ts, _tsz) = parse_string_pool_chunk(b, off + type_str_off, pkg_end)?
+                        type_strings = ts
+                    } catch { _ => {} }
+                }
+                if key_str_off > 0u64 && off + key_str_off + 28u64 <= pkg_end {
+                    try {
+                        let (ks, _ksz) = parse_string_pool_chunk(b, off + key_str_off, pkg_end)?
+                        key_strings = ks
+                    } catch { _ => {} }
+                }
+            }
             let spec_cnt: u32 = 0u32
             let cfg_cnt: u32 = 0u32
             let inner = off + chdr
-            let pkg_end = off + csize
             while inner + 8u64 <= pkg_end {
                 let itype = r_u16(b, inner)?
+                let ihdr = r_u16(b, inner + 2u64)?.to_u64()
                 let isize = r_u32(b, inner + 4u64)?.to_u64()
                 if isize < 8u64 || inner + isize > pkg_end { break }
                 if itype == RES_TABLE_TYPE_SPEC_TYPE {
                     spec_cnt += 1u32
                 } else if itype == RES_TABLE_TYPE_TYPE {
                     cfg_cnt += 1u32
+                    if ihdr >= 20u64 && inner + ihdr <= inner + isize {
+                        let tid = b[inner + 8u64].to_u32()
+                        let tflags = b[inner + 9u64]
+                        let entry_cnt = r_u32(b, inner + 12u64)?.to_u64()
+                        let entries_start = r_u32(b, inner + 16u64)?.to_u64()
+                        let tname = if tid > 0u32 && (tid - 1u32).to_u64() < type_strings.len() {
+                            type_strings[(tid - 1u32).to_u64()].clone()
+                        } else {
+                            ""
+                        }
+                        if tname == "id" || tname == "layout" || tname == "string" {
+                            let is_sparse = (tflags & 0x01u8) != 0u8
+                            let is_off16 = (tflags & 0x02u8) != 0u8
+                            let chunk_end = inner + isize
+                            let ei: u64 = 0u64
+                            while ei < entry_cnt {
+                                let has_entry = false
+                                let entry_idx: u32 = ei.to_u32()
+                                let entry_off: u64 = 0u64
+                                if is_sparse {
+                                    let slot_pos = inner + ihdr + ei * 4u64
+                                    if slot_pos + 4u64 <= chunk_end {
+                                        entry_idx = r_u16(b, slot_pos)?.to_u32()
+                                        let o16 = r_u16(b, slot_pos + 2u64)?.to_u64()
+                                        if o16 != 0xFFFFu64 {
+                                            entry_off = o16 * 4u64
+                                            has_entry = true
+                                        }
+                                    }
+                                } else if is_off16 {
+                                    let slot_pos = inner + ihdr + ei * 2u64
+                                    if slot_pos + 2u64 <= chunk_end {
+                                        let o16 = r_u16(b, slot_pos)?.to_u64()
+                                        if o16 != 0xFFFFu64 {
+                                            entry_off = o16 * 4u64
+                                            has_entry = true
+                                        }
+                                    }
+                                } else {
+                                    let slot_pos = inner + ihdr + ei * 4u64
+                                    if slot_pos + 4u64 <= chunk_end {
+                                        let o32 = r_u32(b, slot_pos)?
+                                        if o32 != 0xFFFFFFFFu32 {
+                                            entry_off = o32.to_u64()
+                                            has_entry = true
+                                        }
+                                    }
+                                }
+                                if has_entry {
+                                    let epos = inner + entries_start + entry_off
+                                    if epos + 8u64 <= chunk_end {
+                                        let res_id = (pkg_id << 24u32) | (tid << 16u32) | entry_idx
+                                        let esize = r_u16(b, epos)?
+                                        let eflags = r_u16(b, epos + 2u64)?
+                                        let is_compact = (eflags & 0x0008u16) != 0u16
+                                        let key_idx: u64 = 0u64
+                                        let has_val = false
+                                        let data_type: u8 = 0u8
+                                        let data_val: u32 = 0u32
+                                        if is_compact {
+                                            key_idx = esize.to_u64()
+                                            data_type = (eflags >> 8u16).to_u8()
+                                            data_val = r_u32(b, epos + 4u64)?
+                                            has_val = true
+                                        } else {
+                                            key_idx = r_u32(b, epos + 4u64)?.to_u64()
+                                            let is_complex = (eflags & 0x0001u16) != 0u16
+                                            if !is_complex && epos + esize.to_u64() + 8u64 <= chunk_end {
+                                                data_type = b[epos + esize.to_u64() + 3u64]
+                                                data_val = r_u32(b, epos + esize.to_u64() + 4u64)?
+                                                has_val = true
+                                            }
+                                        }
+                                        if tname == "id" && key_idx < key_strings.len() {
+                                            push_res_entry_if_absent(mut id_names, res_id, key_strings[key_idx])
+                                        } else if tname == "layout" && has_val && data_type == 0x03u8 && data_val.to_u64() < strings.len() {
+                                            push_res_entry_if_absent(mut layout_paths, res_id, strings[data_val.to_u64()])
+                                        } else if tname == "string" && has_val && data_type == 0x03u8 && data_val.to_u64() < strings.len() {
+                                            push_res_entry_if_absent(mut string_values, res_id, strings[data_val.to_u64()])
+                                        }
+                                    }
+                                }
+                                ei += 1u64
+                            }
+                        }
+                    }
                 }
                 inner += isize
             }
@@ -202,7 +367,14 @@ pub fn parse_arsc(b: [u8]) -> ArscTable fails { ArscError } {
         off += csize
     }
 
-    ArscTable { package_count: package_count, strings: strings, packages: packages }
+    ArscTable {
+        package_count: package_count,
+        strings: strings,
+        packages: packages,
+        id_names: id_names,
+        layout_paths: layout_paths,
+        string_values: string_values,
+    }
 }
 
 pub fn is_valid_binary_xml(b: [u8]) -> bool {

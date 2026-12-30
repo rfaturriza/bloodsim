@@ -18,6 +18,7 @@ This register tracks the highest-impact technical, toolchain, ABI, and schedule 
 | **R-08** | Blood slow incremental full link (~9.5 s) degrades AI agent edit-run loops | Medium | Medium | **Medium** | Phase 0–2 |
 | **R-09** | `SemanticOnly` ↔ `LiveAttached` drift in bitmaps, shaders, or animations | Medium | Medium | **Medium** | Phase 2 |
 | **R-10** | Unaudited Blood crypto/`pkg/tls` or `std.Map` HashDoS in IPC/HAR parsing | Low-Med | Medium | **Medium** | Phase 1–3 |
+| **R-11** | Real-APK ELF `.init_array` `SIGSEGV` on unresolved C++/Bionic symbols & non-XML UI runtimes | High | High | **High** | Phase 4–5 |
 
 ---
 
@@ -82,3 +83,10 @@ This register tracks the highest-impact technical, toolchain, ABI, and schedule 
 - **Context:** `std.Map` uses deterministic unseeded hashing (`swar_mix`), and Blood's `std.crypto`/`pkg/tls` are explicitly unaudited pre-alpha.
 - **Trigger:** Untrusted JSON/ADB/APK inputs cause hash collisions or security checks depend on unaudited TLS verification.
 - **Mitigation:** Mandate `std.SecureMap` across `packages/mcp-adb`, APK/ZIP parsers, and HAR parsing; use OS/audited TLS roots or explicit user trust flags for live networking.
+
+### R-11: Real-APK Native `.init_array` `SIGSEGV` & Non-XML UI Runtimes
+- **Context:** Empirical 4-stack validation (Android XML, Jetpack Compose, Flutter 3.24.5, React Native 0.74.5) confirmed that real Android XML APKs now boot and execute E2E via AXML + `Activity`/`AppCompatActivity` bridging, whereas real React Native `x86_64` APKs with unresolved symbols across `libc++_shared.so` (38), `libfolly_runtime.so` (20), and `libhermes.so` (10) trigger a `SIGSEGV` during `elf-verify` `.init_array` execution, and real Compose/Flutter/RN UI runtimes still render `0` UI nodes until their framework runtimes are bridged.
+- **Trigger:** Running `bloodsim elf-verify` on a multi-library C++/RN APK containing unresolved GOT/PLT relocations, or launching a real Compose/Flutter/RN APK without framework UI bridging.
+- **Mitigation:**
+  - **Next PR (ELF Safety):** Enforce a fail-closed unresolved-relocation check in `packages/elf-abi/elf64_loader.blood` before jumping into `.init_array` or `JNI_OnLoad` (returning a structured `ElfLoadError` with unresolved symbol list instead of `SIGSEGV`), then expand `bionic_shim.blood` for the remaining C++/Bionic and 31 Flutter NDK/KHR symbols.
+  - **UI Runtimes:** Keep `bloodsim test` fail-closed on `0` UI nodes so unsupported frameworks never false-pass; incrementally bridge Compose `ComposeView`/`SemanticsNode`, Flutter NDK + `FlutterJNI`, and RN Hermes + `UIManager` in dedicated follow-up PRs.
