@@ -2,6 +2,26 @@
 
 All notable changes to `bloodsim` are documented in this file.
 
+## [Unreleased]
+
+### Added
+- **Real Android XML APK E2E Boot (`packages/aosp-bridge/axml.blood`, `arsc.blood`, `bridge.blood`, `packages/vm-core/dex.blood`, `interp.blood`):**
+  - Pure-Blood binary AXML parser (`RES_XML_TYPE 0x0003`) for `AndroidManifest.xml` (`MAIN`/`LAUNCHER` Activity discovery) and `res/layout/*.xml` widget inflation (`TextView`, `EditText`, `Button`, `CheckBox`, `Switch`, `AppCompat*`/`Material*` widgets).
+  - Extended `resources.arsc` parser (`RES_TABLE_TYPE_TYPE 0x0201`) to map `R.id.*`, `R.layout.*`, and `R.string.*` resource IDs, plus DEX `class_def_item.static_values_off` (`encoded_array`) initialization so `R$layout`/`R$id` static constants resolve cleanly.
+  - Bridged `android.app.Activity` / `androidx.appcompat.app.AppCompatActivity` lifecycle (`<init>`, `onCreate`, `setContentView`, `findViewById`, `getString`) and `View`/`TextView`/`EditText`/`Button` (`setText`, `getText`, `setOnClickListener`, `isChecked`/`setChecked`), wired directly into MCP `ui_tree`, `tap`, `type_text`, `screenshot`, and CoW `checkpoint_rewind`.
+  - Added ADR-0006 compliant `scripts/real-apk-e2e-verify.py` (compiles a real `android.app.Activity` + XML layout APK on the fly with `aapt2` + `javac` + `d8`).
+- **Large Multi-ABI APK Support (`packages/vm-core/apk.blood`, `packages/elf-abi/compat.blood`, `packages/cli/main.blood`):**
+  - Added `vm_core.apk_zip_options()` raising ZIP limits (`max_entries: 65_536`, `max_archive_bytes: 512 MiB`, `max_inflated_bytes: 1024 MiB`, `max_entry_bytes: 256 MiB`) so `>100 MiB` multi-ABI debug APKs (e.g. 124 MB 4-ABI React Native APKs) parse cleanly in `bloodsim info` and `bloodsim compat`.
+
+### Changed
+- **Real Manifest Boot Precedence & Fail-Closed `bloodsim test` (`packages/cli/main.blood`, `packages/mcp-adb/test_runner.blood`):**
+  - Real `AndroidManifest.xml` launcher Activity discovery is now the primary boot path; the 5 hardcoded synthetic fixture classes (`LComposeShopApp;`, etc.) run only as fallback when no `AndroidManifest.xml` is present, and real APKs booting with `0` UI nodes emit an explicit diagnostic log.
+  - `bloodsim test` now injects its synthetic `"Run"` button strictly in `--demo` mode; real APKs boot their real launcher Activity and fail closed (`FAIL test: passed=0/1 failed=1`, exit code `1`) if `0` UI nodes are produced.
+
+### Known Limitations (Tracked for Follow-Up)
+- **React Native `elf-verify` `SIGSEGV` (`libc++_shared.so` / `libfolly_runtime.so` / `libhermes.so`):** Running `bloodsim elf-verify` on a React Native `x86_64` APK with 30/43 native libraries having unresolved C++/Bionic symbols (`libc++_shared.so` 38, `libfolly_runtime.so` 20, `libhermes.so` 10) crashes with `SIGSEGV` during `.init_array` execution. **Resolution path:** (1) add a fail-closed unresolved-relocation gate before invoking `.init_array` / `JNI_OnLoad` in `packages/elf-abi/elf64_loader.blood`, and (2) expand `bionic_shim.blood` for the remaining C++/Bionic symbols.
+- **Real Jetpack Compose / Flutter / React Native UI Trees:** Real Compose APKs require full `ComposeView` / `LayoutNode` / `SemanticsNode` runtime bridging; real Flutter APKs require the 31 remaining NDK/KHR symbols in `libflutter.so`; real React Native APKs require Hermes JS runtime + `UIManager` bridging.
+
 ## [0.4.0-alpha.1] - 2026-12-29 (Experimental)
 
 > **Experimental Alpha Pre-Release** — Built in pure [`anomalyco/blood v0.0.26`](https://github.com/anomalyco/blood) (`ADR0005_ALL_OK=1`, zero local C/C++/asm source files or vendored binaries). APIs, CLI flags, and ABI shims are still evolving ahead of `v1.0`.

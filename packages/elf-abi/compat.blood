@@ -200,7 +200,7 @@ fn is_apk_native_lib_path(path: str) -> bool {
 }
 
 pub fn analyze_apk_compat(apk_path: str, apk_bytes: [u8]) -> CompatReport fails { vm_core.ApkError } {
-    let opts = zip.Options {}
+    let opts = vm_core.apk_zip_options()
     let archive = try {
         zip.Archive.from_bytes_with(apk_bytes, opts)?
     } catch {

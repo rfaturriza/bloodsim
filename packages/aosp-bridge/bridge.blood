@@ -52,6 +52,9 @@ pub struct SessionSnapshotMeta {
     pub flutter_active: bool,
     pub flutter_vm_service_port: u16,
     pub webview: WebViewState,
+    pub view_res_ids: Vec<(u32, u32)>,
+    pub view_obj_to_node: Vec<(u32, u32)>,
+    pub view_click_listeners: Vec<(u32, u32)>,
 }
 
 pub struct SimSession {
@@ -95,6 +98,11 @@ pub struct SimSession {
     pub flutter_vm_service_port: u16,
     pub gpu_backend: str,
     pub webview: WebViewState,
+    pub manifest_info: Option<ManifestInfo>,
+    pub apk_layouts: Vec<(str, Vec<u8>)>,
+    pub view_res_ids: Vec<(u32, u32)>,
+    pub view_obj_to_node: Vec<(u32, u32)>,
+    pub view_click_listeners: Vec<(u32, u32)>,
 }
 
 fn clone_view_node(v: ViewNode) -> ViewNode {
@@ -146,8 +154,19 @@ pub fn open_session(package_name: str, initial_wall_ns: u64) -> SimSession needs
         right: cfg.width_px.to_i32(),
         bottom: cfg.height_px.to_i32(),
     }]
+    let vm = vm_core.new_vm(initial_wall_ns)
+    vm_core.vm_register_builtin_super(mut vm, "Landroid/widget/TextView;", "Landroid/view/View;")
+    vm_core.vm_register_builtin_super(mut vm, "Landroid/widget/Button;", "Landroid/widget/TextView;")
+    vm_core.vm_register_builtin_super(mut vm, "Landroid/widget/EditText;", "Landroid/widget/TextView;")
+    vm_core.vm_register_builtin_super(mut vm, "Landroid/widget/CompoundButton;", "Landroid/widget/Button;")
+    vm_core.vm_register_builtin_super(mut vm, "Landroid/widget/CheckBox;", "Landroid/widget/CompoundButton;")
+    vm_core.vm_register_builtin_super(mut vm, "Landroid/widget/Switch;", "Landroid/widget/CompoundButton;")
+    vm_core.vm_register_builtin_super(mut vm, "Landroid/widget/RadioButton;", "Landroid/widget/CompoundButton;")
+    vm_core.vm_register_builtin_super(mut vm, "Landroid/widget/ToggleButton;", "Landroid/widget/CompoundButton;")
+    vm_core.vm_register_builtin_super(mut vm, "Landroid/widget/ImageView;", "Landroid/view/View;")
+    vm_core.vm_register_builtin_super(mut vm, "Landroid/widget/ImageButton;", "Landroid/widget/ImageView;")
     SimSession {
-        vm: vm_core.new_vm(initial_wall_ns),
+        vm: vm,
         db: db,
         sim_fs: new_sim_fs(),
         sim_net: new_sim_net(NetMode.Replay),
@@ -187,6 +206,11 @@ pub fn open_session(package_name: str, initial_wall_ns: u64) -> SimSession needs
         flutter_vm_service_port: 0u16,
         gpu_backend: "software",
         webview: new_webview_state(),
+        manifest_info: Option.None,
+        apk_layouts: Vec.new(),
+        view_res_ids: Vec.new(),
+        view_obj_to_node: Vec.new(),
+        view_click_listeners: Vec.new(),
     }
 }
 
@@ -198,6 +222,17 @@ pub fn session_load_apk(mut s: SimSession, apk: vm_core.ApkArchive) fails { Arsc
     vm_core.vm_load_apk(mut s.vm, apk, 1u8)
     if apk.arsc_bytes.len() > 0u64 {
         s.arsc = Option.Some(parse_arsc(apk.arsc_bytes)?)
+    }
+    if apk.manifest_bytes.len() > 0u64 && is_valid_binary_xml(apk.manifest_bytes) {
+        try {
+            let mi = parse_manifest_info(apk.manifest_bytes)?
+            if mi.package_name.len() > 0u64 {
+                s.package_name = mi.package_name.clone()
+            }
+            s.manifest_info = Option.Some(mi)
+        } catch {
+            _ => {},
+        }
     }
 }
 
@@ -212,6 +247,13 @@ pub fn session_load_apk_with_assets(
             s.rn_bundle_text = std.text.from_utf8_lossy(b)
         },
         .None => {},
+    }
+    let layouts = vm_core.apk_read_entries_by_prefix(raw_apk_bytes, "res/layout", ".xml")?
+    s.apk_layouts.clear()
+    let li: u64 = 0u64
+    while li < layouts.len() {
+        s.apk_layouts.push((layouts[li].path.clone(), layouts[li].bytes.clone()))
+        li += 1u64
     }
 }
 
@@ -372,6 +414,16 @@ pub fn session_node_bounds(s: SimSession, node_id: u32) -> (i32, i32, i32, i32, 
     (0, 0, 0, 0, "")
 }
 
+fn clone_u32_pairs(src: [(u32, u32)]) -> Vec<(u32, u32)> {
+    let out: Vec<(u32, u32)> = Vec.with_capacity(src.len())
+    let i: u64 = 0u64
+    while i < src.len() {
+        out.push(src[i])
+        i += 1u64
+    }
+    out
+}
+
 fn clone_kv_strs(src: [(u32, str)]) -> Vec<(u32, str)> {
     let out: Vec<(u32, str)> = Vec.with_capacity(src.len())
     let i: u64 = 0u64
@@ -454,6 +506,9 @@ pub fn session_checkpoint_create(mut s: SimSession, label: str) -> u32 needs { s
         flutter_active: s.flutter_active,
         flutter_vm_service_port: s.flutter_vm_service_port,
         webview: webview_clone(s.webview),
+        view_res_ids: clone_u32_pairs(s.view_res_ids),
+        view_obj_to_node: clone_u32_pairs(s.view_obj_to_node),
+        view_click_listeners: clone_u32_pairs(s.view_click_listeners),
     })
     cp_id
 }
@@ -492,6 +547,9 @@ pub fn session_checkpoint_rewind(mut s: SimSession, cp_id: u32) needs { std.sys.
             s.flutter_active = s.cp_meta[i].flutter_active
             s.flutter_vm_service_port = s.cp_meta[i].flutter_vm_service_port
             s.webview = webview_clone(s.cp_meta[i].webview)
+            s.view_res_ids = clone_u32_pairs(s.cp_meta[i].view_res_ids)
+            s.view_obj_to_node = clone_u32_pairs(s.cp_meta[i].view_obj_to_node)
+            s.view_click_listeners = clone_u32_pairs(s.cp_meta[i].view_click_listeners)
             while s.cp_meta.len() > i + 1u64 {
                 try { let _ = s.cp_meta.pop()? } catch { std.NotFound => {} }
             }
@@ -705,6 +763,9 @@ fn handle_native_call(
             }
             return vm_core.Val.Ref(vm_core.vm_get_or_alloc_class_obj(mut s.vm, cid))
         }
+        if method_name == "toString" && args.len() > 0u64 {
+            return vm_core.Val.Ref(vm_core.alloc_string(mut s.vm.heap, format_val_for_str(s, args[0])))
+        }
     }
 
     // ---------- java.lang.Class ----------
@@ -764,6 +825,30 @@ fn handle_native_call(
                 let en = if args.len() >= 3u64 { vm_core.val_as_int(args[2]).to_u64() } else { self_str.len() }
                 return vm_core.Val.Ref(vm_core.alloc_string(mut s.vm.heap, str_substr(self_str, st, en)))
             }
+            if method_name == "isEmpty" {
+                return vm_core.Val.Int(if self_str.len() == 0u64 { 1 } else { 0 })
+            }
+            if method_name == "toString" {
+                return args[0]
+            }
+            if method_name == "trim" {
+                let st: u64 = 0u64
+                while st < self_str.len() && self_str.byte(st) <= 32u8 { st += 1u64 }
+                let en = self_str.len()
+                while en > st && self_str.byte(en - 1u64) <= 32u8 { en -= 1u64 }
+                return vm_core.Val.Ref(vm_core.alloc_string(mut s.vm.heap, str_substr(self_str, st, en)))
+            }
+        }
+    }
+
+    // ---------- java.lang.CharSequence & android.text.Editable ----------
+    if (class_name == "Ljava/lang/CharSequence;" || class_name == "Landroid/text/Editable;") && args.len() > 0u64 {
+        let cs = format_val_for_str(s, args[0])
+        if method_name == "toString" {
+            return vm_core.Val.Ref(vm_core.alloc_string(mut s.vm.heap, cs))
+        }
+        if method_name == "length" {
+            return vm_core.Val.Int(cs.len().to_i32())
         }
     }
 
@@ -1399,6 +1484,149 @@ fn handle_native_call(
         }
     }
 
+    // ---------- android.app.Activity / AppCompatActivity XML Bridge ----------
+    if vm_core.vm_is_activity_class(s.vm, class_name) {
+        if method_name == "<init>" || method_name == "onCreate" || method_name == "finish" {
+            return vm_core.Val.Int(0)
+        }
+        if method_name == "setContentView" && args.len() >= 2u64 {
+            let layout_res_id = vm_core.val_as_int(args[1]).to_u32()
+            session_inflate_layout_res_id(mut s, layout_res_id)
+            return vm_core.Val.Int(0)
+        }
+        if method_name == "findViewById" && args.len() >= 2u64 {
+            let res_id = vm_core.val_as_int(args[1]).to_u32()
+            let vref = session_find_or_alloc_view_obj(mut s, res_id)
+            return vm_core.Val.Ref(vref)
+        }
+        if method_name == "getString" && args.len() >= 2u64 {
+            let res_id = vm_core.val_as_int(args[1]).to_u32()
+            let sv = match s.arsc {
+                .Some(tbl) => match arsc_find_string_value(tbl, res_id) {
+                    .Some(v) => v,
+                    .None => "",
+                },
+                .None => "",
+            }
+            return vm_core.Val.Ref(vm_core.alloc_string(mut s.vm.heap, sv))
+        }
+    }
+
+    // ---------- android.view.View / android.widget.* XML Bridge ----------
+    if is_android_widget_class(class_name) && args.len() > 0u64 {
+        let vref = vm_core.val_as_ref(args[0])
+        if method_name == "setText" && args.len() >= 2u64 {
+            match lookup_u32_pair(s.view_obj_to_node, vref) {
+                .Some(nid) => {
+                    let txt = match args[1] {
+                        .Int(rid) => match s.arsc {
+                            .Some(tbl) => match arsc_find_string_value(tbl, rid.to_u32()) {
+                                .Some(sv) => sv,
+                                .None => "${rid}",
+                            },
+                            .None => "${rid}",
+                        },
+                        _ => format_val_for_str(s, args[1]),
+                    }
+                    session_set_view_text(mut s, nid, txt)
+                },
+                .None => {},
+            }
+            return vm_core.Val.Int(0)
+        }
+        if method_name == "getText" {
+            let cur_txt = match lookup_u32_pair(s.view_obj_to_node, vref) {
+                .Some(nid) => session_get_view_text(s, nid),
+                .None => "",
+            }
+            return vm_core.Val.Ref(vm_core.alloc_string(mut s.vm.heap, cur_txt))
+        }
+        if method_name == "setOnClickListener" && args.len() >= 2u64 {
+            let lref = vm_core.val_as_ref(args[1])
+            match lookup_u32_pair(s.view_obj_to_node, vref) {
+                .Some(nid) => {
+                    set_u32_pair(mut s.view_click_listeners, nid, lref)
+                    let vi: u64 = 0u64
+                    while vi < s.views.len() {
+                        if s.views[vi].node_id == nid {
+                            s.views[vi].clickable = true
+                            break
+                        }
+                        vi += 1u64
+                    }
+                },
+                .None => {},
+            }
+            return vm_core.Val.Int(0)
+        }
+        if method_name == "isChecked" {
+            match lookup_u32_pair(s.view_obj_to_node, vref) {
+                .Some(nid) => {
+                    let vi: u64 = 0u64
+                    while vi < s.views.len() {
+                        if s.views[vi].node_id == nid {
+                            return vm_core.Val.Int(if s.views[vi].checked == 1 { 1 } else { 0 })
+                        }
+                        vi += 1u64
+                    }
+                },
+                .None => {},
+            }
+            return vm_core.Val.Int(0)
+        }
+        if method_name == "setChecked" && args.len() >= 2u64 {
+            let chk = if vm_core.val_as_int(args[1]) != 0 { 1 } else { 0 }
+            match lookup_u32_pair(s.view_obj_to_node, vref) {
+                .Some(nid) => {
+                    let vi: u64 = 0u64
+                    while vi < s.views.len() {
+                        if s.views[vi].node_id == nid {
+                            s.views[vi].checked = chk
+                            s.ui_revision += 1u64
+                            break
+                        }
+                        vi += 1u64
+                    }
+                },
+                .None => {},
+            }
+            return vm_core.Val.Int(0)
+        }
+        if method_name == "setEnabled" && args.len() >= 2u64 {
+            let en = vm_core.val_as_int(args[1]) != 0
+            match lookup_u32_pair(s.view_obj_to_node, vref) {
+                .Some(nid) => {
+                    let vi: u64 = 0u64
+                    while vi < s.views.len() {
+                        if s.views[vi].node_id == nid {
+                            s.views[vi].enabled = en
+                            s.ui_revision += 1u64
+                            break
+                        }
+                        vi += 1u64
+                    }
+                },
+                .None => {},
+            }
+            return vm_core.Val.Int(0)
+        }
+        if method_name == "isEnabled" {
+            match lookup_u32_pair(s.view_obj_to_node, vref) {
+                .Some(nid) => {
+                    let vi: u64 = 0u64
+                    while vi < s.views.len() {
+                        if s.views[vi].node_id == nid {
+                            return vm_core.Val.Int(if s.views[vi].enabled { 1 } else { 0 })
+                        }
+                        vi += 1u64
+                    }
+                },
+                .None => {},
+            }
+            return vm_core.Val.Int(1)
+        }
+    }
+
     // ---------- android.view.ViewHost ----------
     if class_name == "Landroid/view/ViewHost;" {
         if method_name == "clearNodes" {
@@ -1612,6 +1840,228 @@ fn handle_native_call(
     vm_core.Val.Int(0)
 }
 
+fn lookup_u32_pair(list: [(u32, u32)], key: u32) -> Option<u32> {
+    let i: u64 = 0u64
+    while i < list.len() {
+        let (k, v) = list[i]
+        if k == key { return Option.Some(v) }
+        i += 1u64
+    }
+    Option.None
+}
+
+fn lookup_u32_pair_by_val(list: [(u32, u32)], val: u32) -> Option<u32> {
+    let i: u64 = 0u64
+    while i < list.len() {
+        let (k, v) = list[i]
+        if v == val { return Option.Some(k) }
+        i += 1u64
+    }
+    Option.None
+}
+
+fn set_u32_pair(mut list: Vec<(u32, u32)>, key: u32, val: u32) {
+    let i: u64 = 0u64
+    while i < list.len() {
+        let (k, _v) = list[i]
+        if k == key {
+            list[i] = (key, val)
+            return
+        }
+        i += 1u64
+    }
+    list.push((key, val))
+}
+
+fn is_android_widget_class(cn: str) -> bool {
+    cn == "Landroid/view/View;"
+        || cn == "Landroid/widget/TextView;"
+        || cn == "Landroid/widget/EditText;"
+        || cn == "Landroid/widget/Button;"
+        || cn == "Landroid/widget/CheckBox;"
+        || cn == "Landroid/widget/CompoundButton;"
+        || cn == "Landroid/widget/Switch;"
+        || cn == "Landroid/widget/RadioButton;"
+        || cn == "Landroid/widget/ToggleButton;"
+        || cn == "Landroid/widget/ImageView;"
+        || cn == "Landroid/widget/ImageButton;"
+        || cn == "Landroidx/appcompat/widget/AppCompatButton;"
+        || cn == "Landroidx/appcompat/widget/AppCompatTextView;"
+        || cn == "Landroidx/appcompat/widget/AppCompatEditText;"
+        || cn == "Landroidx/appcompat/widget/AppCompatCheckBox;"
+        || cn == "Landroidx/appcompat/widget/SwitchCompat;"
+}
+
+fn session_get_view_text(s: SimSession, node_id: u32) -> str {
+    let i: u64 = 0u64
+    while i < s.views.len() {
+        if s.views[i].node_id == node_id {
+            return s.views[i].text.clone()
+        }
+        i += 1u64
+    }
+    ""
+}
+
+fn session_find_or_alloc_view_obj(mut s: SimSession, res_id: u32) -> u32 {
+    match lookup_u32_pair(s.view_res_ids, res_id) {
+        .Some(nid) => {
+            match lookup_u32_pair_by_val(s.view_obj_to_node, nid) {
+                .Some(existing) => existing,
+                .None => {
+                    let role = "text"
+                    let vi: u64 = 0u64
+                    while vi < s.views.len() {
+                        if s.views[vi].node_id == nid {
+                            role = s.views[vi].role.clone()
+                            break
+                        }
+                        vi += 1u64
+                    }
+                    let cls_desc = if role == "input" {
+                        "Landroid/widget/EditText;"
+                    } else if role == "button" {
+                        "Landroid/widget/Button;"
+                    } else if role == "checkbox" {
+                        "Landroid/widget/CheckBox;"
+                    } else if role == "text" {
+                        "Landroid/widget/TextView;"
+                    } else {
+                        "Landroid/view/View;"
+                    }
+                    let cid = vm_core.vm_ensure_class_id(mut s.vm, cls_desc, 0u8)
+                    let oref = vm_core.alloc_object(mut s.vm.heap, cid, 0u64)
+                    set_u32_pair(mut s.view_obj_to_node, oref, nid)
+                    oref
+                },
+            }
+        },
+        .None => vm_core.NULL_REF,
+    }
+}
+
+pub fn session_inflate_layout_res_id(mut s: SimSession, layout_res_id: u32) {
+    let layout_path = match s.arsc {
+        .Some(tbl) => match arsc_find_layout_path(tbl, layout_res_id) {
+            .Some(p) => p,
+            .None => "",
+        },
+        .None => "",
+    }
+    if layout_path.len() == 0u64 {
+        return
+    }
+    let found_idx: Option<u64> = Option.None
+    let li: u64 = 0u64
+    while li < s.apk_layouts.len() {
+        let (p, _b) = s.apk_layouts[li]
+        if p == layout_path {
+            found_idx = Option.Some(li)
+            break
+        }
+        li += 1u64
+    }
+    match found_idx {
+        .Some(idx) => {
+            let (_p, raw_xml) = s.apk_layouts[idx]
+            try {
+                let widgets = parse_layout_xml(raw_xml, s.arsc)?
+                let kept: Vec<ViewNode> = Vec.new()
+                let vi: u64 = 0u64
+                while vi < s.views.len() {
+                    if s.views[vi].source != "view" {
+                        kept.push(clone_view_node(s.views[vi]))
+                    }
+                    vi += 1u64
+                }
+                s.views = kept
+                s.view_res_ids.clear()
+                s.view_obj_to_node.clear()
+                s.view_click_listeners.clear()
+                let wid = top_window_id(s.windows)
+                let wi: u64 = 0u64
+                while wi < widgets.len() {
+                    let w = widgets[wi]
+                    let nid = s.next_node_id
+                    s.next_node_id += 1u32
+                    let top = 64 + wi.to_i32() * 56
+                    s.views.push(ViewNode {
+                        node_id: nid,
+                        window_id: wid,
+                        source: "view",
+                        role: w.role.clone(),
+                        text: w.text.clone(),
+                        content_desc: w.content_desc.clone(),
+                        test_tag: w.id_name.clone(),
+                        left: 16,
+                        top: top,
+                        right: 344,
+                        bottom: top + 44,
+                        enabled: true,
+                        clickable: w.clickable,
+                        focused: false,
+                        checked: w.checked,
+                    })
+                    if w.res_id != 0u32 {
+                        set_u32_pair(mut s.view_res_ids, w.res_id, nid)
+                    }
+                    wi += 1u64
+                }
+                s.ui_revision += 1u64
+                session_sync_display_list(mut s, Option.None)
+            } catch {
+                _ => {},
+            }
+        },
+        .None => {},
+    }
+}
+
+pub fn session_boot_launcher_activity(mut s: SimSession) -> (bool, str) needs { std.sys.Fs } fails { vm_core.VmError, bsqlite.Error } {
+    let target_desc = ""
+    let target_name = ""
+    match s.manifest_info {
+        .Some(mi) => {
+            if mi.launcher_descriptor.len() > 0u64 {
+                target_desc = mi.launcher_descriptor.clone()
+                target_name = mi.launcher_activity.clone()
+            } else if mi.first_descriptor.len() > 0u64 {
+                target_desc = mi.first_descriptor.clone()
+                target_name = mi.first_activity.clone()
+            }
+        },
+        .None => {},
+    }
+    if target_desc.len() == 0u64 {
+        return (false, "")
+    }
+    if vm_core.vm_find_class_id(s.vm, target_desc) is .None {
+        return (false, "")
+    }
+    s.activities = [ActivityRecord {
+        name: target_name.clone(),
+        state: "RESUMED",
+        window_id: 1u32,
+    }]
+    let act_ref = vm_core.vm_alloc_class_instance(mut s.vm, target_desc)?
+    try {
+        let _ = session_invoke(mut s, target_desc, "<init>", "V", [vm_core.Val.Ref(act_ref)])?
+    } catch {
+        vm_core.VmError.MethodNotFound(_) => {},
+        vm_core.VmError.ClassNotFound(_) => {},
+        e => fail e,
+    }
+    try {
+        let _ = session_invoke(mut s, target_desc, "onCreate", "VL", [vm_core.Val.Ref(act_ref), vm_core.Val.Ref(vm_core.NULL_REF)])?
+    } catch {
+        vm_core.VmError.MethodNotFound(_) => {},
+        vm_core.VmError.ClassNotFound(_) => {},
+        e => fail e,
+    }
+    session_sync_display_list(mut s, Option.None)
+    (true, target_name)
+}
+
 pub fn session_invoke(
     mut s: SimSession,
     class_name: str,
@@ -1700,6 +2150,38 @@ pub fn session_dispatch_tap(
         level: "I", tag: "InputRouter", message: "tap n_${target_id} (${tag})",
         uptime_ms: s.vm.scheduler.clock.uptime_ns / vm_core.NS_PER_MS,
     })
+    match lookup_u32_pair(s.view_click_listeners, target_id) {
+        .Some(lref) => {
+            if lref != vm_core.NULL_REF {
+                let lcid = vm_core.obj_class_id(s.vm.heap, lref).to_u64()
+                if lcid < s.vm.classes.len() {
+                    let lcls = s.vm.classes[lcid].name.clone()
+                    let vobj = match lookup_u32_pair_by_val(s.view_obj_to_node, target_id) {
+                        .Some(vr) => vr,
+                        .None => vm_core.NULL_REF,
+                    }
+                    try {
+                        let _ = session_invoke(mut s, lcls, "onClick", "VL", [vm_core.Val.Ref(lref), vm_core.Val.Ref(vobj)])?
+                    } catch {
+                        vm_core.VmError.MethodNotFound(_) => {},
+                        vm_core.VmError.ClassNotFound(_) => {},
+                        e => fail e,
+                    }
+                }
+            }
+        },
+        .None => {
+            // Toggle checkbox state when tapped directly without custom OnClickListener
+            let ci: u64 = 0u64
+            while ci < s.views.len() {
+                if s.views[ci].node_id == target_id && s.views[ci].role == "checkbox" {
+                    s.views[ci].checked = if s.views[ci].checked == 1 { 0 } else { 1 }
+                    break
+                }
+                ci += 1u64
+            }
+        },
+    }
     if s.last_event_cb_class.len() > 0u64 && tag.len() > 0u64 {
         let cb_cls = s.last_event_cb_class.clone()
         let tag_ref = vm_core.alloc_string(mut s.vm.heap, tag)

@@ -121,3 +121,44 @@ test "Phase 3 ADB framing, forward parsing, and PoolTasks parallel test runner" 
     }
 }
 
+
+test "parallel test runner fails closed on real APK with zero UI nodes" {
+    let db = vm_core.new_dex_builder()
+    let cid = vm_core.db_add_type(mut db, "LEmptyRealApp;")
+    let scid = vm_core.db_add_type(mut db, "Ljava/lang/Object;")
+    let mid = vm_core.db_add_method(mut db, "LEmptyRealApp;", "V", "noop")
+    db.classes.push(vm_core.BuildClass {
+        class_idx: cid,
+        access_flags: 0x0001u32,
+        superclass_idx: scid,
+        interfaces: [],
+        static_fields: [],
+        instance_fields: [],
+        direct_methods: [vm_core.BuildEncodedMethod {
+            method_idx: mid,
+            access_flags: 0x0009u32,
+            registers_size: 1u16,
+            ins_size: 0u16,
+            outs_size: 0u16,
+            insns: [0x000Eu16],
+            try_start: 0u32,
+            try_count: 0u16,
+            catch_all_addr: Option.None,
+        }],
+        virtual_methods: [],
+    })
+    let dex = vm_core.db_build(db)
+    let arch = zip.Archive.new()
+    try {
+        arch.put("classes.dex", dex, zip.Method.Stored)?
+        let apk_bytes = arch.to_bytes()
+        provide { std.tasks.PoolTasks } {
+            let summary = run_parallel_tests(apk_bytes, [], [], 1u64, 1u64, "")
+            assert summary.total == 1u64
+            assert summary.passed == 0u64
+            assert summary.failed == 1u64
+        }
+    } catch {
+        _ => assert false,
+    }
+}

@@ -1,0 +1,422 @@
+// Pure-Blood Android binary XML (AXML / RES_XML_TYPE 0x0003) parser for
+// AndroidManifest.xml (package & MAIN/LAUNCHER Activity discovery) and
+// res/layout/*.xml widget inflation (TextView, EditText, Button, CheckBox, etc.).
+namespace aosp_bridge
+
+pub const RES_XML_START_NAMESPACE_TYPE: u16 = 0x0100u16
+pub const RES_XML_END_NAMESPACE_TYPE: u16 = 0x0101u16
+pub const RES_XML_START_ELEMENT_TYPE: u16 = 0x0102u16
+pub const RES_XML_END_ELEMENT_TYPE: u16 = 0x0103u16
+pub const RES_XML_RESOURCE_MAP_TYPE: u16 = 0x0180u16
+
+// Standard Android framework attribute resource IDs
+pub const ATTR_ANDROID_NAME: u32 = 0x01010003u32
+pub const ATTR_ANDROID_ID: u32 = 0x010100d0u32
+pub const ATTR_ANDROID_CLICKABLE: u32 = 0x010100e5u32
+pub const ATTR_ANDROID_CHECKED: u32 = 0x01010106u32
+pub const ATTR_ANDROID_TEXT: u32 = 0x0101014fu32
+pub const ATTR_ANDROID_HINT: u32 = 0x01010150u32
+pub const ATTR_ANDROID_CONTENT_DESC: u32 = 0x01010273u32
+
+// Res_value data types
+pub const TYPE_REFERENCE: u8 = 0x01u8
+pub const TYPE_STRING: u8 = 0x03u8
+pub const TYPE_INT_BOOLEAN: u8 = 0x12u8
+
+pub struct ManifestInfo {
+    pub package_name: str,
+    pub launcher_activity: str,
+    pub launcher_descriptor: str,
+    pub first_activity: str,
+    pub first_descriptor: str,
+}
+
+pub struct InflatedWidget {
+    pub res_id: u32,
+    pub id_name: str,
+    pub widget_class: str,
+    pub role: str,
+    pub text: str,
+    pub hint: str,
+    pub content_desc: str,
+    pub clickable: bool,
+    pub checked: i32, // -1 null, 0 false, 1 true
+}
+
+fn axml_str_at(pool: [str], idx: i32) -> str {
+    if idx < 0 { return "" }
+    let u = idx.to_u64()
+    if u < pool.len() { pool[u].clone() } else { "" }
+}
+
+fn axml_res_id_at(rmap: [u32], idx: i32) -> u32 {
+    if idx < 0 { return 0u32 }
+    let u = idx.to_u64()
+    if u < rmap.len() { rmap[u] } else { 0u32 }
+}
+
+fn axml_resolve_activity_name(pkg: str, raw_name: str) -> str {
+    if raw_name.len() == 0u64 { return "" }
+    if raw_name.byte(0u64) == 46u8 { // '.'
+        return "${pkg}${raw_name}"
+    }
+    // Check if raw_name already contains '.'
+    let has_dot = false
+    let i: u64 = 0u64
+    while i < raw_name.len() {
+        if raw_name.byte(i) == 46u8 {
+            has_dot = true
+            break
+        }
+        i += 1u64
+    }
+    if has_dot || pkg.len() == 0u64 {
+        raw_name.clone()
+    } else {
+        "${pkg}.${raw_name}"
+    }
+}
+
+pub fn java_class_to_descriptor(full_name: str) -> str {
+    if full_name.len() == 0u64 { return "" }
+    let out = std.bytes.Bytes.new()
+    out.push_byte(76u8) // 'L'
+    let i: u64 = 0u64
+    while i < full_name.len() {
+        let ch = full_name.byte(i)
+        if ch == 46u8 { // '.'
+            out.push_byte(47u8) // '/'
+        } else {
+            out.push_byte(ch)
+        }
+        i += 1u64
+    }
+    out.push_byte(59u8) // ';'
+    out.into_str_lossy()
+}
+
+pub fn parse_manifest_info(b: [u8]) -> ManifestInfo fails { ArscError } {
+    if b.len() < 8u64 {
+        fail ArscError.TooShort
+    }
+    let root_type = r_u16(b, 0u64)?
+    if root_type != RES_XML_TYPE {
+        fail ArscError.BadChunkType
+    }
+    let root_hdr = r_u16(b, 2u64)?.to_u64()
+    let total_size = r_u32(b, 4u64)?.to_u64()
+    if root_hdr < 8u64 || total_size > b.len() || root_hdr > total_size {
+        fail ArscError.BadBounds
+    }
+
+    let strings: Vec<str> = Vec.new()
+    let res_map: Vec<u32> = Vec.new()
+
+    let pkg_name = ""
+    let launcher_act = ""
+    let first_act = ""
+
+    let in_activity = false
+    let cur_activity_name = ""
+    let in_intent_filter = false
+    let filter_has_main = false
+    let filter_has_launcher = false
+
+    let off = root_hdr
+    while off + 8u64 <= total_size {
+        let ctype = r_u16(b, off)?
+        let chdr = r_u16(b, off + 2u64)?.to_u64()
+        let csize = r_u32(b, off + 4u64)?.to_u64()
+        if csize < 8u64 || off + csize > total_size || chdr > csize {
+            break
+        }
+        if ctype == RES_STRING_POOL_TYPE {
+            let (s_pool, _psz) = parse_string_pool_chunk(b, off, off + csize)?
+            strings = s_pool
+        } else if ctype == RES_XML_RESOURCE_MAP_TYPE {
+            let pos = off + chdr
+            let end = off + csize
+            while pos + 4u64 <= end {
+                res_map.push(r_u32(b, pos)?)
+                pos += 4u64
+            }
+        } else if ctype == RES_XML_START_ELEMENT_TYPE && chdr >= 16u64 && off + chdr + 20u64 <= off + csize {
+            let name_idx = r_u32(b, off + chdr + 4u64)?.to_i32()
+            let attr_start = r_u16(b, off + chdr + 8u64)?.to_u64()
+            let attr_size = r_u16(b, off + chdr + 10u64)?.to_u64()
+            let attr_count = r_u16(b, off + chdr + 12u64)?.to_u64()
+            let tag = axml_str_at(strings, name_idx)
+
+            let attr_name_val = ""
+            let attr_pkg_val = ""
+            let ai: u64 = 0u64
+            while ai < attr_count && attr_size >= 20u64 {
+                let apos = off + chdr + attr_start + ai * attr_size
+                if apos + 20u64 > off + csize { break }
+                let aname_idx = r_u32(b, apos + 4u64)?.to_i32()
+                let araw_idx = r_u32(b, apos + 8u64)?.to_i32()
+                let dtype = b[apos + 15u64]
+                let dval = r_u32(b, apos + 16u64)?
+                let aname = axml_str_at(strings, aname_idx)
+                let ares_id = axml_res_id_at(res_map, aname_idx)
+                let sval = if dtype == TYPE_STRING && dval.to_u64() < strings.len() {
+                    strings[dval.to_u64()].clone()
+                } else {
+                    axml_str_at(strings, araw_idx)
+                }
+                if aname == "package" {
+                    attr_pkg_val = sval
+                } else if ares_id == ATTR_ANDROID_NAME || aname == "name" {
+                    attr_name_val = sval
+                }
+                ai += 1u64
+            }
+
+            if tag == "manifest" && attr_pkg_val.len() > 0u64 {
+                pkg_name = attr_pkg_val
+            } else if tag == "activity" || tag == "activity-alias" {
+                in_activity = true
+                cur_activity_name = axml_resolve_activity_name(pkg_name, attr_name_val)
+                if first_act.len() == 0u64 && cur_activity_name.len() > 0u64 {
+                    first_act = cur_activity_name.clone()
+                }
+            } else if tag == "intent-filter" && in_activity {
+                in_intent_filter = true
+                filter_has_main = false
+                filter_has_launcher = false
+            } else if tag == "action" && in_intent_filter {
+                if attr_name_val == "android.intent.action.MAIN" {
+                    filter_has_main = true
+                }
+            } else if tag == "category" && in_intent_filter {
+                if attr_name_val == "android.intent.category.LAUNCHER" {
+                    filter_has_launcher = true
+                }
+            }
+        } else if ctype == RES_XML_END_ELEMENT_TYPE && chdr >= 16u64 && off + chdr + 8u64 <= off + csize {
+            let name_idx = r_u32(b, off + chdr + 4u64)?.to_i32()
+            let tag = axml_str_at(strings, name_idx)
+            if tag == "intent-filter" && in_intent_filter {
+                if filter_has_main && filter_has_launcher && launcher_act.len() == 0u64 && cur_activity_name.len() > 0u64 {
+                    launcher_act = cur_activity_name.clone()
+                }
+                in_intent_filter = false
+                filter_has_main = false
+                filter_has_launcher = false
+            } else if tag == "activity" || tag == "activity-alias" {
+                in_activity = false
+                cur_activity_name = ""
+            }
+        }
+        off += csize
+    }
+
+    ManifestInfo {
+        package_name: pkg_name,
+        launcher_activity: launcher_act.clone(),
+        launcher_descriptor: java_class_to_descriptor(launcher_act),
+        first_activity: first_act.clone(),
+        first_descriptor: java_class_to_descriptor(first_act),
+    }
+}
+
+fn simple_widget_name(tag: str) -> str {
+    let last_dot: u64 = 0u64
+    let found = false
+    let i: u64 = 0u64
+    while i < tag.len() {
+        if tag.byte(i) == 46u8 {
+            last_dot = i + 1u64
+            found = true
+        }
+        i += 1u64
+    }
+    if !found { return tag.clone() }
+    let out: Vec<u8> = Vec.with_capacity(tag.len() - last_dot)
+    let k = last_dot
+    while k < tag.len() {
+        out.push(tag.byte(k))
+        k += 1u64
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+fn classify_widget_role(simple_name: str) -> (bool, str, bool, i32) {
+    // Returns (is_leaf_widget, role, default_clickable, default_checked)
+    if simple_name == "Button"
+        || simple_name == "AppCompatButton"
+        || simple_name == "MaterialButton"
+        || simple_name == "ImageButton"
+        || simple_name == "FloatingActionButton"
+    {
+        return (true, "button", true, -1)
+    }
+    if simple_name == "EditText"
+        || simple_name == "AppCompatEditText"
+        || simple_name == "TextInputEditText"
+        || simple_name == "AutoCompleteTextView"
+    {
+        return (true, "input", true, -1)
+    }
+    if simple_name == "CheckBox"
+        || simple_name == "AppCompatCheckBox"
+        || simple_name == "MaterialCheckBox"
+        || simple_name == "Switch"
+        || simple_name == "SwitchCompat"
+        || simple_name == "MaterialSwitch"
+        || simple_name == "RadioButton"
+        || simple_name == "ToggleButton"
+    {
+        return (true, "checkbox", true, 0)
+    }
+    if simple_name == "TextView"
+        || simple_name == "AppCompatTextView"
+        || simple_name == "MaterialTextView"
+    {
+        return (true, "text", false, -1)
+    }
+    (false, "", false, -1)
+}
+
+pub fn parse_layout_xml(b: [u8], arsc: Option<ArscTable>) -> Vec<InflatedWidget> fails { ArscError } {
+    if b.len() < 8u64 {
+        fail ArscError.TooShort
+    }
+    let root_type = r_u16(b, 0u64)?
+    if root_type != RES_XML_TYPE {
+        fail ArscError.BadChunkType
+    }
+    let root_hdr = r_u16(b, 2u64)?.to_u64()
+    let total_size = r_u32(b, 4u64)?.to_u64()
+    if root_hdr < 8u64 || total_size > b.len() || root_hdr > total_size {
+        fail ArscError.BadBounds
+    }
+
+    let strings: Vec<str> = Vec.new()
+    let res_map: Vec<u32> = Vec.new()
+    let widgets: Vec<InflatedWidget> = Vec.new()
+
+    let off = root_hdr
+    while off + 8u64 <= total_size {
+        let ctype = r_u16(b, off)?
+        let chdr = r_u16(b, off + 2u64)?.to_u64()
+        let csize = r_u32(b, off + 4u64)?.to_u64()
+        if csize < 8u64 || off + csize > total_size || chdr > csize {
+            break
+        }
+        if ctype == RES_STRING_POOL_TYPE {
+            let (s_pool, _psz) = parse_string_pool_chunk(b, off, off + csize)?
+            strings = s_pool
+        } else if ctype == RES_XML_RESOURCE_MAP_TYPE {
+            let pos = off + chdr
+            let end = off + csize
+            while pos + 4u64 <= end {
+                res_map.push(r_u32(b, pos)?)
+                pos += 4u64
+            }
+        } else if ctype == RES_XML_START_ELEMENT_TYPE && chdr >= 16u64 && off + chdr + 20u64 <= off + csize {
+            let name_idx = r_u32(b, off + chdr + 4u64)?.to_i32()
+            let attr_start = r_u16(b, off + chdr + 8u64)?.to_u64()
+            let attr_size = r_u16(b, off + chdr + 10u64)?.to_u64()
+            let attr_count = r_u16(b, off + chdr + 12u64)?.to_u64()
+            let tag = axml_str_at(strings, name_idx)
+            let sname = simple_widget_name(tag)
+            let (is_leaf, role, def_clickable, def_checked) = classify_widget_role(sname)
+
+            if is_leaf {
+                let res_id: u32 = 0u32
+                let text = ""
+                let hint = ""
+                let cdesc = ""
+                let clickable = def_clickable
+                let checked = def_checked
+
+                let ai: u64 = 0u64
+                while ai < attr_count && attr_size >= 20u64 {
+                    let apos = off + chdr + attr_start + ai * attr_size
+                    if apos + 20u64 > off + csize { break }
+                    let aname_idx = r_u32(b, apos + 4u64)?.to_i32()
+                    let araw_idx = r_u32(b, apos + 8u64)?.to_i32()
+                    let dtype = b[apos + 15u64]
+                    let dval = r_u32(b, apos + 16u64)?
+                    let aname = axml_str_at(strings, aname_idx)
+                    let ares_id = axml_res_id_at(res_map, aname_idx)
+
+                    if ares_id == ATTR_ANDROID_ID || aname == "id" {
+                        if dtype == TYPE_REFERENCE {
+                            res_id = dval
+                        }
+                    } else if ares_id == ATTR_ANDROID_TEXT || aname == "text" {
+                        if dtype == TYPE_STRING && dval.to_u64() < strings.len() {
+                            text = strings[dval.to_u64()].clone()
+                        } else if dtype == TYPE_REFERENCE {
+                            match arsc {
+                                .Some(tbl) => match arsc_find_string_value(tbl, dval) {
+                                    .Some(sv) => { text = sv },
+                                    .None => {},
+                                },
+                                .None => {},
+                            }
+                        } else if araw_idx >= 0 {
+                            text = axml_str_at(strings, araw_idx)
+                        }
+                    } else if ares_id == ATTR_ANDROID_HINT || aname == "hint" {
+                        if dtype == TYPE_STRING && dval.to_u64() < strings.len() {
+                            hint = strings[dval.to_u64()].clone()
+                        } else if dtype == TYPE_REFERENCE {
+                            match arsc {
+                                .Some(tbl) => match arsc_find_string_value(tbl, dval) {
+                                    .Some(sv) => { hint = sv },
+                                    .None => {},
+                                },
+                                .None => {},
+                            }
+                        } else if araw_idx >= 0 {
+                            hint = axml_str_at(strings, araw_idx)
+                        }
+                    } else if ares_id == ATTR_ANDROID_CONTENT_DESC || aname == "contentDescription" {
+                        if dtype == TYPE_STRING && dval.to_u64() < strings.len() {
+                            cdesc = strings[dval.to_u64()].clone()
+                        } else if araw_idx >= 0 {
+                            cdesc = axml_str_at(strings, araw_idx)
+                        }
+                    } else if ares_id == ATTR_ANDROID_CLICKABLE || aname == "clickable" {
+                        if dtype == TYPE_INT_BOOLEAN {
+                            clickable = dval != 0u32
+                        }
+                    } else if ares_id == ATTR_ANDROID_CHECKED || aname == "checked" {
+                        if dtype == TYPE_INT_BOOLEAN {
+                            checked = if dval != 0u32 { 1 } else { 0 }
+                        }
+                    }
+                    ai += 1u64
+                }
+
+                let id_name = ""
+                if res_id != 0u32 {
+                    match arsc {
+                        .Some(tbl) => match arsc_find_id_name(tbl, res_id) {
+                            .Some(nm) => { id_name = nm },
+                            .None => { id_name = "id_${res_id}" },
+                        },
+                        .None => { id_name = "id_${res_id}" },
+                    }
+                }
+                let eff_text = if text.len() > 0u64 { text } else if role == "input" { hint.clone() } else { "" }
+                widgets.push(InflatedWidget {
+                    res_id: res_id,
+                    id_name: id_name,
+                    widget_class: sname,
+                    role: role,
+                    text: eff_text,
+                    hint: hint,
+                    content_desc: cdesc,
+                    clickable: clickable,
+                    checked: checked,
+                })
+            }
+        }
+        off += csize
+    }
+    widgets
+}

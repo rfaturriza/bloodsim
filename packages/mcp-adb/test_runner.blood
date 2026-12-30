@@ -33,9 +33,14 @@ fn run_test_shard(
         let res = try {
             let s = aosp_bridge.open_session("com.bloodsim.test", 1700000000000000000u64)?
             defer { aosp_bridge.close_session(move s) }
-            if apk_bytes.len() > 0u64 {
+            let is_demo_mode = apk_bytes.len() == 0u64
+            if !is_demo_mode {
                 let apk = vm_core.load_apk(apk_bytes)?
-                aosp_bridge.session_load_apk(mut s, apk)?
+                let has_manifest = apk.manifest_bytes.len() > 0u64
+                aosp_bridge.session_load_apk_with_assets(mut s, apk, apk_bytes)?
+                if has_manifest {
+                    let _ = aosp_bridge.session_boot_launcher_activity(mut s)?
+                }
             }
             if test_apk_bytes.len() > 0u64 {
                 let tapk = vm_core.load_apk(test_apk_bytes)?
@@ -44,7 +49,9 @@ fn run_test_shard(
             if har_json.len() > 0u64 {
                 let _ = aosp_bridge.simnet_load_har_json(mut s.sim_net, har_json)
             }
-            let _ = aosp_bridge.session_add_compose_node(mut s, "button", "Run", "btn_run", 16, 64, 344, 108, true)
+            if is_demo_mode {
+                let _ = aosp_bridge.session_add_compose_node(mut s, "button", "Run", "btn_run", 16, 64, 344, 108, true)
+            }
             let cp0 = aosp_bridge.session_checkpoint_create(mut s, "shard_root")?
 
             let idx = shard_idx
@@ -77,10 +84,15 @@ fn run_test_shard(
                         ok = r
                     },
                     .None => {
-                        let _ = vm_core.alloc_object(mut s.vm.heap, 0u32, 2u64)
-                        aosp_bridge.session_set_view_text(mut s, 1u32, tname)
-                        let _ = vm_core.sched_advance_ms(mut s.vm.scheduler, 16u64)
-                        ok = s.views.len() > 0u64
+                        if is_demo_mode {
+                            let _ = vm_core.alloc_object(mut s.vm.heap, 0u32, 2u64)
+                            aosp_bridge.session_set_view_text(mut s, 1u32, tname)
+                            let _ = vm_core.sched_advance_ms(mut s.vm.scheduler, 16u64)
+                            ok = s.views.len() > 0u64
+                        } else {
+                            let _ = vm_core.sched_advance_ms(mut s.vm.scheduler, 16u64)
+                            ok = s.views.len() > 0u64
+                        }
                     },
                 }
                 if ok { passed += 1u64 } else { failed += 1u64 }

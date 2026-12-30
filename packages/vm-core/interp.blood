@@ -289,6 +289,74 @@ pub fn vm_ensure_class_id(mut vm: Vm, name: str, loader_tier: u8) -> u32 {
     }
 }
 
+pub fn vm_register_builtin_super(mut vm: Vm, sub_name: str, super_name: str) {
+    let super_cid = vm_ensure_class_id(mut vm, super_name, 0u8)
+    let sub_cid = vm_ensure_class_id(mut vm, sub_name, 0u8)
+    vm.classes[sub_cid.to_u64()].super_id = super_cid
+    vm.classes[sub_cid.to_u64()].super_name = super_name.clone()
+}
+
+pub fn vm_alloc_class_instance(mut vm: Vm, class_name: str) -> u32 fails { VmError } {
+    match vm_find_class_id(vm, class_name) {
+        .Some(cid) => {
+            let fcount = vm.classes[cid.to_u64()].instance_field_count
+            alloc_object(mut vm.heap, cid, fcount)
+        },
+        .None => fail VmError.ClassNotFound(class_name.clone()),
+    }
+}
+
+pub fn vm_is_activity_class(vm: Vm, class_name: str) -> bool {
+    if class_name == "Landroid/app/Activity;"
+        || class_name == "Landroidx/appcompat/app/AppCompatActivity;"
+        || class_name == "Landroidx/fragment/app/FragmentActivity;"
+        || class_name == "Landroidx/activity/ComponentActivity;"
+        || class_name == "Landroidx/core/app/ComponentActivity;"
+    {
+        return true
+    }
+    match vm_find_class_id(vm, class_name) {
+        .Some(cid) => {
+            let cur = cid
+            let hops: u32 = 0u32
+            while cur != NO_INDEX && cur.to_u64() < vm.classes.len() && hops < 32u32 {
+                let nm = vm.classes[cur.to_u64()].name
+                let sn = vm.classes[cur.to_u64()].super_name
+                if nm == "Landroid/app/Activity;"
+                    || nm == "Landroidx/appcompat/app/AppCompatActivity;"
+                    || sn == "Landroid/app/Activity;"
+                    || sn == "Landroidx/appcompat/app/AppCompatActivity;"
+                {
+                    return true
+                }
+                cur = vm.classes[cur.to_u64()].super_id
+                hops += 1u32
+            }
+            false
+        },
+        .None => false,
+    }
+}
+
+fn is_bridged_framework_method(class_name: str, method_name: str) -> bool {
+    let is_act_base = class_name == "Landroid/app/Activity;"
+        || class_name == "Landroidx/appcompat/app/AppCompatActivity;"
+        || class_name == "Landroidx/fragment/app/FragmentActivity;"
+        || class_name == "Landroidx/activity/ComponentActivity;"
+        || class_name == "Landroidx/core/app/ComponentActivity;"
+    if !is_act_base {
+        return false
+    }
+    method_name == "<init>"
+        || method_name == "onCreate"
+        || method_name == "setContentView"
+        || method_name == "findViewById"
+        || method_name == "getResources"
+        || method_name == "getString"
+        || method_name == "startActivity"
+        || method_name == "finish"
+}
+
 fn is_builtin_exception_name(name: str) -> bool {
     name == "Ljava/lang/ArithmeticException;"
         || name == "Ljava/lang/NullPointerException;"
@@ -513,7 +581,15 @@ pub fn vm_load_dex_with_tier(mut vm: Vm, dex: DexFile, loader_tier: u8) {
             let fname = dex_string(dex, fid.name_idx)
             let ftype = dex_type_name(dex, fid.type_idx)
             let off = vm.heap.static_words.len()
-            vm.heap.static_words.push(0u64)
+            let init_w: u64 = 0u64
+            if i < cdef.static_values.len() {
+                match cdef.static_values[i] {
+                    .Int(v) => { init_w = v.to_u64() },
+                    .Str(sidx) => { init_w = alloc_string(mut vm.heap, dex_string(dex, sidx)).to_u64() },
+                    .Null => { init_w = 0u64 },
+                }
+            }
+            vm.heap.static_words.push(init_w)
             fields.push(FieldSlot {
                 name: fname,
                 field_idx: sf.field_idx,
@@ -1668,8 +1744,17 @@ pub fn vm_step(mut vm: Vm) -> StepOutcome fails { VmError } {
 
                 match resolved {
                     .Some((rcid, rmslot)) => {
+                        let rcls_name = vm.classes[rcid.to_u64()].name
                         let rmethod = vm.classes[rcid.to_u64()].methods[rmslot.to_u64()]
-                        if (rmethod.access_flags & ACC_NATIVE) != 0u32 || rmethod.code is .None {
+                        if is_bridged_framework_method(rcls_name, target_mname) {
+                            vm.frames[fi].pc = pc + width
+                            return StepOutcome.NativeCall {
+                                class_name: rcls_name.clone(),
+                                method_name: target_mname,
+                                proto: target_proto,
+                                args: args,
+                            }
+                        } else if (rmethod.access_flags & ACC_NATIVE) != 0u32 || rmethod.code is .None {
                             vm.frames[fi].pc = pc + width
                             return StepOutcome.NativeCall {
                                 class_name: target_cname,
