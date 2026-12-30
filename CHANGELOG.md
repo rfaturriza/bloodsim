@@ -3,6 +3,7 @@
 All notable changes to `bloodsim` are documented in this file.
 
 ## [Unreleased]
+- **Live Flutter 3.24.5 AOT Engine Boot (`--boot-flutter`)**: Fixed Android NDK `ALOOPER_POLL_CALLBACK` (`-2`) and infinite-timeout `ALooper_pollOnce(-1)` looping so `1.ui`, `1.raster`, and `1.io` engine threads remain live; added per-thread `ALooper` (`pthread_self()`), full `JNIEnv` `Call*MethodV`/string/array/`NewDirectByteBuffer`/`GetFloatField` (`1.0f`) shims, `SkFontMgr_Android` `/system/etc/fonts.xml` + `ANDROID_ROOT` path redirection, and `elf_registry_free` Mode B teardown guard. Real `libflutter.so` + `libapp.so` now boots `nativeInit` -> `nativeAttach` (6 live threads) -> `nativeRunBundleAndSnapshotFromLibrary("main")` -> `nativeSurfaceCreated`/`nativeSurfaceChanged`/`nativeScheduleFrame` -> `asyncWaitForVsync` -> `nativeOnVsync` cleanly with exit code `0`.
 
 ### Added
 - **Real Android XML APK E2E Boot (`packages/aosp-bridge/axml.blood`, `arsc.blood`, `bridge.blood`, `packages/vm-core/dex.blood`, `interp.blood`):**

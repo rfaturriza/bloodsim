@@ -630,7 +630,7 @@ fn load_apk_native_into_session(
     mut s: aosp_bridge.SimSession,
     raw_bytes: [u8],
     run_entry: bool,
-) -> (u64, u64, i32, i64, u64, bool, u64, u64, u64, u64, u64, u64) needs { std.sys.Fs, ffi_external.PosixExec, ffi_external.WinExec, ffi_external.DarwinJit, ffi_external.CApiDynLib } fails { vm_core.ApkError, elf_abi.ElfLoadError } {
+) -> (u64, u64, i32, i64, u64, bool, u64, u64, u64, u64, u64, u64) needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, ffi_external.PosixExec, ffi_external.WinExec, ffi_external.DarwinJit, ffi_external.CApiDynLib } fails { vm_core.ApkError, elf_abi.ElfLoadError } {
     if std.os.target() is .Windows && !(std.os.host_cpu() is .X86_64) {
         return (0u64, 0u64, 0, 0i64, 0u64, false, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
     }
@@ -710,6 +710,7 @@ fn load_apk_native_into_session(
     }
 
     let native_res: i64 = 0i64
+    let dump_jni = has_flag("--dump-jni")
     if run_entry {
         match elf_abi.elf_registry_call_i64_3(mut reg, "nativeMeasurePath", 3i64, 4i64, 0i64) {
             .Some(v) => { native_res = v },
@@ -719,11 +720,145 @@ fn load_apk_native_into_session(
             .Some(v) => { native_res = v },
             .None => {},
         }
+        if has_flag("--boot-flutter") {
+            // Write libapp.so to /tmp so libflutter.so dlopen(--aot-shared-library-name=...) resolves it directly.
+            let libapp_path = "/tmp/bloodsim_flutter_libapp.so"
+            let mi: u64 = 0u64
+            while mi < matched.len() {
+                if names[mi] == "libapp.so" {
+                    let _ = try { std.sys.Fs.write(libapp_path, matched[mi].bytes)? } catch { _ => {} }
+                }
+                mi += 1u64
+            }
+            let args_arr = ffi_external.shim_alloc_jni_string_array(
+                reg.shim,
+                [
+                    "--aot-shared-library-name=${libapp_path}",
+                    "--no-enable-impeller",
+                    "--enable-software-rendering",
+                    "--disable-service-auth-codes",
+                ],
+            )
+            let j_bundle = ffi_external.shim_alloc_jni_string(reg.shim, "/tmp")
+            let j_storage = ffi_external.shim_alloc_jni_string(reg.shim, "/tmp")
+            let j_caches = ffi_external.shim_alloc_jni_string(reg.shim, "/tmp")
+            if dump_jni { let _ = std.sys.Stdio.eprintln("[flutter-boot] calling nativeInit...") }
+            let _ = elf_abi.elf_registry_call_jni_8(
+                mut reg, "nativeInit", 1u64,
+                1i64, args_arr.to_i64(), j_bundle.to_i64(), j_storage.to_i64(), j_caches.to_i64(), 0i64,
+            )
+            let sw = match elf_abi.elf_registry_call_jni_8(mut reg, "nativeGetIsSoftwareRenderingEnabled", 1u64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64) {
+                .Some(v) => v,
+                .None => -1i64,
+            }
+            let ups_after = ffi_external.shim_drain_jni_upcalls(reg.shim)
+            let pt_after = ffi_external.shim_pthread_create_count(reg.shim)
+            let alogs = ffi_external.shim_read_android_logs(reg.shim)
+            if dump_jni { let _ = std.sys.Stdio.eprintln("[flutter-boot] nativeInit returned; sw=${sw & 255i64}; pthreads=${pt_after}; upcalls=${ups_after.len()}; logs=${alogs.len()}") }
+            let ali: u64 = 0u64
+            while dump_jni && ali < alogs.len() {
+                let _ = std.sys.Stdio.eprintln("  [android_log] ${alogs[ali]}")
+                ali += 1u64
+            }
+            let uii: u64 = 0u64
+            while uii < ups_after.len() {
+                let u = ups_after[uii]
+                let _ = std.sys.Stdio.eprintln("  [upcall] obj=${u.obj_or_cls} mid=${u.method_id} a0=${u.arg0} a1=${u.arg1}")
+                uii += 1u64
+            }
+            let lb_i: u64 = 0u64
+            while lb_i < reg.libs.len() {
+                if reg.libs[lb_i].soname == "libflutter.so" {
+                    let b = ffi_external.exec_region_base(reg.libs[lb_i].exec_region)
+                    if dump_jni { let _ = std.sys.Stdio.eprintln("[flutter-boot] libflutter.so base=${b}") }
+                }
+                lb_i += 1u64
+            }
+            let shell_id = match elf_abi.elf_registry_call_jni_8(mut reg, "nativeAttach", 1u64, 2i64, 0i64, 0i64, 0i64, 0i64, 0i64) {
+                .Some(v) => v,
+                .None => 0i64,
+            }
+            if dump_jni { let _ = std.sys.Stdio.eprintln("[flutter-boot] nativeAttach returned shell_id=${shell_id}") }
+            if shell_id != 0i64 {
+                let _ = elf_abi.elf_registry_call_jni_8(mut reg, "nativeSetSemanticsEnabled", 1u64, shell_id, 1i64, 0i64, 0i64, 0i64, 0i64)
+                let j_main = ffi_external.shim_alloc_jni_string(reg.shim, "main")
+                let j_empty = ffi_external.shim_alloc_jni_string(reg.shim, "")
+                let _ = elf_abi.elf_registry_call_jni_8(
+                    mut reg, "nativeRunBundleAndSnapshotFromLibrary", 1u64,
+                    shell_id, j_bundle.to_i64(), j_main.to_i64(), j_empty.to_i64(), 3i64, 0i64,
+                )
+                let _ = elf_abi.elf_registry_call_jni_8(mut reg, "nativeSurfaceCreated", 1u64, shell_id, 4i64, 0i64, 0i64, 0i64, 0i64)
+                let _ = elf_abi.elf_registry_call_jni_8(mut reg, "nativeSurfaceChanged", 1u64, shell_id, 360i64, 640i64, 0i64, 0i64, 0i64)
+                let _ = elf_abi.elf_registry_call_jni_8(mut reg, "nativeScheduleFrame", 1u64, shell_id, 0i64, 0i64, 0i64, 0i64, 0i64)
+                let j_meths = ffi_external.shim_read_jni_methods(reg.shim)
+                let total_upcalls: u64 = 0u64
+                let vsync_dispatched: u64 = 0u64
+                let first_frame_seen: bool = false
+                let sem_updates: u64 = 0u64
+                let sem_bytes: u64 = 0u64
+                let sem_strings: u64 = 0u64
+                let cb_hits: u64 = 0u64
+                let round: u64 = 0u64
+                while round < 4u64 {
+                    let pump_i: u64 = 0u64
+                    while pump_i < 15u64 {
+                        let pr = ffi_external.shim_poll_alooper(reg.shim, 10)
+                        if pr == -2 { cb_hits += 1u64 }
+                        pump_i += 1u64
+                    }
+                    let ups_now = ffi_external.shim_drain_jni_upcalls(reg.shim)
+                    let u_i: u64 = 0u64
+                    while u_i < ups_now.len() {
+                        let u = ups_now[u_i]
+                        total_upcalls += 1u64
+                        let mname = "?"
+                        let mj: u64 = 0u64
+                        while mj < j_meths.len() {
+                            let (mid, _mc, mn, _ms) = j_meths[mj]
+                            if mid == u.method_id { mname = mn.clone(); break }
+                            mj += 1u64
+                        }
+                        if mname == "asyncWaitForVsync" && u.arg0 != 0u64 {
+                            let _ = elf_abi.elf_registry_call_jni_8(
+                                mut reg, "nativeOnVsync", 1u64,
+                                0i64, 16666667i64, u.arg0.to_i64(), 0i64, 0i64, 0i64,
+                            )
+                            vsync_dispatched += 1u64
+                        } else if mname == "onFirstFrame" {
+                            first_frame_seen = true
+                        } else if mname == "updateSemantics" {
+                            sem_updates += 1u64
+                            let sbuf = ffi_external.shim_read_jni_direct_buffer(reg.shim, u.arg0)
+                            let sstrs = ffi_external.shim_read_jni_string_array(reg.shim, u.arg1)
+                            sem_bytes += sbuf.len()
+                            sem_strings += sstrs.len()
+                        }
+                        if dump_jni {
+                            let _ = std.sys.Stdio.eprintln("  [live-upcall] ${mname} (mid=${u.method_id}) a0=${u.arg0} a1=${u.arg1} a2=${u.arg2}")
+                        }
+                        u_i += 1u64
+                    }
+                    round += 1u64
+                }
+                if dump_jni {
+                    let _ = std.sys.Stdio.eprintln("[flutter-boot] done: shell_id=${shell_id} cb_hits=${cb_hits} upcalls=${total_upcalls} vsyncs=${vsync_dispatched} first_frame=${first_frame_seen} sem_updates=${sem_updates} sem_bytes=${sem_bytes} sem_strings=${sem_strings}")
+                }
+            }
+            native_res = shell_id
+        }
     }
     let reg_nat_total: u64 = 0u64
     let lk: u64 = 0u64
     while lk < reg.libs.len() {
         reg_nat_total += reg.libs[lk].registered_natives.len()
+        if dump_jni {
+            let rni: u64 = 0u64
+            while rni < reg.libs[lk].registered_natives.len() {
+                let rn = reg.libs[lk].registered_natives[rni]
+                let _ = std.sys.Stdio.eprintln("  [native] ${reg.libs[lk].soname}: ${rn.method_name} ${rn.signature}")
+                rni += 1u64
+            }
+        }
         lk += 1u64
     }
     let pt_cnt = ffi_external.shim_pthread_create_count(reg.shim)
@@ -735,6 +870,20 @@ fn load_apk_native_into_session(
     let jni_classes = ffi_external.shim_read_jni_classes(reg.shim)
     let jni_methods = ffi_external.shim_read_jni_methods(reg.shim)
     let jni_strings = ffi_external.shim_read_jni_strings(reg.shim)
+    if dump_jni {
+        let dci: u64 = 0u64
+        while dci < jni_classes.len() {
+            let (ch, cn) = jni_classes[dci]
+            let _ = std.sys.Stdio.eprintln("  [jni_class] ${ch}: ${cn}")
+            dci += 1u64
+        }
+        let dmi: u64 = 0u64
+        while dmi < jni_methods.len() {
+            let (mid, mch, mn, ms) = jni_methods[dmi]
+            let _ = std.sys.Stdio.eprintln("  [jni_method] ${mid} (cls=${mch}): ${mn} ${ms}")
+            dmi += 1u64
+        }
+    }
     let upcalls = ffi_external.shim_drain_jni_upcalls(reg.shim)
     let upcalls_dispatched: u64 = 0u64
     let ui: u64 = 0u64
@@ -811,7 +960,7 @@ fn cmd_compat(path: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } 
     0u8
 }
 
-fn cmd_elf_verify(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, ffi_external.PosixExec, ffi_external.WinExec, ffi_external.DarwinJit, ffi_external.CApiDynLib } fails { std.sys.IoError, vm_core.ApkError, vm_core.DexError, vm_core.VmError, aosp_bridge.ArscError, aosp_bridge.SetupError, bsqlite.Error, elf_abi.ElfLoadError } {
+fn cmd_elf_verify(path: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, ffi_external.PosixExec, ffi_external.WinExec, ffi_external.DarwinJit, ffi_external.CApiDynLib } fails { std.sys.IoError, vm_core.ApkError, vm_core.DexError, vm_core.VmError, aosp_bridge.ArscError, aosp_bridge.SetupError, bsqlite.Error, elf_abi.ElfLoadError } {
     let raw = std.sys.Fs.read_regular_bounded(path, 512u64 * 1024u64 * 1024u64)?.into_vec()
     let apk = vm_core.load_apk(raw)?
     let s = aosp_bridge.open_session(path, 1700000000000000000u64)?
