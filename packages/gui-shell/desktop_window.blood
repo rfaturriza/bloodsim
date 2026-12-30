@@ -10,6 +10,7 @@ pub enum ShellMsg {
     TogglePause,
     ToggleTakeover,
     ToggleTheme,
+    ToggleShellTheme,
     ToggleOrientation,
     TogglePosture,
     CycleLocale,
@@ -33,6 +34,7 @@ pub struct DesktopShellState {
     pub vm: ShellViewModel,
     pub frame_image: ui.ImageId,
     pub dark_mode: bool,
+    pub shell_light_mode: bool,
     pub landscape: bool,
     pub unfolded: bool,
     pub locale_idx: u32,
@@ -65,6 +67,7 @@ pub fn new_desktop_shell_state(port: u16, shm_path: str) -> DesktopShellState {
         },
         frame_image: ui.ImageId.none(),
         dark_mode: false,
+        shell_light_mode: false,
         landscape: false,
         unfolded: false,
         locale_idx: 0u32,
@@ -195,6 +198,10 @@ pub fn desktop_on_mut(mut s: DesktopShellState, move msg: ShellMsg, mut cmds: ui
             let t = if s.dark_mode { "dark" } else { "light" }
             record_cmd(mut s, "CONFIG theme ${t}")
         },
+        .ToggleShellTheme => {
+            s.shell_light_mode = !s.shell_light_mode
+            s.status_toast = if s.shell_light_mode { "Studio Theme: Light" } else { "Studio Theme: Dark" }
+        },
         .ToggleOrientation => {
             s.landscape = !s.landscape
             let ori = if s.landscape { "landscape" } else { "portrait" }
@@ -281,7 +288,7 @@ pub fn desktop_on_offline(mut s: DesktopShellState, move msg: ShellMsg, move cmd
 }
 
 pub fn desktop_draw(s: DesktopShellState, mut v: ui.View<ShellMsg>) {
-    let theme = ui.tokens.Theme.Dark
+    let theme = if s.shell_light_mode { ui.tokens.Theme.Light } else { ui.tokens.Theme.Dark }
     let tone = if s.takeover {
         ui.kit.BadgeTone.Danger
     } else if s.paused {
@@ -290,28 +297,32 @@ pub fn desktop_draw(s: DesktopShellState, mut v: ui.View<ShellMsg>) {
         ui.kit.BadgeTone.Accent
     }
     let root_pad = if std.os.target() is .MacOs {
-        ui.Insets { left: 14.0, top: 36.0, right: 14.0, bottom: 14.0, specified: true }
+        ui.Insets { left: 16.0, top: 38.0, right: 16.0, bottom: 16.0, specified: true }
     } else {
-        ui.Insets.all(12.0)
+        ui.Insets.all(14.0)
     }
     let (disp_w, disp_h) = viewport_display_size(s.vm.width, s.vm.height)
     let tap_cx = (s.vm.width / 2u32).to_i32()
-    v.col("root", ui.Box { gap: 10.0, pad: root_pad, w: .Fill, h: .Fill }) { mut v =>
-        // Top Control Bar: Mode indicator badge + Pause/Takeover/Back/Detach
+    v.col("root", ui.Box { gap: 12.0, pad: root_pad, w: .Fill, h: .Fill }) { mut v =>
+        // Studio Header Bar: Brand + Semantic Lease Pill + Primary Takeover/Pause + Theme + Detach
         v.row("topbar", ui.Box { gap: 8.0, align: .Center, w: .Fill }) { mut v =>
-            v.label("BloodSim Desktop")
+            v.label("BloodSim Studio")
             ui.kit.badge(mut v, "lease_badge", s.vm.lease_label, tone, theme)
-            let pause_lbl = if s.paused { "Resume" } else { "Pause" }
             let take_lbl = if s.takeover { "Hand Back" } else { "Take Over" }
+            let take_kind = if s.takeover { ui.kit.ButtonKind.Danger } else { ui.kit.ButtonKind.Primary }
+            let pause_lbl = if s.paused { "Resume" } else { "Pause" }
+            let shell_lbl = if s.shell_light_mode { "Studio: Light" } else { "Studio: Dark" }
+            ui.kit.button(mut v, "btn_takeover", take_lbl, ui.kit.ButtonStyle { kind: take_kind, size: .Sm }, theme, ShellMsg.ToggleTakeover)
             ui.kit.button(mut v, "btn_pause", pause_lbl, ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, theme, ShellMsg.TogglePause)
-            ui.kit.button(mut v, "btn_takeover", take_lbl, ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, theme, ShellMsg.ToggleTakeover)
             ui.kit.button(mut v, "btn_back", "Back", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, theme, ShellMsg.PressBack)
+            ui.kit.button(mut v, "btn_shell_theme", shell_lbl, ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, theme, ShellMsg.ToggleShellTheme)
             ui.kit.button(mut v, "btn_detach", "Detach", ui.kit.ButtonStyle { kind: .Danger, size: .Sm }, theme, ShellMsg.DetachAndQuit)
         }
 
-        // Main Split: Left Android Framebuffer Viewport, Right Device & Scrubber Inspector
-        v.row("body", ui.Box { gap: 14.0, w: .Fill, h: .Fill }) { mut v =>
-            v.col("viewport_col", ui.Box { gap: 6.0, w: .Fixed { pt: disp_w + 8.0 }, h: .Hug }) { mut v =>
+        // Studio Workspace: Left Framed Device Viewport + Right Grouped Inspector
+        v.row("body", ui.Box { gap: 18.0, w: .Fill, h: .Fill }) { mut v =>
+            v.col("viewport_col", ui.Box { gap: 8.0, w: .Fixed { pt: disp_w + 12.0 }, h: .Hug }) { mut v =>
+                v.label("Framebuffer · ${s.vm.width}x${s.vm.height} · seq ${s.vm.last_seq}")
                 if !s.frame_image.is_none() {
                     let vm_w = s.vm.width
                     let vm_h = s.vm.height
@@ -354,28 +365,33 @@ pub fn desktop_draw(s: DesktopShellState, mut v: ui.View<ShellMsg>) {
                         ShellMsg.ViewportTap { x: tap_cx, y: 186 },
                     )
                 }
-                v.label("Overlay: ${s.last_overlay_json}")
+                v.label("Session: ${s.vm.render_state_label} · Last: ${s.status_toast}")
             }
 
-            v.col("inspector", ui.Box { gap: 8.0, w: .Fill, h: .Hug }) { mut v =>
-                v.label("Device Controls")
+            v.col("inspector", ui.Box { gap: 12.0, w: .Fill, h: .Hug }) { mut v =>
+                v.label("DISPLAY & POSTURE")
                 let ori_lbl = if s.landscape { "Portrait" } else { "Landscape" }
-                let pos_lbl = if s.unfolded { "Fold Phone" } else { "Unfold Tablet" }
-                let thm_lbl = if s.dark_mode { "Light Mode" } else { "Dark Mode" }
-                v.row("cfg_row_1", ui.Box { gap: 6.0 }) { mut v =>
-                    ui.kit.button(mut v, "btn_rotate", ori_lbl, ui.kit.ButtonStyle { size: .Sm }, theme, ShellMsg.ToggleOrientation)
-                    ui.kit.button(mut v, "btn_posture", pos_lbl, ui.kit.ButtonStyle { size: .Sm }, theme, ShellMsg.TogglePosture)
-                    ui.kit.button(mut v, "btn_theme", thm_lbl, ui.kit.ButtonStyle { size: .Sm }, theme, ShellMsg.ToggleTheme)
+                let pos_lbl = if s.unfolded { "Phone (Fold)" } else { "Tablet (Unfold)" }
+                let thm_lbl = if s.dark_mode { "App: Light" } else { "App: Dark" }
+                v.row("cfg_row_1", ui.Box { gap: 8.0 }) { mut v =>
+                    ui.kit.button(mut v, "btn_rotate", ori_lbl, ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, theme, ShellMsg.ToggleOrientation)
+                    ui.kit.button(mut v, "btn_posture", pos_lbl, ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, theme, ShellMsg.TogglePosture)
+                    ui.kit.button(mut v, "btn_theme", thm_lbl, ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, theme, ShellMsg.ToggleTheme)
                 }
-                v.row("cfg_row_2", ui.Box { gap: 6.0 }) { mut v =>
-                    ui.kit.button(mut v, "btn_locale", "Locale: ${locale_for_idx(s.locale_idx)}", ui.kit.ButtonStyle { size: .Sm }, theme, ShellMsg.CycleLocale)
-                    ui.kit.button(mut v, "btn_font", "Font: ${font_scale_for_idx(s.font_scale_idx)}x", ui.kit.ButtonStyle { size: .Sm }, theme, ShellMsg.CycleFontScale)
-                }
-                ui.kit.switch(mut v, "sw_bounds", "Layout Bounds", s.vm.layout_bounds_on, ShellMsg.ToggleLayoutBounds, theme)
 
-                v.label("Checkpoints (Mode A <1ms Rewind)")
-                ui.kit.button(mut v, "btn_cp_add", "+ Create Checkpoint", ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, theme, ShellMsg.CreateCheckpoint)
-                v.row("cp_strip", ui.Box { gap: 4.0 }) { mut v =>
+                v.label("LOCALE, SCALE & OVERLAY")
+                v.row("cfg_row_2", ui.Box { gap: 8.0 }) { mut v =>
+                    ui.kit.button(mut v, "btn_locale", "Locale: ${locale_for_idx(s.locale_idx)}", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, theme, ShellMsg.CycleLocale)
+                    ui.kit.button(mut v, "btn_font", "Font: ${font_scale_for_idx(s.font_scale_idx)}x", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, theme, ShellMsg.CycleFontScale)
+                }
+                ui.kit.switch(mut v, "sw_bounds", "Layout Bounds Wireframe", s.vm.layout_bounds_on, ShellMsg.ToggleLayoutBounds, theme)
+
+                v.label("COW CHECKPOINTS (<1ms REWIND)")
+                v.row("cp_actions", ui.Box { gap: 8.0 }) { mut v =>
+                    ui.kit.button(mut v, "btn_cp_add", "+ Snapshot", ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, theme, ShellMsg.CreateCheckpoint)
+                    ui.kit.button(mut v, "btn_simrec", "Export .simrec", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, theme, ShellMsg.ExportSimrec)
+                }
+                v.row("cp_strip", ui.Box { gap: 6.0 }) { mut v =>
                     let ci: u64 = 0u64
                     while ci < s.vm.checkpoints.len() && ci < 8u64 {
                         let lbl = s.vm.checkpoints[ci]
@@ -390,9 +406,7 @@ pub fn desktop_draw(s: DesktopShellState, mut v: ui.View<ShellMsg>) {
                         ci += 1u64
                     }
                 }
-                ui.kit.button(mut v, "btn_simrec", "Export .simrec", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, theme, ShellMsg.ExportSimrec)
-                v.label("State: ${s.vm.render_state_label} | ${s.status_toast}")
-                v.label("Controls: Click=Tap | Drag/Wheel=Scroll | Type/Backspace/Esc")
+                v.label("Input: Click=Tap · Drag/Wheel=Scroll · Type/Backspace/Esc")
             }
         }
     }
