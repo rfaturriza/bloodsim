@@ -1,0 +1,1119 @@
+namespace aosp_bridge
+
+// Pure-Blood Hermes Bytecode (HBC v84..v96) parser and register-machine VM (ADR-0005, zero std.Unsafe).
+// Parses React Native release assets/index.android.bundle (.hbc) and executes component + closure bytecode
+// with persistent React useState slots, JSX element trees, and interactive onPress / onChangeText handlers.
+
+pub struct HbcFuncHeader {
+    pub offset: u32,
+    pub param_count: u32,
+    pub bytecode_size: u32,
+    pub name_id: u32,
+}
+
+pub struct HbcObj {
+    pub keys: Vec<str>,
+    pub vals: Vec<HbcVal>,
+}
+
+pub enum HbcVal {
+    Undefined,
+    Null,
+    Bool(bool),
+    Int(i64),
+    Str(str),
+    Obj(u32),
+    Arr(u32),
+    Closure(u32, u32), // (func_id, env_id)
+    HostFn(str, i32),  // (name, slot_idx)
+    HostModule,        // outer module environment / styles object
+}
+
+pub struct HbcPressHandler {
+    pub node_id: u32,
+    pub func_id: u32,
+    pub env_encoded: Vec<str>,
+}
+
+pub struct HbcInputHandler {
+    pub node_id: u32,
+    pub state_slot: i32,
+}
+
+struct HbcModule {
+    raw: [u8],
+    func_count: u32,
+    func_tbl_off: u64,
+    strings: Vec<str>,
+    arr_buf_off: u64,
+    obj_key_off: u64,
+    obj_val_off: u64,
+}
+
+struct HbcVm {
+    m: HbcModule,
+    objs: Vec<HbcObj>,
+    arrs: Vec<Vec<HbcVal>>,
+    envs: Vec<Vec<HbcVal>>,
+    state_vals: Vec<str>,
+    hook_cursor: u64,
+    state_dirty: bool,
+}
+
+pub fn is_hbc_bundle(bytes: [u8]) -> bool {
+    if bytes.len() < 128u64 { return false }
+    // Hermes magic: 0x1f1903c103bc1fc6 (little-endian: c6 1f bc 03 c1 03 19 1f)
+    bytes[0] == 0xC6u8 && bytes[1] == 0x1Fu8 && bytes[2] == 0xBCu8 && bytes[3] == 0x03u8 &&
+    bytes[4] == 0xC1u8 && bytes[5] == 0x03u8 && bytes[6] == 0x19u8 && bytes[7] == 0x1Fu8
+}
+
+fn hbc_u16_le(b: [u8], off: u64) -> u32 {
+    if off + 2u64 > b.len() { return 0u32 }
+    b[off].to_u32() | (b[off + 1u64].to_u32() << 8u32)
+}
+
+fn hbc_u32_le(b: [u8], off: u64) -> u32 {
+    if off + 4u64 > b.len() { return 0u32 }
+    b[off].to_u32() |
+    (b[off + 1u64].to_u32() << 8u32) |
+    (b[off + 2u64].to_u32() << 16u32) |
+    (b[off + 3u64].to_u32() << 24u32)
+}
+
+fn hbc_i32_le(b: [u8], off: u64) -> i64 {
+    let u = hbc_u32_le(b, off).to_u64()
+    if (u & 0x80000000u64) != 0u64 {
+        (u.to_i64()) - 4294967296i64
+    } else {
+        u.to_i64()
+    }
+}
+
+fn hbc_i8(v: u8) -> i64 {
+    if v >= 128u8 { v.to_i64() - 256i64 } else { v.to_i64() }
+}
+
+fn hbc_align4(off: u64) -> u64 {
+    (off + 3u64) & (~3u64)
+}
+
+fn hbc_slice_str(b: [u8], off: u64, len: u64, is_utf16: bool) -> str {
+    if is_utf16 {
+        let out: Vec<u8> = Vec.with_capacity(len)
+        let i: u64 = 0u64
+        while i < len && off + i * 2u64 + 1u64 < b.len() {
+            let lo = b[off + i * 2u64]
+            let hi = b[off + i * 2u64 + 1u64]
+            if hi == 0u8 { out.push(lo) } else { out.push(63u8) }
+            i += 1u64
+        }
+        std.text.from_utf8_lossy(out)
+    } else {
+        let out: Vec<u8> = Vec.with_capacity(len)
+        let i: u64 = 0u64
+        while i < len && off + i < b.len() {
+            out.push(b[off + i])
+            i += 1u64
+        }
+        std.text.from_utf8_lossy(out)
+    }
+}
+
+fn hbc_parse_module(raw: [u8]) -> Option<HbcModule> {
+    if !is_hbc_bundle(raw) { return Option.None }
+    let version = hbc_u32_le(raw, 8u64)
+    if version < 80u32 || version > 110u32 { return Option.None }
+
+    let func_count = hbc_u32_le(raw, 40u64)
+    let str_kind_count = hbc_u32_le(raw, 44u64)
+    let ident_count = hbc_u32_le(raw, 48u64)
+    let str_count = hbc_u32_le(raw, 52u64)
+    let ovf_str_count = hbc_u32_le(raw, 56u64)
+    let str_storage_size = hbc_u32_le(raw, 60u64)
+    let arr_buf_size = hbc_u32_le(raw, 80u64)
+    let obj_key_size = hbc_u32_le(raw, 84u64)
+
+    let off: u64 = 128u64
+    let func_tbl_off = off
+    off = hbc_align4(off + func_count.to_u64() * 16u64)
+    off = hbc_align4(off + str_kind_count.to_u64() * 4u64)
+    off = hbc_align4(off + ident_count.to_u64() * 4u64)
+    let str_tbl_off = off
+    off = hbc_align4(off + str_count.to_u64() * 4u64)
+    let ovf_tbl_off = off
+    off = hbc_align4(off + ovf_str_count.to_u64() * 8u64)
+    let str_storage_off = off
+    off = hbc_align4(off + str_storage_size.to_u64())
+    let arr_buf_off = off
+    off = hbc_align4(off + arr_buf_size.to_u64())
+    let obj_key_off = off
+    off = hbc_align4(off + obj_key_size.to_u64())
+    let obj_val_off = off
+
+    let strings: Vec<str> = Vec.with_capacity(str_count.to_u64())
+    let si: u64 = 0u64
+    while si < str_count.to_u64() {
+        let w = hbc_u32_le(raw, str_tbl_off + si * 4u64)
+        let is_u16 = (w & 1u32) != 0u32
+        let soff = ((w >> 1u32) & 0x7FFFFFu32).to_u64()
+        let slen = ((w >> 24u32) & 0xFFu32).to_u64()
+        if slen == 255u64 {
+            let o_off = hbc_u32_le(raw, ovf_tbl_off + soff * 8u64).to_u64()
+            let o_len = hbc_u32_le(raw, ovf_tbl_off + soff * 8u64 + 4u64).to_u64()
+            strings.push(hbc_slice_str(raw, str_storage_off + o_off, o_len, is_u16))
+        } else {
+            strings.push(hbc_slice_str(raw, str_storage_off + soff, slen, is_u16))
+        }
+        si += 1u64
+    }
+
+    Option.Some(HbcModule {
+        raw: raw,
+        func_count: func_count,
+        func_tbl_off: func_tbl_off,
+        strings: strings,
+        arr_buf_off: arr_buf_off,
+        obj_key_off: obj_key_off,
+        obj_val_off: obj_val_off,
+    })
+}
+
+fn hbc_func_header(m: HbcModule, fid: u32) -> HbcFuncHeader {
+    let base = m.func_tbl_off + fid.to_u64() * 16u64
+    let w0 = hbc_u32_le(m.raw, base)
+    let w1 = hbc_u32_le(m.raw, base + 4u64)
+    HbcFuncHeader {
+        offset: w0 & 0x01FFFFFFu32,
+        param_count: (w0 >> 25u32) & 0x7Fu32,
+        bytecode_size: w1 & 0x7FFFu32,
+        name_id: (w1 >> 15u32) & 0x1FFFFu32,
+    }
+}
+
+fn hbc_str(m: HbcModule, sid: u32) -> str {
+    if sid.to_u64() < m.strings.len() { m.strings[sid.to_u64()].clone() } else { "" }
+}
+
+fn hbc_find_root_component(m: HbcModule) -> Option<u32> {
+    // Scan from the end of the function table (user app modules come last in Metro bundles).
+    // Prefer a function explicitly named "App" with non-trivial bytecode size.
+    if m.func_count == 0u32 { return Option.None }
+    let i: u64 = m.func_count.to_u64()
+    while i > 0u64 {
+        i -= 1u64
+        let fh = hbc_func_header(m, i.to_u32())
+        if fh.bytecode_size >= 32u32 {
+            let nm = hbc_str(m, fh.name_id)
+            if nm == "App" {
+                return Option.Some(i.to_u32())
+            }
+        }
+    }
+    Option.None
+}
+
+fn hbc_val_clone(v: HbcVal) -> HbcVal {
+    match v {
+        .Undefined => HbcVal.Undefined,
+        .Null => HbcVal.Null,
+        .Bool(b) => HbcVal.Bool(b),
+        .Int(n) => HbcVal.Int(n),
+        .Str(s) => HbcVal.Str(s.clone()),
+        .Obj(id) => HbcVal.Obj(id),
+        .Arr(id) => HbcVal.Arr(id),
+        .Closure(f, e) => HbcVal.Closure(f, e),
+        .HostFn(nm, sl) => HbcVal.HostFn(nm.clone(), sl),
+        .HostModule => HbcVal.HostModule,
+    }
+}
+
+fn hbc_val_to_str(v: HbcVal) -> str {
+    match v {
+        .Undefined => "",
+        .Null => "",
+        .Bool(b) => if b { "true" } else { "false" },
+        .Int(n) => "${n}",
+        .Str(s) => s.clone(),
+        _ => "",
+    }
+}
+
+fn hbc_val_truthy(v: HbcVal) -> bool {
+    match v {
+        .Undefined => false,
+        .Null => false,
+        .Bool(b) => b,
+        .Int(n) => n != 0i64,
+        .Str(s) => s.len() > 0u64,
+        _ => true,
+    }
+}
+
+fn hbc_encode_val(v: HbcVal) -> str {
+    match v {
+        .Undefined => "u",
+        .Null => "0",
+        .Bool(b) => if b { "b:1" } else { "b:0" },
+        .Int(n) => "n:${n}",
+        .Str(s) => "s:${s}",
+        .HostFn(nm, sl) => if nm == "setState" { "f:${sl}" } else { "u" },
+        _ => "u",
+    }
+}
+
+fn hbc_parse_i64(s: str) -> i64 {
+    if s.len() == 0u64 { return 0i64 }
+    let neg = false
+    let i: u64 = 0u64
+    if s.byte(0u64) == 45u8 { neg = true; i = 1u64 }
+    let acc: i64 = 0i64
+    while i < s.len() {
+        let c = s.byte(i)
+        if c >= 48u8 && c <= 57u8 {
+            acc = acc * 10i64 + (c - 48u8).to_i64()
+        }
+        i += 1u64
+    }
+    if neg { 0i64 - acc } else { acc }
+}
+
+fn hbc_decode_val(enc: str) -> HbcVal {
+    if enc == "u" || enc.len() == 0u64 { return HbcVal.Undefined }
+    if enc == "0" { return HbcVal.Null }
+    if enc == "b:1" { return HbcVal.Bool(true) }
+    if enc == "b:0" { return HbcVal.Bool(false) }
+    if enc.len() >= 2u64 && enc.byte(1u64) == 58u8 {
+        let prefix = enc.byte(0u64)
+        let tail_b: Vec<u8> = Vec.with_capacity(enc.len() - 2u64)
+        let i: u64 = 2u64
+        while i < enc.len() { tail_b.push(enc.byte(i)); i += 1u64 }
+        let tail = std.text.from_utf8_lossy(tail_b)
+        if prefix == 110u8 { return HbcVal.Int(hbc_parse_i64(tail)) }       // 'n'
+        if prefix == 115u8 { return HbcVal.Str(tail) }                       // 's'
+        if prefix == 102u8 { return HbcVal.HostFn("setState", hbc_parse_i64(tail).to_i32()) } // 'f'
+    }
+    HbcVal.Str(enc.clone())
+}
+
+fn hbc_str_trim(s: str) -> str {
+    let n = s.len()
+    let start: u64 = 0u64
+    while start < n {
+        let c = s.byte(start)
+        if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 { start += 1u64 } else { break }
+    }
+    let end = n
+    while end > start {
+        let c = s.byte(end - 1u64)
+        if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 { end -= 1u64 } else { break }
+    }
+    let out: Vec<u8> = Vec.with_capacity(end - start)
+    let i = start
+    while i < end { out.push(s.byte(i)); i += 1u64 }
+    std.text.from_utf8_lossy(out)
+}
+
+fn hbc_new_obj(mut vm: HbcVm) -> u32 {
+    let id = vm.objs.len().to_u32()
+    vm.objs.push(HbcObj { keys: Vec.new(), vals: Vec.new() })
+    id
+}
+
+fn hbc_obj_set(mut vm: HbcVm, oid: u32, key: str, val: HbcVal) {
+    if oid.to_u64() >= vm.objs.len() { return }
+    let i: u64 = 0u64
+    while i < vm.objs[oid.to_u64()].keys.len() {
+        if vm.objs[oid.to_u64()].keys[i] == key {
+            vm.objs[oid.to_u64()].vals[i] = hbc_val_clone(val)
+            return
+        }
+        i += 1u64
+    }
+    vm.objs[oid.to_u64()].keys.push(key.clone())
+    vm.objs[oid.to_u64()].vals.push(hbc_val_clone(val))
+}
+
+fn hbc_obj_get(vm: HbcVm, oid: u32, key: str) -> HbcVal {
+    if oid.to_u64() >= vm.objs.len() { return HbcVal.Undefined }
+    let i: u64 = 0u64
+    while i < vm.objs[oid.to_u64()].keys.len() {
+        if vm.objs[oid.to_u64()].keys[i] == key {
+            return hbc_val_clone(vm.objs[oid.to_u64()].vals[i])
+        }
+        i += 1u64
+    }
+    HbcVal.Undefined
+}
+
+fn hbc_new_arr(mut vm: HbcVm, size: u64) -> u32 {
+    let id = vm.arrs.len().to_u32()
+    let v: Vec<HbcVal> = Vec.with_capacity(size)
+    let i: u64 = 0u64
+    while i < size { v.push(HbcVal.Undefined); i += 1u64 }
+    vm.arrs.push(v)
+    id
+}
+
+fn hbc_arr_set(mut vm: HbcVm, aid: u32, idx: u64, val: HbcVal) {
+    if aid.to_u64() >= vm.arrs.len() { return }
+    while vm.arrs[aid.to_u64()].len() <= idx {
+        vm.arrs[aid.to_u64()].push(HbcVal.Undefined)
+    }
+    vm.arrs[aid.to_u64()][idx] = hbc_val_clone(val)
+}
+
+fn hbc_decode_slp(m: HbcModule, buf_off: u64, count: u64) -> Vec<HbcVal> {
+    let out: Vec<HbcVal> = Vec.with_capacity(count)
+    let pos = buf_off
+    while out.len() < count && pos < m.raw.len() {
+        let b = m.raw[pos]; pos += 1u64
+        let tag = (b >> 4u8) & 0x07u8
+        let n: u64 = if (b & 0x80u8) != 0u8 {
+            if pos >= m.raw.len() { break }
+            let lo = m.raw[pos].to_u64(); pos += 1u64
+            ((b & 0x0Fu8).to_u64() << 8u64) | lo
+        } else {
+            (b & 0x0Fu8).to_u64()
+        }
+        let k: u64 = 0u64
+        while k < n && out.len() < count {
+            if tag == 0u8 {
+                out.push(HbcVal.Null)
+            } else if tag == 1u8 {
+                out.push(HbcVal.Bool(true))
+            } else if tag == 2u8 {
+                out.push(HbcVal.Bool(false))
+            } else if tag == 3u8 {
+                // f64 (8 bytes) -> skip/approximate as Int(0)
+                pos += 8u64
+                out.push(HbcVal.Int(0i64))
+            } else if tag == 4u8 {
+                let sid = hbc_u32_le(m.raw, pos); pos += 4u64
+                out.push(HbcVal.Str(hbc_str(m, sid)))
+            } else if tag == 5u8 {
+                let sid = hbc_u16_le(m.raw, pos); pos += 2u64
+                out.push(HbcVal.Str(hbc_str(m, sid)))
+            } else if tag == 6u8 {
+                let sid = if pos < m.raw.len() { m.raw[pos].to_u32() } else { 0u32 }
+                pos += 1u64
+                out.push(HbcVal.Str(hbc_str(m, sid)))
+            } else if tag == 7u8 {
+                let iv = hbc_i32_le(m.raw, pos); pos += 4u64
+                out.push(HbcVal.Int(iv))
+            }
+            k += 1u64
+        }
+    }
+    out
+}
+
+fn hbc_get_prop(vm: HbcVm, obj: HbcVal, prop: str) -> HbcVal {
+    match obj {
+        .Obj(oid) => hbc_obj_get(vm, oid, prop),
+        .Str(_) => {
+            if prop == "trim" { return HbcVal.HostFn("str_trim", 0) }
+            if prop == "concat" { return HbcVal.HostFn("concat", 0) }
+            HbcVal.Undefined
+        },
+        .HostModule => {
+            if prop == "useState" { return HbcVal.HostFn("useState", 0) }
+            if prop == "default" { return HbcVal.HostFn("identity_arr", 0) }
+            if prop == "jsx" || prop == "jsxs" || prop == "createElement" {
+                return HbcVal.HostFn("jsx", 0)
+            }
+            if prop == "concat" { return HbcVal.HostFn("concat", 0) }
+            if prop == "HermesInternal" || prop == "String" || prop == "styles" {
+                return HbcVal.HostModule
+            }
+            if prop == "SafeAreaView" || prop == "View" || prop == "ScrollView" ||
+               prop == "Text" || prop == "TextInput" || prop == "Pressable" ||
+               prop == "TouchableOpacity" || prop == "Button" || prop == "Image" {
+                return HbcVal.Str(prop.clone())
+            }
+            HbcVal.HostModule
+        },
+        _ => HbcVal.Undefined,
+    }
+}
+
+fn hbc_call(mut vm: HbcVm, callee: HbcVal, this_val: HbcVal, args: Vec<HbcVal>, depth: u32) -> HbcVal {
+    if depth > 16u32 { return HbcVal.Undefined }
+    match callee {
+        .HostFn(name, slot_idx) => {
+            if name == "useState" {
+                let idx = vm.hook_cursor
+                vm.hook_cursor += 1u64
+                let cur = if idx < vm.state_vals.len() {
+                    hbc_decode_val(vm.state_vals[idx])
+                } else {
+                    let init = if args.len() > 0u64 { hbc_val_clone(args[0u64]) } else { HbcVal.Undefined }
+                    vm.state_vals.push(hbc_encode_val(hbc_val_clone(init)))
+                    init
+                }
+                let aid = hbc_new_arr(mut vm, 2u64)
+                hbc_arr_set(mut vm, aid, 0u64, cur)
+                hbc_arr_set(mut vm, aid, 1u64, HbcVal.HostFn("setState", idx.to_i32()))
+                return HbcVal.Arr(aid)
+            }
+            if name == "setState" {
+                let sl = slot_idx.to_u64()
+                if sl < vm.state_vals.len() && args.len() > 0u64 {
+                    let arg0 = hbc_val_clone(args[0u64])
+                    let next_v = match arg0 {
+                        .Closure(cfid, cenv) => {
+                            let prev = hbc_decode_val(vm.state_vals[sl])
+                            let cargs: Vec<HbcVal> = Vec.new()
+                            cargs.push(prev)
+                            hbc_exec_func(mut vm, cfid, cenv, cargs, depth + 1u32)
+                        },
+                        _ => arg0,
+                    }
+                    vm.state_vals[sl] = hbc_encode_val(next_v)
+                    vm.state_dirty = true
+                }
+                return HbcVal.Undefined
+            }
+            if name == "identity_arr" {
+                return if args.len() > 0u64 { hbc_val_clone(args[0u64]) } else { HbcVal.Undefined }
+            }
+            if name == "jsx" {
+                let tag = if args.len() > 0u64 { hbc_val_to_str(args[0u64]) } else { "View" }
+                let oid = hbc_new_obj(mut vm)
+                hbc_obj_set(mut vm, oid, "__tag", HbcVal.Str(tag))
+                if args.len() > 1u64 {
+                    match args[1u64] {
+                        .Obj(poid) => {
+                            let pi: u64 = 0u64
+                            while pi < vm.objs[poid.to_u64()].keys.len() {
+                                let pk = vm.objs[poid.to_u64()].keys[pi].clone()
+                                let pv = hbc_val_clone(vm.objs[poid.to_u64()].vals[pi])
+                                hbc_obj_set(mut vm, oid, pk, pv)
+                                pi += 1u64
+                            }
+                        },
+                        _ => {},
+                    }
+                }
+                return HbcVal.Obj(oid)
+            }
+            if name == "str_trim" {
+                return HbcVal.Str(hbc_str_trim(hbc_val_to_str(this_val)))
+            }
+            if name == "concat" {
+                let res = hbc_val_to_str(this_val)
+                let ai: u64 = 0u64
+                while ai < args.len() {
+                    res = "${res}${hbc_val_to_str(args[ai])}"
+                    ai += 1u64
+                }
+                return HbcVal.Str(res)
+            }
+            HbcVal.Undefined
+        },
+        .Closure(fid, env_id) => hbc_exec_func(mut vm, fid, env_id, args, depth + 1u32),
+        _ => HbcVal.Undefined,
+    }
+}
+
+fn hbc_exec_func(mut vm: HbcVm, fid: u32, parent_env: u32, args: Vec<HbcVal>, depth: u32) -> HbcVal {
+    if fid >= vm.m.func_count || depth > 16u32 { return HbcVal.Undefined }
+    let fh = hbc_func_header(vm.m, fid)
+    let base = fh.offset.to_u64()
+    let bsize = fh.bytecode_size.to_u64()
+    if base + bsize > vm.m.raw.len() { return HbcVal.Undefined }
+
+    let regs: Vec<HbcVal> = Vec.with_capacity(64u64)
+    let ri: u64 = 0u64
+    while ri < 64u64 { regs.push(HbcVal.Undefined); ri += 1u64 }
+
+    let pc: u64 = 0u64
+    let steps: u32 = 0u32
+    while pc < bsize && steps < 4096u32 {
+        steps += 1u32
+        let op = vm.m.raw[base + pc]
+        if op == 0x00u8 {
+            // NewObjectWithParent rDst, rParent
+            let dst = vm.m.raw[base + pc + 1u64].to_u64()
+            regs[dst] = HbcVal.Obj(hbc_new_obj(mut vm))
+            pc += 3u64
+        } else if op == 0x01u8 {
+            // NewObjectWithBuffer rDst, sizeHint(u16), numEntries(u16), keyIdx(u16), valIdx(u16)
+            let dst = vm.m.raw[base + pc + 1u64].to_u64()
+            let num = hbc_u16_le(vm.m.raw, base + pc + 4u64).to_u64()
+            let kidx = hbc_u16_le(vm.m.raw, base + pc + 6u64).to_u64()
+            let vidx = hbc_u16_le(vm.m.raw, base + pc + 8u64).to_u64()
+            let ks = hbc_decode_slp(vm.m, vm.m.obj_key_off + kidx, num)
+            let vs = hbc_decode_slp(vm.m, vm.m.obj_val_off + vidx, num)
+            let oid = hbc_new_obj(mut vm)
+            let j: u64 = 0u64
+            while j < ks.len() && j < vs.len() {
+                hbc_obj_set(mut vm, oid, hbc_val_to_str(ks[j]), hbc_val_clone(vs[j]))
+                j += 1u64
+            }
+            regs[dst] = HbcVal.Obj(oid)
+            pc += 10u64
+        } else if op == 0x02u8 {
+            // NewObjectWithBufferLong rDst, sizeHint(u16), numEntries(u16), keyIdx(u32), valIdx(u32)
+            let dst = vm.m.raw[base + pc + 1u64].to_u64()
+            let num = hbc_u16_le(vm.m.raw, base + pc + 4u64).to_u64()
+            let kidx = hbc_u32_le(vm.m.raw, base + pc + 6u64).to_u64()
+            let vidx = hbc_u32_le(vm.m.raw, base + pc + 10u64).to_u64()
+            let ks = hbc_decode_slp(vm.m, vm.m.obj_key_off + kidx, num)
+            let vs = hbc_decode_slp(vm.m, vm.m.obj_val_off + vidx, num)
+            let oid = hbc_new_obj(mut vm)
+            let j: u64 = 0u64
+            while j < ks.len() && j < vs.len() {
+                hbc_obj_set(mut vm, oid, hbc_val_to_str(ks[j]), hbc_val_clone(vs[j]))
+                j += 1u64
+            }
+            regs[dst] = HbcVal.Obj(oid)
+            pc += 14u64
+        } else if op == 0x03u8 {
+            // NewObject rDst
+            let dst = vm.m.raw[base + pc + 1u64].to_u64()
+            regs[dst] = HbcVal.Obj(hbc_new_obj(mut vm))
+            pc += 2u64
+        } else if op == 0x05u8 {
+            // NewArrayWithBuffer rDst, sizeHint(u16), numElements(u16), idx(u16)
+            let dst = vm.m.raw[base + pc + 1u64].to_u64()
+            let hint = hbc_u16_le(vm.m.raw, base + pc + 2u64).to_u64()
+            let num = hbc_u16_le(vm.m.raw, base + pc + 4u64).to_u64()
+            let aidx = hbc_u16_le(vm.m.raw, base + pc + 6u64).to_u64()
+            let elems = hbc_decode_slp(vm.m, vm.m.arr_buf_off + aidx, num)
+            let aid = hbc_new_arr(mut vm, if hint > num { hint } else { num })
+            let j: u64 = 0u64
+            while j < elems.len() {
+                hbc_arr_set(mut vm, aid, j, hbc_val_clone(elems[j]))
+                j += 1u64
+            }
+            regs[dst] = HbcVal.Arr(aid)
+            pc += 8u64
+        } else if op == 0x06u8 {
+            // NewArrayWithBufferLong rDst, sizeHint(u16), numElements(u16), idx(u32)
+            let dst = vm.m.raw[base + pc + 1u64].to_u64()
+            let hint = hbc_u16_le(vm.m.raw, base + pc + 2u64).to_u64()
+            let num = hbc_u16_le(vm.m.raw, base + pc + 4u64).to_u64()
+            let aidx = hbc_u32_le(vm.m.raw, base + pc + 6u64).to_u64()
+            let elems = hbc_decode_slp(vm.m, vm.m.arr_buf_off + aidx, num)
+            let aid = hbc_new_arr(mut vm, if hint > num { hint } else { num })
+            let j: u64 = 0u64
+            while j < elems.len() {
+                hbc_arr_set(mut vm, aid, j, hbc_val_clone(elems[j]))
+                j += 1u64
+            }
+            regs[dst] = HbcVal.Arr(aid)
+            pc += 10u64
+        } else if op == 0x07u8 {
+            // NewArray rDst, sizeHint(u16)
+            let dst = vm.m.raw[base + pc + 1u64].to_u64()
+            let sz = hbc_u16_le(vm.m.raw, base + pc + 2u64).to_u64()
+            regs[dst] = HbcVal.Arr(hbc_new_arr(mut vm, sz))
+            pc += 4u64
+        } else if op == 0x16u8 {
+            // Add rDst, rLhs, rRhs
+            let dst = vm.m.raw[base + pc + 1u64].to_u64()
+            let lhs = hbc_val_clone(regs[vm.m.raw[base + pc + 2u64].to_u64()])
+            let rhs = hbc_val_clone(regs[vm.m.raw[base + pc + 3u64].to_u64()])
+            regs[dst] = match lhs {
+                .Int(a) => match rhs {
+                    .Int(b) => HbcVal.Int(a + b),
+                    _ => HbcVal.Str("${a}${hbc_val_to_str(rhs)}"),
+                },
+                _ => HbcVal.Str("${hbc_val_to_str(lhs)}${hbc_val_to_str(rhs)}"),
+            }
+            pc += 4u64
+        } else if op == 0x19u8 {
+            // Sub rDst, rLhs, rRhs
+            let dst = vm.m.raw[base + pc + 1u64].to_u64()
+            let lhs = hbc_val_clone(regs[vm.m.raw[base + pc + 2u64].to_u64()])
+            let rhs = hbc_val_clone(regs[vm.m.raw[base + pc + 3u64].to_u64()])
+            regs[dst] = match lhs {
+                .Int(a) => match rhs { .Int(b) => HbcVal.Int(a - b), _ => HbcVal.Int(0i64) },
+                _ => HbcVal.Int(0i64),
+            }
+            pc += 4u64
+        } else if op == 0x29u8 {
+            // GetEnvironment rDst, level
+            let dst = vm.m.raw[base + pc + 1u64].to_u64()
+            let lvl = vm.m.raw[base + pc + 2u64]
+            if lvl == 0u8 && parent_env > 0u32 {
+                regs[dst] = HbcVal.Int(parent_env.to_i64())
+            } else {
+                regs[dst] = HbcVal.HostModule
+            }
+            pc += 3u64
+        } else if op == 0x2Au8 {
+            // StoreToEnvironment rEnv, slot, rVal
+            let er = vm.m.raw[base + pc + 1u64].to_u64()
+            let slot = vm.m.raw[base + pc + 2u64].to_u64()
+            let vr = vm.m.raw[base + pc + 3u64].to_u64()
+            match regs[er] {
+                .Int(eid_i) => {
+                    let eid = eid_i.to_u64()
+                    if eid < vm.envs.len() {
+                        while vm.envs[eid].len() <= slot { vm.envs[eid].push(HbcVal.Undefined) }
+                        vm.envs[eid][slot] = hbc_val_clone(regs[vr])
+                    }
+                },
+                _ => {},
+            }
+            pc += 4u64
+        } else if op == 0x2Eu8 {
+            // LoadFromEnvironment rDst, rEnv, slot
+            let dst = vm.m.raw[base + pc + 1u64].to_u64()
+            let er = vm.m.raw[base + pc + 2u64].to_u64()
+            let slot = vm.m.raw[base + pc + 3u64].to_u64()
+            regs[dst] = match regs[er] {
+                .HostModule => HbcVal.HostModule,
+                .Int(eid_i) => {
+                    let eid = eid_i.to_u64()
+                    if eid < vm.envs.len() && slot < vm.envs[eid].len() {
+                        hbc_val_clone(vm.envs[eid][slot])
+                    } else {
+                        HbcVal.HostModule
+                    }
+                },
+                _ => HbcVal.HostModule,
+            }
+            pc += 4u64
+        } else if op == 0x30u8 {
+            // GetGlobalObject rDst
+            let dst = vm.m.raw[base + pc + 1u64].to_u64()
+            regs[dst] = HbcVal.HostModule
+            pc += 2u64
+        } else if op == 0x32u8 {
+            // CreateEnvironment rDst
+            let dst = vm.m.raw[base + pc + 1u64].to_u64()
+            let eid = vm.envs.len()
+            vm.envs.push(Vec.new())
+            regs[dst] = HbcVal.Int(eid.to_i64())
+            pc += 2u64
+        } else if op == 0x36u8 {
+            // GetByIdShort rDst, rObj, cacheIdx, strId(u8)
+            let dst = vm.m.raw[base + pc + 1u64].to_u64()
+            let or = vm.m.raw[base + pc + 2u64].to_u64()
+            let sid = vm.m.raw[base + pc + 4u64].to_u32()
+            regs[dst] = hbc_get_prop(vm, regs[or], hbc_str(vm.m, sid))
+            pc += 5u64
+        } else if op == 0x37u8 || op == 0x39u8 {
+            // GetById / TryGetById rDst, rObj, cacheIdx, strId(u16)
+            let dst = vm.m.raw[base + pc + 1u64].to_u64()
+            let or = vm.m.raw[base + pc + 2u64].to_u64()
+            let sid = hbc_u16_le(vm.m.raw, base + pc + 4u64)
+            regs[dst] = hbc_get_prop(vm, regs[or], hbc_str(vm.m, sid))
+            pc += 6u64
+        } else if op == 0x3Bu8 {
+            // PutById rObj, rVal, cacheIdx, strId(u16)
+            let or = vm.m.raw[base + pc + 1u64].to_u64()
+            let vr = vm.m.raw[base + pc + 2u64].to_u64()
+            let sid = hbc_u16_le(vm.m.raw, base + pc + 4u64)
+            match regs[or] {
+                .Obj(oid) => hbc_obj_set(mut vm, oid, hbc_str(vm.m, sid), hbc_val_clone(regs[vr])),
+                _ => {},
+            }
+            pc += 6u64
+        } else if op == 0x3Fu8 {
+            // PutNewOwnByIdShort rObj, rVal, strId(u8)
+            let or = vm.m.raw[base + pc + 1u64].to_u64()
+            let vr = vm.m.raw[base + pc + 2u64].to_u64()
+            let sid = vm.m.raw[base + pc + 3u64].to_u32()
+            match regs[or] {
+                .Obj(oid) => hbc_obj_set(mut vm, oid, hbc_str(vm.m, sid), hbc_val_clone(regs[vr])),
+                _ => {},
+            }
+            pc += 4u64
+        } else if op == 0x40u8 {
+            // PutNewOwnById rObj, rVal, strId(u16)
+            let or = vm.m.raw[base + pc + 1u64].to_u64()
+            let vr = vm.m.raw[base + pc + 2u64].to_u64()
+            let sid = hbc_u16_le(vm.m.raw, base + pc + 3u64)
+            match regs[or] {
+                .Obj(oid) => hbc_obj_set(mut vm, oid, hbc_str(vm.m, sid), hbc_val_clone(regs[vr])),
+                _ => {},
+            }
+            pc += 5u64
+        } else if op == 0x44u8 {
+            // PutOwnByIndex rArr, rVal, idx(u8)
+            let ar = vm.m.raw[base + pc + 1u64].to_u64()
+            let vr = vm.m.raw[base + pc + 2u64].to_u64()
+            let idx = vm.m.raw[base + pc + 3u64].to_u64()
+            match regs[ar] {
+                .Arr(aid) => hbc_arr_set(mut vm, aid, idx, hbc_val_clone(regs[vr])),
+                _ => {},
+            }
+            pc += 4u64
+        } else if op == 0x49u8 {
+            // GetByVal rDst, rObj, rIdx
+            let dst = vm.m.raw[base + pc + 1u64].to_u64()
+            let or = vm.m.raw[base + pc + 2u64].to_u64()
+            let ir = vm.m.raw[base + pc + 3u64].to_u64()
+            regs[dst] = match regs[or] {
+                .Arr(aid) => match regs[ir] {
+                    .Int(idx_i) => {
+                        let idx = idx_i.to_u64()
+                        if aid.to_u64() < vm.arrs.len() && idx < vm.arrs[aid.to_u64()].len() {
+                            hbc_val_clone(vm.arrs[aid.to_u64()][idx])
+                        } else { HbcVal.Undefined }
+                    },
+                    _ => HbcVal.Undefined,
+                },
+                .Obj(oid) => hbc_obj_get(vm, oid, hbc_val_to_str(regs[ir])),
+                _ => HbcVal.Undefined,
+            }
+            pc += 4u64
+        } else if op == 0x51u8 {
+            // Call1 rDst, rFunc, rThis
+            let dst = vm.m.raw[base + pc + 1u64].to_u64()
+            let fr = vm.m.raw[base + pc + 2u64].to_u64()
+            let tr = vm.m.raw[base + pc + 3u64].to_u64()
+            let cargs: Vec<HbcVal> = Vec.new()
+            regs[dst] = hbc_call(mut vm, hbc_val_clone(regs[fr]), hbc_val_clone(regs[tr]), cargs, depth)
+            pc += 4u64
+        } else if op == 0x53u8 {
+            // Call2 rDst, rFunc, rThis, rArg1
+            let dst = vm.m.raw[base + pc + 1u64].to_u64()
+            let fr = vm.m.raw[base + pc + 2u64].to_u64()
+            let tr = vm.m.raw[base + pc + 3u64].to_u64()
+            let a1 = vm.m.raw[base + pc + 4u64].to_u64()
+            let cargs: Vec<HbcVal> = Vec.new()
+            cargs.push(hbc_val_clone(regs[a1]))
+            regs[dst] = hbc_call(mut vm, hbc_val_clone(regs[fr]), hbc_val_clone(regs[tr]), cargs, depth)
+            pc += 5u64
+        } else if op == 0x54u8 {
+            // Call3 rDst, rFunc, rThis, rArg1, rArg2
+            let dst = vm.m.raw[base + pc + 1u64].to_u64()
+            let fr = vm.m.raw[base + pc + 2u64].to_u64()
+            let tr = vm.m.raw[base + pc + 3u64].to_u64()
+            let a1 = vm.m.raw[base + pc + 4u64].to_u64()
+            let a2 = vm.m.raw[base + pc + 5u64].to_u64()
+            let cargs: Vec<HbcVal> = Vec.new()
+            cargs.push(hbc_val_clone(regs[a1]))
+            cargs.push(hbc_val_clone(regs[a2]))
+            regs[dst] = hbc_call(mut vm, hbc_val_clone(regs[fr]), hbc_val_clone(regs[tr]), cargs, depth)
+            pc += 6u64
+        } else if op == 0x55u8 {
+            // Call4 rDst, rFunc, rThis, rArg1, rArg2, rArg3
+            let dst = vm.m.raw[base + pc + 1u64].to_u64()
+            let fr = vm.m.raw[base + pc + 2u64].to_u64()
+            let tr = vm.m.raw[base + pc + 3u64].to_u64()
+            let a1 = vm.m.raw[base + pc + 4u64].to_u64()
+            let a2 = vm.m.raw[base + pc + 5u64].to_u64()
+            let a3 = vm.m.raw[base + pc + 6u64].to_u64()
+            let cargs: Vec<HbcVal> = Vec.new()
+            cargs.push(hbc_val_clone(regs[a1]))
+            cargs.push(hbc_val_clone(regs[a2]))
+            cargs.push(hbc_val_clone(regs[a3]))
+            regs[dst] = hbc_call(mut vm, hbc_val_clone(regs[fr]), hbc_val_clone(regs[tr]), cargs, depth)
+            pc += 7u64
+        } else if op == 0x5Cu8 {
+            // Ret rVal
+            let vr = vm.m.raw[base + pc + 1u64].to_u64()
+            return hbc_val_clone(regs[vr])
+        } else if op == 0x64u8 {
+            // CreateClosure rDst, rEnv, funcId(u16)
+            let dst = vm.m.raw[base + pc + 1u64].to_u64()
+            let er = vm.m.raw[base + pc + 2u64].to_u64()
+            let cfid = hbc_u16_le(vm.m.raw, base + pc + 3u64)
+            let eid = match regs[er] { .Int(i) => i.to_u32(), _ => 0u32 }
+            regs[dst] = HbcVal.Closure(cfid, eid)
+            pc += 5u64
+        } else if op == 0x6Cu8 {
+            // LoadParam rDst, idx(u8) (1-based: 1 = first arg)
+            let dst = vm.m.raw[base + pc + 1u64].to_u64()
+            let idx = vm.m.raw[base + pc + 2u64].to_u64()
+            if idx >= 1u64 && (idx - 1u64) < args.len() {
+                regs[dst] = hbc_val_clone(args[idx - 1u64])
+            } else {
+                regs[dst] = HbcVal.Undefined
+            }
+            pc += 3u64
+        } else if op == 0x6Eu8 {
+            // LoadConstUInt8 rDst, val(u8)
+            let dst = vm.m.raw[base + pc + 1u64].to_u64()
+            regs[dst] = HbcVal.Int(vm.m.raw[base + pc + 2u64].to_i64())
+            pc += 3u64
+        } else if op == 0x6Fu8 {
+            // LoadConstInt rDst, val(i32)
+            let dst = vm.m.raw[base + pc + 1u64].to_u64()
+            regs[dst] = HbcVal.Int(hbc_i32_le(vm.m.raw, base + pc + 2u64))
+            pc += 6u64
+        } else if op == 0x70u8 {
+            // LoadConstDouble rDst, val(f64)
+            let dst = vm.m.raw[base + pc + 1u64].to_u64()
+            regs[dst] = HbcVal.Int(0i64)
+            pc += 10u64
+        } else if op == 0x73u8 {
+            // LoadConstString rDst, strId(u16)
+            let dst = vm.m.raw[base + pc + 1u64].to_u64()
+            let sid = hbc_u16_le(vm.m.raw, base + pc + 2u64)
+            regs[dst] = HbcVal.Str(hbc_str(vm.m, sid))
+            pc += 4u64
+        } else if op == 0x74u8 {
+            // LoadConstStringLongIndex rDst, strId(u32)
+            let dst = vm.m.raw[base + pc + 1u64].to_u64()
+            let sid = hbc_u32_le(vm.m.raw, base + pc + 2u64)
+            regs[dst] = HbcVal.Str(hbc_str(vm.m, sid))
+            pc += 6u64
+        } else if op == 0x76u8 {
+            regs[vm.m.raw[base + pc + 1u64].to_u64()] = HbcVal.Undefined
+            pc += 2u64
+        } else if op == 0x77u8 {
+            regs[vm.m.raw[base + pc + 1u64].to_u64()] = HbcVal.Null
+            pc += 2u64
+        } else if op == 0x78u8 {
+            regs[vm.m.raw[base + pc + 1u64].to_u64()] = HbcVal.Bool(true)
+            pc += 2u64
+        } else if op == 0x79u8 {
+            regs[vm.m.raw[base + pc + 1u64].to_u64()] = HbcVal.Bool(false)
+            pc += 2u64
+        } else if op == 0x7Au8 {
+            regs[vm.m.raw[base + pc + 1u64].to_u64()] = HbcVal.Int(0i64)
+            pc += 2u64
+        } else if op == 0x85u8 {
+            // Mov rDst, rSrc
+            let dst = vm.m.raw[base + pc + 1u64].to_u64()
+            let src = vm.m.raw[base + pc + 2u64].to_u64()
+            regs[dst] = hbc_val_clone(regs[src])
+            pc += 3u64
+        } else if op == 0x90u8 {
+            // JmpTrue rel(i8), rCond
+            let rel = hbc_i8(vm.m.raw[base + pc + 1u64])
+            let cr = vm.m.raw[base + pc + 2u64].to_u64()
+            if hbc_val_truthy(regs[cr]) {
+                pc = (pc.to_i64() + rel).to_u64()
+            } else {
+                pc += 3u64
+            }
+        } else if op == 0x92u8 {
+            // JmpFalse rel(i8), rCond
+            let rel = hbc_i8(vm.m.raw[base + pc + 1u64])
+            let cr = vm.m.raw[base + pc + 2u64].to_u64()
+            if !hbc_val_truthy(regs[cr]) {
+                pc = (pc.to_i64() + rel).to_u64()
+            } else {
+                pc += 3u64
+            }
+        } else {
+            break
+        }
+    }
+    HbcVal.Undefined
+}
+
+fn hbc_extract_text(vm: HbcVm, v: HbcVal) -> str {
+    match v {
+        .Str(s) => s.clone(),
+        .Int(n) => "${n}",
+        .Bool(b) => if b { "true" } else { "false" },
+        .Arr(aid) => {
+            if aid.to_u64() >= vm.arrs.len() { return "" }
+            let out = ""
+            let i: u64 = 0u64
+            while i < vm.arrs[aid.to_u64()].len() {
+                out = "${out}${hbc_extract_text(vm, vm.arrs[aid.to_u64()][i])}"
+                i += 1u64
+            }
+            out
+        },
+        .Obj(oid) => hbc_extract_text(vm, hbc_obj_get(vm, oid, "children")),
+        _ => "",
+    }
+}
+
+fn hbc_encode_env(vm: HbcVm, eid: u32) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    if eid.to_u64() >= vm.envs.len() { return out }
+    let i: u64 = 0u64
+    while i < vm.envs[eid.to_u64()].len() {
+        out.push(hbc_encode_val(hbc_val_clone(vm.envs[eid.to_u64()][i])))
+        i += 1u64
+    }
+    out
+}
+
+fn hbc_emit_views(
+    mut s: SimSession,
+    vm: HbcVm,
+    v: HbcVal,
+    wid: u32,
+    y_in: i32,
+) -> i32 {
+    let y = y_in
+    match v {
+        .Arr(aid) => {
+            if aid.to_u64() < vm.arrs.len() {
+                let i: u64 = 0u64
+                while i < vm.arrs[aid.to_u64()].len() {
+                    y = hbc_emit_views(mut s, vm, vm.arrs[aid.to_u64()][i], wid, y)
+                    i += 1u64
+                }
+            }
+            y
+        },
+        .Obj(oid) => {
+            let tag = hbc_val_to_str(hbc_obj_get(vm, oid, "__tag"))
+            let tid = hbc_val_to_str(hbc_obj_get(vm, oid, "testID"))
+            if tag == "Text" {
+                let txt = hbc_extract_text(vm, hbc_obj_get(vm, oid, "children"))
+                let _ = session_add_compose_node_in_window(mut s, wid, "text", txt, tid, 16, y, 344, y + 36, false)
+                return y + 44
+            }
+            if tag == "TextInput" {
+                let val_s = hbc_val_to_str(hbc_obj_get(vm, oid, "value"))
+                let ph_s = hbc_val_to_str(hbc_obj_get(vm, oid, "placeholder"))
+                let disp = if val_s.len() > 0u64 { val_s } else { ph_s }
+                let nid = session_add_compose_node_in_window(mut s, wid, "input", disp, tid, 16, y, 344, y + 44, true)
+                match hbc_obj_get(vm, oid, "onChangeText") {
+                    .HostFn(fnm, sl) => {
+                        if fnm == "setState" {
+                            s.hbc_input_handlers.push(HbcInputHandler { node_id: nid, state_slot: sl })
+                        }
+                    },
+                    _ => {},
+                }
+                return y + 52
+            }
+            if tag == "Pressable" || tag == "TouchableOpacity" || tag == "Button" {
+                let lbl = hbc_extract_text(vm, hbc_obj_get(vm, oid, "children"))
+                let nid = session_add_compose_node_in_window(mut s, wid, "button", lbl, tid, 16, y, 344, y + 44, true)
+                match hbc_obj_get(vm, oid, "onPress") {
+                    .Closure(cfid, ceid) => {
+                        s.hbc_press_handlers.push(HbcPressHandler {
+                            node_id: nid,
+                            func_id: cfid,
+                            env_encoded: hbc_encode_env(vm, ceid),
+                        })
+                    },
+                    _ => {},
+                }
+                return y + 52
+            }
+            // Container (SafeAreaView, View, ScrollView, etc.) -> recurse into children
+            hbc_emit_views(mut s, vm, hbc_obj_get(vm, oid, "children"), wid, y)
+        },
+        _ => y,
+    }
+}
+
+pub fn session_eval_rn_hbc_bundle(mut s: SimSession) -> u64 {
+    if !is_hbc_bundle(s.rn_bundle_bytes) { return 0u64 }
+    let mod_opt = hbc_parse_module(s.rn_bundle_bytes)
+    let m = match mod_opt {
+        .Some(mm) => mm,
+        .None => return 0u64,
+    }
+    let root_fid = if s.hbc_active {
+        s.hbc_root_func
+    } else {
+        match hbc_find_root_component(m) {
+            .Some(f) => f,
+            .None => return 0u64,
+        }
+    }
+
+    let envs: Vec<Vec<HbcVal>> = Vec.new()
+    envs.push(Vec.new()) // env[0] = module root sentinel
+    let st_copy: Vec<str> = Vec.with_capacity(s.hbc_state_vals.len())
+    let si: u64 = 0u64
+    while si < s.hbc_state_vals.len() { st_copy.push(s.hbc_state_vals[si].clone()); si += 1u64 }
+
+    let vm = HbcVm {
+        m: m,
+        objs: Vec.new(),
+        arrs: Vec.new(),
+        envs: envs,
+        state_vals: st_copy,
+        hook_cursor: 0u64,
+        state_dirty: false,
+    }
+    let root_el = hbc_exec_func(mut vm, root_fid, 0u32, Vec.new(), 0u32)
+
+    // Rebuild views, then persist state slots
+    s.hbc_active = true
+    s.hbc_root_func = root_fid
+    s.hbc_press_handlers = Vec.new()
+    s.hbc_input_handlers = Vec.new()
+    s.views = Vec.new()
+    s.next_node_id = 1u32
+    let wid = if s.windows.len() > 0u64 { s.windows[0u64].window_id } else { 1u32 }
+    let _ = hbc_emit_views(mut s, vm, root_el, wid, 24)
+    s.hbc_state_vals = vm.state_vals
+    if s.views.len() > 0u64 {
+        s.ui_revision += 1u64
+        session_sync_display_list(mut s, Option.None)
+    }
+    s.views.len()
+}
+
+pub fn session_dispatch_hbc_tap(mut s: SimSession, node_id: u32) -> bool {
+    if !s.hbc_active { return false }
+    let found = false
+    let cfid: u32 = 0u32
+    let env_enc: Vec<str> = Vec.new()
+    let i: u64 = 0u64
+    while i < s.hbc_press_handlers.len() {
+        if s.hbc_press_handlers[i].node_id == node_id {
+            cfid = s.hbc_press_handlers[i].func_id
+            let j: u64 = 0u64
+            while j < s.hbc_press_handlers[i].env_encoded.len() {
+                env_enc.push(s.hbc_press_handlers[i].env_encoded[j].clone())
+                j += 1u64
+            }
+            found = true
+            break
+        }
+        i += 1u64
+    }
+    if !found { return false }
+
+    let m = match hbc_parse_module(s.rn_bundle_bytes) {
+        .Some(mm) => mm,
+        .None => return false,
+    }
+    let envs: Vec<Vec<HbcVal>> = Vec.new()
+    envs.push(Vec.new()) // env[0] = module root
+    let captured: Vec<HbcVal> = Vec.with_capacity(env_enc.len())
+    let ei: u64 = 0u64
+    while ei < env_enc.len() {
+        captured.push(hbc_decode_val(env_enc[ei]))
+        ei += 1u64
+    }
+    envs.push(captured) // env[1] = closure's captured parent env
+
+    let st_copy: Vec<str> = Vec.with_capacity(s.hbc_state_vals.len())
+    let si: u64 = 0u64
+    while si < s.hbc_state_vals.len() { st_copy.push(s.hbc_state_vals[si].clone()); si += 1u64 }
+
+    let vm = HbcVm {
+        m: m,
+        objs: Vec.new(),
+        arrs: Vec.new(),
+        envs: envs,
+        state_vals: st_copy,
+        hook_cursor: 0u64,
+        state_dirty: false,
+    }
+    let _ = hbc_exec_func(mut vm, cfid, 1u32, Vec.new(), 0u32)
+    s.hbc_state_vals = vm.state_vals
+    if vm.state_dirty {
+        let _ = session_eval_rn_hbc_bundle(mut s)
+    }
+    true
+}
+
+pub fn session_dispatch_hbc_text(mut s: SimSession, node_id: u32, text: str) -> bool {
+    if !s.hbc_active { return false }
+    let i: u64 = 0u64
+    while i < s.hbc_input_handlers.len() {
+        if s.hbc_input_handlers[i].node_id == node_id {
+            let sl = s.hbc_input_handlers[i].state_slot.to_u64()
+            if sl < s.hbc_state_vals.len() {
+                s.hbc_state_vals[sl] = "s:${text}"
+                let _ = session_eval_rn_hbc_bundle(mut s)
+                return true
+            }
+        }
+        i += 1u64
+    }
+    false
+}

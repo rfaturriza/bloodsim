@@ -514,6 +514,9 @@ fn rn_parse_onpress_action(node_id: u32, fn_src: str, slots: [RnStateSlot]) -> O
 // Evaluates a Metro-compiled React Native JS bundle (`assets/index.android.bundle`)
 // and populates `source="react_native"` ViewNodes via `session_rn_create_view`.
 pub fn session_eval_rn_metro_bundle(mut s: SimSession) -> u64 {
+    if is_hbc_bundle(s.rn_bundle_bytes) {
+        return session_eval_rn_hbc_bundle(mut s)
+    }
     let bundle = s.rn_bundle_text.clone()
     if bundle.len() == 0u64 { return 0u64 }
 

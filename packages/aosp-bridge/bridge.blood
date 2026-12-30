@@ -108,6 +108,12 @@ pub struct SimSession {
     pub mode_b_reason: str,
     pub installed_packages: Vec<str>,
     pub rn_bundle_text: str,
+    pub rn_bundle_bytes: Vec<u8>,
+    pub hbc_active: bool,
+    pub hbc_root_func: u32,
+    pub hbc_state_vals: Vec<str>,
+    pub hbc_press_handlers: Vec<HbcPressHandler>,
+    pub hbc_input_handlers: Vec<HbcInputHandler>,
     pub native_libs_loaded: Vec<str>,
     pub tier2_execs: u64,
     pub tier2_cache_hits: u64,
@@ -246,6 +252,12 @@ pub fn open_session(package_name: str, initial_wall_ns: u64) -> SimSession needs
         mode_b_reason: "",
         installed_packages: [package_name.clone()],
         rn_bundle_text: "",
+        rn_bundle_bytes: Vec.new(),
+        hbc_active: false,
+        hbc_root_func: 0u32,
+        hbc_state_vals: Vec.new(),
+        hbc_press_handlers: Vec.new(),
+        hbc_input_handlers: Vec.new(),
         native_libs_loaded: Vec.new(),
         tier2_execs: 0u64,
         tier2_cache_hits: 0u64,
@@ -326,6 +338,7 @@ pub fn session_load_apk_with_assets(
     session_load_apk(mut s, apk)?
     match vm_core.apk_read_asset(raw_apk_bytes, "assets/index.android.bundle")? {
         .Some(b) => {
+            s.rn_bundle_bytes = b.clone()
             s.rn_bundle_text = std.text.from_utf8_lossy(b)
         },
         .None => {},
@@ -3052,6 +3065,9 @@ pub fn session_dispatch_tap(
         },
         .None => {},
     }
+    if s.hbc_active {
+        let _ = session_dispatch_hbc_tap(mut s, target_id)
+    }
     match lookup_u32_pair(s.compose_click_listeners, target_id) {
         .Some(fn_ref) => {
             if fn_ref != vm_core.NULL_REF {
@@ -3152,6 +3168,9 @@ pub fn session_dispatch_text(
             session_rn_handle_text(mut s, target_id, text)
         },
         .None => {},
+    }
+    if s.hbc_active {
+        let _ = session_dispatch_hbc_text(mut s, target_id, text)
     }
     match lookup_u32_pair(s.compose_text_listeners, target_id) {
         .Some(fn_ref) => {
