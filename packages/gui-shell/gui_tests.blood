@@ -160,3 +160,22 @@ test "RFC 6455 WebSocket accept key vector and masked frame roundtrip" {
     }
 }
 
+
+test "nonheadless_webview_live_html_bridge_injection_and_hydration" {
+    let w = aosp_bridge.new_webview_state()
+    aosp_bridge.webview_add_js_interface_ref(mut w, "AndroidBridge", "Lcom/bloodsim/webview/MainActivity$$AndroidBridge;", 3u32)
+    aosp_bridge.webview_load_data(
+        mut w,
+        "file:///android_asset/index.html",
+        "<html><body><input id=\"name_input\"/><p id=\"greeting_text\">Hello, Guest!</p></body></html>",
+    )
+    w.dom_nodes[0].input_value = "Rizky"
+    let _ = aosp_bridge.webview_set_dom_text(mut w, "greeting_text", "Hello, Rizky!")
+
+    let html = wp_build_live_webview_html(w)
+    assert aosp_bridge.str_index_of(html, "window['AndroidBridge']=new Proxy") >= 0
+    assert aosp_bridge.str_index_of(html, "/webview/bridge") >= 0
+    assert aosp_bridge.str_index_of(html, "/webview/sync") >= 0
+    assert aosp_bridge.str_index_of(html, "el.value='Rizky'") >= 0
+    assert aosp_bridge.str_index_of(html, "el.textContent='Hello, Rizky!'") >= 0
+}

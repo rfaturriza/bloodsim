@@ -160,8 +160,126 @@ fn wp_build_frame_json(shm_path: str) -> str needs { std.sys.Fs } fails { std.sy
     "{\"type\":\"frame\",\"magic\":\"BSIMFB01\",\"width\":${hdr.width},\"height\":${hdr.height},\"seq\":${hdr.write_seq},\"render_state\":${hdr.render_state},\"lease\":\"${wp_lease_label(hdr.input_lease)}\",\"pixels_digest\":${p_dig},\"png_bytes\":${png.len()},\"png_base64\":\"${b64}\"}"
 }
 
+
+fn wp_http_body(req: str) -> str {
+    let i: u64 = 0u64
+    while i + 3u64 < req.len() {
+        if req.byte(i) == 13u8 && req.byte(i + 1u64) == 10u8 &&
+           req.byte(i + 2u64) == 13u8 && req.byte(i + 3u64) == 10u8 {
+            return substr_from(req, i + 4u64)
+        }
+        i += 1u64
+    }
+    ""
+}
+
+fn wp_json_escape(s: str) -> str {
+    let out: Vec<u8> = Vec.with_capacity(s.len() + 8u64)
+    let i: u64 = 0u64
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == 34u8 { out.push(92u8); out.push(34u8) }
+        else if c == 92u8 { out.push(92u8); out.push(92u8) }
+        else if c == 10u8 { out.push(92u8); out.push(110u8) }
+        else if c == 13u8 { out.push(92u8); out.push(114u8) }
+        else { out.push(c) }
+        i += 1u64
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+fn wp_json_str(body: str, key: str) -> str {
+    let pat = "\"${key}\""
+    let i: u64 = 0u64
+    while i + pat.len() < body.len() {
+        let ok = true
+        let k: u64 = 0u64
+        while k < pat.len() {
+            if body.byte(i + k) != pat.byte(k) { ok = false; break }
+            k += 1u64
+        }
+        if ok {
+            let p = i + pat.len()
+            while p < body.len() && (body.byte(p) == 32u8 || body.byte(p) == 58u8) { p += 1u64 }
+            if p < body.len() && body.byte(p) == 34u8 {
+                p += 1u64
+                let out: Vec<u8> = Vec.new()
+                while p < body.len() && body.byte(p) != 34u8 {
+                    if body.byte(p) == 92u8 && p + 1u64 < body.len() {
+                        p += 1u64
+                    }
+                    out.push(body.byte(p))
+                    p += 1u64
+                }
+                return std.text.from_utf8_lossy(out)
+            }
+            return ""
+        }
+        i += 1u64
+    }
+    ""
+}
+
+fn wp_json_has_true(body: str, key: str) -> bool {
+    let pat = "\"${key}\""
+    let i: u64 = 0u64
+    while i + pat.len() < body.len() {
+        let ok = true
+        let k: u64 = 0u64
+        while k < pat.len() {
+            if body.byte(i + k) != pat.byte(k) { ok = false; break }
+            k += 1u64
+        }
+        if ok {
+            let p = i + pat.len()
+            while p < body.len() && (body.byte(p) == 32u8 || body.byte(p) == 58u8) { p += 1u64 }
+            return p + 3u64 < body.len() && body.byte(p) == 116u8 && body.byte(p + 1u64) == 114u8 &&
+                   body.byte(p + 2u64) == 117u8 && body.byte(p + 3u64) == 101u8
+        }
+        i += 1u64
+    }
+    false
+}
+
+pub fn wp_build_live_webview_html(wv: aosp_bridge.WebViewState) -> str {
+    if !wv.active {
+        return "<!doctype html><html><body style=\"font-family:sans-serif;padding:16px;color:#555\"><p>No active WebView in this session.</p></body></html>"
+    }
+    let script = std.bytes.Bytes.new()
+    script.push_str("<script>(function(){")
+    script.push_str("function bsimBridge(obj,m,args){var x=new XMLHttpRequest();x.open('POST','/webview/bridge',false);x.setRequestHeader('Content-Type','application/json');x.send(JSON.stringify({object:obj,method:m,arg:args.length>0?String(args[0]):'',has_arg:args.length>0}));try{return JSON.parse(x.responseText).result||'';}catch(e){return '';}}")
+    script.push_str("function bsimSync(p){try{fetch('/webview/sync',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(p)});}catch(e){}}")
+    let bi: u64 = 0u64
+    while bi < wv.bindings.len() {
+        let bname = wp_json_escape(wv.bindings[bi].object_name)
+        script.push_str("window['${bname}']=new Proxy({},{get:function(_,prop){return function(){return bsimBridge('${bname}',String(prop),arguments);};}});")
+        bi += 1u64
+    }
+    script.push_str("window.addEventListener('DOMContentLoaded',function(){")
+    let ni: u64 = 0u64
+    while ni < wv.dom_nodes.len() {
+        let n = wv.dom_nodes[ni]
+        if n.dom_id.len() > 0u64 {
+            let did = wp_json_escape(n.dom_id)
+            if n.role == "input" {
+                let iv = wp_json_escape(n.input_value)
+                script.push_str("(function(){var el=document.getElementById('${did}');if(el){el.value='${iv}';el.addEventListener('input',function(){bsimSync({dom_id:'${did}',value:el.value});});}})();")
+            } else if n.role == "text" {
+                let tx = wp_json_escape(n.text)
+                script.push_str("(function(){var el=document.getElementById('${did}');if(el){el.textContent='${tx}';}})();")
+            }
+        }
+        ni += 1u64
+    }
+    script.push_str("new MutationObserver(function(muts){muts.forEach(function(m){var t=m.target&&m.target.nodeType===3?m.target.parentElement:m.target;if(t&&t.id){bsimSync({dom_id:t.id,text:t.textContent||'',cookie:document.cookie||''});}});}).observe(document.body,{subtree:true,childList:true,characterData:true});")
+    script.push_str("});})();</script>")
+    let inj = script.into_str_lossy()
+    "${wv.html}
+${inj}"
+}
+
 fn wp_html_page() -> str {
-    "<!doctype html><html><head><meta charset=\"utf-8\"><title>BloodSim Live Preview</title><style>body{background:#111;color:#eee;font-family:sans-serif;text-align:center;margin:20px}canvas{border:1px solid #444;cursor:crosshair}button{margin:4px;padding:6px 12px}</style></head><body><h2>BloodSim Live Preview (BSIMFB01)</h2><div id=\"meta\">connecting...</div><div><button onclick=\"send('PAUSE')\">Pause</button><button onclick=\"send('TAKEOVER')\">Take Over</button><button onclick=\"send('HANDBACK')\">Hand Back</button><button onclick=\"send('KEY BACK')\">Back</button></div><br><canvas id=\"fb\" width=\"360\" height=\"640\"></canvas><script>const cv=document.getElementById('fb'),ctx=cv.getContext('2d'),meta=document.getElementById('meta');const ws=new WebSocket('ws://'+location.host+'/ws');function send(c){ws.send(c);}ws.onmessage=(e)=>{const m=JSON.parse(e.data);if(m.type==='frame'){meta.textContent='seq='+m.seq+' lease='+m.lease+' '+m.width+'x'+m.height;const img=new Image();img.onload=()=>{cv.width=m.width;cv.height=m.height;ctx.drawImage(img,0,0);};img.src='data:image/png;base64,'+m.png_base64;}};cv.onclick=(e)=>{const r=cv.getBoundingClientRect();send('TAP '+Math.round(e.clientX-r.left)+' '+Math.round(e.clientY-r.top));};</script></body></html>"
+    "<!doctype html><html><head><meta charset=\"utf-8\"><title>BloodSim Live Preview &amp; WebView Takeover</title><style>body{background:#111;color:#eee;font-family:sans-serif;text-align:center;margin:20px}canvas,iframe{border:1px solid #444;background:#fff}canvas{cursor:crosshair}button,a.btn{margin:4px;padding:6px 12px;color:#eee;background:#222;border:1px solid #555;text-decoration:none;cursor:pointer}.row{display:flex;justify-content:center;gap:20px;flex-wrap:wrap;margin-top:12px}</style></head><body><h2>BloodSim Live Preview &amp; Non-Headless WebView Takeover</h2><div id=\"meta\">connecting...</div><div><button onclick=\"send('PAUSE')\">Pause</button><button onclick=\"send('TAKEOVER')\">Take Over</button><button onclick=\"send('HANDBACK')\">Hand Back</button><button onclick=\"send('KEY BACK')\">Back</button><button onclick=\"document.getElementById('wv').src='/webview?t='+Date.now()\">Reload WebView</button><a class=\"btn\" href=\"/webview\" target=\"_blank\">Open Full WebView</a></div><div class=\"row\"><div><div>Framebuffer (BSIMFB01)</div><canvas id=\"fb\" width=\"360\" height=\"640\"></canvas></div><div><div>Live Non-Headless WebView (Human Takeover)</div><iframe id=\"wv\" src=\"/webview\" width=\"360\" height=\"640\"></iframe></div></div><script>const cv=document.getElementById('fb'),ctx=cv.getContext('2d'),meta=document.getElementById('meta');const ws=new WebSocket('ws://'+location.host+'/ws');function send(c){ws.send(c);}ws.onmessage=(e)=>{const m=JSON.parse(e.data);if(m.type==='frame'){meta.textContent='seq='+m.seq+' lease='+m.lease+' '+m.width+'x'+m.height;const img=new Image();img.onload=()=>{cv.width=m.width;cv.height=m.height;ctx.drawImage(img,0,0);};img.src='data:image/png;base64,'+m.png_base64;}};cv.onclick=(e)=>{const r=cv.getBoundingClientRect();send('TAP '+Math.round(e.clientX-r.left)+' '+Math.round(e.clientY-r.top));};</script></body></html>"
 }
 
 fn wp_send_http_bytes(fd: std.os.Fd, status: str, ctype: str, body: [u8]) needs { std.sys.Net } fails { std.sys.IoError } {
@@ -271,6 +389,28 @@ pub fn run_web_preview_server(
             let n = std.sys.Net.recv_upto(conn, mut req_buf, 16384u64)?
             if n == 0u64 { continue }
             let req = req_buf.into_str_lossy()
+            match wp_header_value(req, "content-length") {
+                .Some(cl_s) => {
+                    let want_cl: u64 = 0u64
+                    let ci: u64 = 0u64
+                    while ci < cl_s.len() {
+                        let c = cl_s.byte(ci)
+                        if c >= 48u8 && c <= 57u8 { want_cl = want_cl * 10u64 + (c - 48u8).to_u64() }
+                        ci += 1u64
+                    }
+                    let cur_body = wp_http_body(req)
+                    let reads: u32 = 0u32
+                    while cur_body.len() < want_cl && reads < 8u32 {
+                        let more = std.bytes.Bytes.new()
+                        let mn = try { std.sys.Net.recv_upto(conn, mut more, want_cl - cur_body.len())? } catch { _ => 0u64 }
+                        if mn == 0u64 { break }
+                        req = "${req}${more.into_str_lossy()}"
+                        cur_body = wp_http_body(req)
+                        reads += 1u32
+                    }
+                },
+                .None => {},
+            }
             let req_line = wp_first_line(req)
 
             if str_starts(req_line, "GET /ws") {
@@ -315,6 +455,63 @@ pub fn run_web_preview_server(
                         wp_send_http_bytes(conn, "400 Bad Request", "text/plain", std.bytes.of_str("missing Sec-WebSocket-Key"))?
                     },
                 }
+            } else if str_starts(req_line, "GET /webview") {
+                let wv_html = "<!doctype html><html><body><p>No session attached.</p></body></html>"
+                match move ctrl_opt {
+                    .Some(ctrl) => {
+                        wv_html = wp_build_live_webview_html(ctrl.session.webview)
+                        ctrl_opt = Option.Some(ctrl)
+                    },
+                    .None => { ctrl_opt = Option.None },
+                }
+                wp_send_http_bytes(conn, "200 OK", "text/html; charset=utf-8", std.bytes.of_str(wv_html))?
+            } else if str_starts(req_line, "POST /webview/bridge") {
+                let body = wp_http_body(req)
+                let obj_nm = wp_json_str(body, "object")
+                let m_nm = wp_json_str(body, "method")
+                let arg_s = wp_json_str(body, "arg")
+                let has_a = wp_json_has_true(body, "has_arg")
+                let out_json = "{\"status\":\"error\",\"result\":\"\"}"
+                match move ctrl_opt {
+                    .Some(ctrl) => {
+                        let res_s = aosp_bridge.session_invoke_webview_bridge(mut ctrl.session, obj_nm, m_nm, arg_s, has_a)
+                        aosp_bridge.session_sync_webview_nodes(mut ctrl.session)
+                        ctrl.session.ui_revision += 1u64
+                        let _ = try { publish_if_live(mut ctrl, shm_path, mut write_seq)? } catch { _ => {} }
+                        out_json = "{\"status\":\"ok\",\"result\":\"${wp_json_escape(res_s)}\",\"ui_revision\":${ctrl.session.ui_revision}}"
+                        ctrl_opt = Option.Some(ctrl)
+                    },
+                    .None => { ctrl_opt = Option.None },
+                }
+                wp_send_http_bytes(conn, "200 OK", "application/json", std.bytes.of_str(out_json))?
+            } else if str_starts(req_line, "POST /webview/sync") {
+                let body = wp_http_body(req)
+                let dom_id = wp_json_str(body, "dom_id")
+                let val_s = wp_json_str(body, "value")
+                let txt_s = wp_json_str(body, "text")
+                let ck_s = wp_json_str(body, "cookie")
+                let out_json = "{\"status\":\"error\"}"
+                match move ctrl_opt {
+                    .Some(ctrl) => {
+                        if dom_id.len() > 0u64 {
+                            if val_s.len() > 0u64 {
+                                let _ = aosp_bridge.webview_set_input_value(mut ctrl.session.webview, dom_id, val_s)
+                            } else if txt_s.len() > 0u64 {
+                                let _ = aosp_bridge.webview_set_dom_text(mut ctrl.session.webview, dom_id, txt_s)
+                            }
+                        }
+                        if ck_s.len() > 0u64 {
+                            aosp_bridge.webview_set_cookie(mut ctrl.session.webview, ctrl.session.webview.current_url, "session", ck_s)
+                        }
+                        aosp_bridge.session_sync_webview_nodes(mut ctrl.session)
+                        ctrl.session.ui_revision += 1u64
+                        let _ = try { publish_if_live(mut ctrl, shm_path, mut write_seq)? } catch { _ => {} }
+                        out_json = "{\"status\":\"ok\",\"ui_revision\":${ctrl.session.ui_revision}}"
+                        ctrl_opt = Option.Some(ctrl)
+                    },
+                    .None => { ctrl_opt = Option.None },
+                }
+                wp_send_http_bytes(conn, "200 OK", "application/json", std.bytes.of_str(out_json))?
             } else if str_starts(req_line, "GET /status") {
                 let (hdr, rgba) = fs_shm_read_active_frame(shm_path)?
                 let p_dig = render_pipeline.pixels_fnv1a_digest(rgba)

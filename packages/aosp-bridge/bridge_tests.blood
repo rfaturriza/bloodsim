@@ -767,3 +767,36 @@ test "rn_hbc_magic_and_slp_helpers" {
     while hdr.len() < 128u64 { hdr.push(0u8) }
     assert is_hbc_bundle(hdr)
 }
+
+
+test "webview_onclick_and_js_bridge_action" {
+    let w = new_webview_state()
+    webview_add_js_interface_ref(mut w, "AndroidBridge", "Lcom/bloodsim/webview/MainActivity$$AndroidBridge;", 7u32)
+    webview_load_data(
+        mut w,
+        "file:///android_asset/index.html",
+        "<html><body><p id=\"count_text\">Count: 0</p><button id=\"btn_increment\" onclick=\"document.getElementById('count_text').textContent = window.AndroidBridge.increment()\">Increment</button><input id=\"name_input\" placeholder=\"Enter name\"/><button id=\"btn_greet\" onclick=\"document.getElementById('greeting_text').textContent = window.AndroidBridge.greet(document.getElementById('name_input').value)\">Greet</button><p id=\"greeting_text\">Hello, Guest!</p></body></html>",
+    )
+    assert w.active
+    assert w.dom_nodes.len() == 5u64
+    assert w.dom_nodes[1].dom_id == "btn_increment"
+    assert w.dom_nodes[1].onclick.len() > 0u64
+
+    let act1 = webview_eval_js_action(mut w, w.dom_nodes[1].onclick)
+    assert act1.bridge_object == "AndroidBridge"
+    assert act1.bridge_obj_ref == 7u32
+    assert act1.bridge_method == "increment"
+    assert !act1.has_arg
+    assert act1.target_dom_id == "count_text"
+    assert webview_set_dom_text(mut w, act1.target_dom_id, "Count: 1")
+    assert webview_get_dom_value(w, "count_text") == "Count: 1"
+
+    // Set input value and verify argument extraction in onclick JS expression
+    w.dom_nodes[2].input_value = "Rizky"
+    let act2 = webview_eval_js_action(mut w, w.dom_nodes[3].onclick)
+    assert act2.bridge_object == "AndroidBridge"
+    assert act2.bridge_method == "greet"
+    assert act2.has_arg
+    assert act2.bridge_arg == "Rizky"
+    assert act2.target_dom_id == "greeting_text"
+}

@@ -132,6 +132,7 @@ pub struct SimSession {
     pub webview: WebViewState,
     pub manifest_info: Option<ManifestInfo>,
     pub apk_layouts: Vec<(str, Vec<u8>)>,
+    pub apk_assets: Vec<(str, Vec<u8>)>,
     pub view_res_ids: Vec<(u32, u32)>,
     pub view_obj_to_node: Vec<(u32, u32)>,
     pub view_click_listeners: Vec<(u32, u32)>,
@@ -276,6 +277,7 @@ pub fn open_session(package_name: str, initial_wall_ns: u64) -> SimSession needs
         webview: new_webview_state(),
         manifest_info: Option.None,
         apk_layouts: Vec.new(),
+        apk_assets: Vec.new(),
         view_res_ids: Vec.new(),
         view_obj_to_node: Vec.new(),
         view_click_listeners: Vec.new(),
@@ -344,6 +346,19 @@ pub fn session_load_apk_with_assets(
         .None => {},
     }
     let layouts = vm_core.apk_read_entries_by_prefix(raw_apk_bytes, "res/layout", ".xml")?
+    s.apk_assets.clear()
+    let html_assets = vm_core.apk_read_entries_by_prefix(raw_apk_bytes, "assets/", ".html")?
+    let hai: u64 = 0u64
+    while hai < html_assets.len() {
+        s.apk_assets.push((html_assets[hai].path.clone(), html_assets[hai].bytes.clone()))
+        hai += 1u64
+    }
+    let htm_assets = vm_core.apk_read_entries_by_prefix(raw_apk_bytes, "assets/", ".htm")?
+    let hti: u64 = 0u64
+    while hti < htm_assets.len() {
+        s.apk_assets.push((htm_assets[hti].path.clone(), htm_assets[hti].bytes.clone()))
+        hti += 1u64
+    }
     s.apk_layouts.clear()
     let li: u64 = 0u64
     while li < layouts.len() {
@@ -638,6 +653,65 @@ fn set_i32_u32(mut pairs: Vec<(i32, u32)>, key: i32, val: u32) {
         i += 1u64
     }
     pairs.push((key, val))
+}
+
+pub fn session_invoke_webview_bridge(
+    mut s: SimSession,
+    obj_name: str,
+    method_name: str,
+    arg: str,
+    has_arg: bool,
+) -> str needs { std.sys.Fs } {
+    let cls_name = ""
+    let obj_ref: u32 = 0u32
+    let bi: u64 = 0u64
+    while bi < s.webview.bindings.len() {
+        if s.webview.bindings[bi].object_name == obj_name {
+            cls_name = s.webview.bindings[bi].class_name.clone()
+            obj_ref = s.webview.bindings[bi].obj_ref
+            break
+        }
+        bi += 1u64
+    }
+    if cls_name.len() == 0u64 { return "" }
+    let inv_args: Vec<vm_core.Val> = Vec.new()
+    if obj_ref != 0u32 { inv_args.push(vm_core.Val.Ref(obj_ref)) }
+    if has_arg {
+        let aref = vm_core.alloc_string(mut s.vm.heap, arg)
+        inv_args.push(vm_core.Val.Ref(aref))
+    }
+    let shorty = if has_arg { "LL" } else { "L" }
+    let res_val = try {
+        session_invoke(mut s, cls_name.clone(), method_name.clone(), shorty, inv_args)?
+    } catch {
+        vm_core.VmError.MethodNotFound(_) => {
+            let shorty_v = if has_arg { "VL" } else { "V" }
+            try {
+                session_invoke(mut s, cls_name, method_name, shorty_v, inv_args)?
+            } catch {
+                _ => vm_core.Val.Int(0),
+            }
+        },
+        _ => vm_core.Val.Int(0),
+    }
+    let rref = vm_core.val_as_ref(res_val)
+    if rref != vm_core.NULL_REF && vm_core.is_string_ref(rref) {
+        return vm_core.get_string(s.vm.heap, rref)
+    }
+    ""
+}
+
+fn session_lookup_apk_asset_text(s: SimSession, asset_rel: str) -> Option<str> {
+    let want = "assets/${asset_rel}"
+    let i: u64 = 0u64
+    while i < s.apk_assets.len() {
+        let (p, b) = s.apk_assets[i]
+        if p == want || p == asset_rel {
+            return Option.Some(std.text.from_utf8_lossy(b))
+        }
+        i += 1u64
+    }
+    Option.None
 }
 
 pub fn session_sync_webview_nodes(mut s: SimSession) {
@@ -2107,11 +2181,22 @@ fn handle_native_call(
         }
     }
 
-    // ---------- android.webkit.WebView & CookieManager ----------
+    // ---------- android.webkit.WebView, WebSettings, Clients & CookieManager ----------
+    if class_name == "Landroid/webkit/WebSettings;" || class_name == "Landroid/webkit/WebViewClient;" || class_name == "Landroid/webkit/WebChromeClient;" {
+        if method_name == "getUserAgentString" {
+            return vm_core.Val.Ref(vm_core.alloc_string(mut s.vm.heap, "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 BloodSimWebView"))
+        }
+        return vm_core.Val.Int(0)
+    }
     if class_name == "Landroid/webkit/CookieManager;" {
-        if method_name == "setCookie" && args.len() >= 2u64 {
-            let domain = vm_core.get_string(s.vm.heap, vm_core.val_as_ref(args[0]))
-            let kv = vm_core.get_string(s.vm.heap, vm_core.val_as_ref(args[1]))
+        if method_name == "getInstance" {
+            return vm_core.Val.Ref(vm_core.alloc_object(mut s.vm.heap, 1u32, 0u64))
+        }
+        let has_this = args.len() >= 1u64 && !vm_core.is_string_ref(vm_core.val_as_ref(args[0]))
+        let base_i: u64 = if has_this { 1u64 } else { 0u64 }
+        if method_name == "setCookie" && args.len() >= base_i + 2u64 {
+            let domain = vm_core.get_string(s.vm.heap, vm_core.val_as_ref(args[base_i]))
+            let kv = vm_core.get_string(s.vm.heap, vm_core.val_as_ref(args[base_i + 1u64]))
             let eq = str_index_of(kv, "=")
             if eq > 0 {
                 webview_set_cookie(mut s.webview, domain, str_substr(kv, 0u64, eq.to_u64()), str_substr(kv, eq.to_u64() + 1u64, kv.len()))
@@ -2120,40 +2205,90 @@ fn handle_native_call(
             }
             return vm_core.Val.Int(0)
         }
-        if method_name == "getCookie" && args.len() >= 1u64 {
-            let url = vm_core.get_string(s.vm.heap, vm_core.val_as_ref(args[0]))
+        if method_name == "getCookie" && args.len() >= base_i + 1u64 {
+            let url = vm_core.get_string(s.vm.heap, vm_core.val_as_ref(args[base_i]))
             return vm_core.Val.Ref(vm_core.alloc_string(mut s.vm.heap, webview_get_cookie_header(s.webview, url)))
         }
+        return vm_core.Val.Int(0)
     }
     if class_name == "Landroid/webkit/WebView;" {
-        if method_name == "loadData" && args.len() >= 2u64 {
-            let base_url = vm_core.get_string(s.vm.heap, vm_core.val_as_ref(args[0]))
-            let html = vm_core.get_string(s.vm.heap, vm_core.val_as_ref(args[1]))
-            webview_load_data(mut s.webview, base_url, html)
+        if method_name == "<init>" || method_name == "setWebViewClient" || method_name == "setWebChromeClient" || method_name == "destroy" {
+            return vm_core.Val.Int(0)
+        }
+        if method_name == "getSettings" {
+            return vm_core.Val.Ref(vm_core.alloc_object(mut s.vm.heap, 1u32, 0u64))
+        }
+        let has_this = args.len() >= 1u64 && !vm_core.is_string_ref(vm_core.val_as_ref(args[0]))
+        let base_i: u64 = if has_this { 1u64 } else { 0u64 }
+        if method_name == "loadDataWithBaseURL" && args.len() >= base_i + 2u64 {
+            let base_url = vm_core.get_string(s.vm.heap, vm_core.val_as_ref(args[base_i]))
+            let html = vm_core.get_string(s.vm.heap, vm_core.val_as_ref(args[base_i + 1u64]))
+            webview_load_data(mut s.webview, if base_url.len() > 0u64 { base_url } else { "about:blank" }, html)
             session_sync_webview_nodes(mut s)
             return vm_core.Val.Int(0)
         }
-        if method_name == "loadUrl" && args.len() >= 1u64 {
-            let url = vm_core.get_string(s.vm.heap, vm_core.val_as_ref(args[0]))
-            let (_rc, rtt_ms) = webview_load_url_via_simnet(mut s.webview, mut s.sim_net, url)
-            if rtt_ms > 0u64 {
-                let _ = vm_core.sched_advance_ms(mut s.vm.scheduler, rtt_ms)
-                s.db.set_clock_wall_ns(s.vm.scheduler.clock.wall_ns.to_i64())
+        if method_name == "loadData" && args.len() >= base_i + 2u64 {
+            if has_this {
+                let html = vm_core.get_string(s.vm.heap, vm_core.val_as_ref(args[base_i]))
+                webview_load_data(mut s.webview, "about:blank", html)
+            } else {
+                let base_url = vm_core.get_string(s.vm.heap, vm_core.val_as_ref(args[0]))
+                let html = vm_core.get_string(s.vm.heap, vm_core.val_as_ref(args[1]))
+                webview_load_data(mut s.webview, base_url, html)
             }
             session_sync_webview_nodes(mut s)
             return vm_core.Val.Int(0)
         }
-        if method_name == "addJavascriptInterface" && args.len() >= 2u64 {
-            let obj_name = vm_core.get_string(s.vm.heap, vm_core.val_as_ref(args[0]))
-            let cls_name = vm_core.get_string(s.vm.heap, vm_core.val_as_ref(args[1]))
-            webview_add_js_interface(mut s.webview, obj_name, cls_name)
+        if method_name == "loadUrl" && args.len() >= base_i + 1u64 {
+            let url = vm_core.get_string(s.vm.heap, vm_core.val_as_ref(args[base_i]))
+            let asset_prefix = "file:///android_asset/"
+            if str_index_of(url, asset_prefix) == 0 {
+                let rel = str_substr(url, asset_prefix.len(), url.len())
+                match session_lookup_apk_asset_text(s, rel) {
+                    .Some(html) => {
+                        webview_load_data(mut s.webview, url, html)
+                    },
+                    .None => {
+                        let (_rc, _rtt) = webview_load_url_via_simnet(mut s.webview, mut s.sim_net, url)
+                    },
+                }
+            } else {
+                let (_rc, rtt_ms) = webview_load_url_via_simnet(mut s.webview, mut s.sim_net, url)
+                if rtt_ms > 0u64 {
+                    let _ = vm_core.sched_advance_ms(mut s.vm.scheduler, rtt_ms)
+                    s.db.set_clock_wall_ns(s.vm.scheduler.clock.wall_ns.to_i64())
+                }
+            }
+            session_sync_webview_nodes(mut s)
             return vm_core.Val.Int(0)
         }
-        if method_name == "evaluateJavascript" && args.len() >= 1u64 {
-            let script = vm_core.get_string(s.vm.heap, vm_core.val_as_ref(args[0]))
-            let (js_res, _cb_opt) = webview_eval_js(mut s.webview, script)
+        if method_name == "addJavascriptInterface" && args.len() >= base_i + 2u64 {
+            if has_this {
+                let obj_ref = vm_core.val_as_ref(args[base_i])
+                let obj_name = vm_core.get_string(s.vm.heap, vm_core.val_as_ref(args[base_i + 1u64]))
+                let cid = vm_core.obj_class_id(s.vm.heap, obj_ref).to_u64()
+                let cls_name = if cid < s.vm.classes.len() { s.vm.classes[cid].name.clone() } else { "" }
+                webview_add_js_interface_ref(mut s.webview, obj_name, cls_name, obj_ref)
+            } else {
+                let obj_name = vm_core.get_string(s.vm.heap, vm_core.val_as_ref(args[0]))
+                let cls_name = vm_core.get_string(s.vm.heap, vm_core.val_as_ref(args[1]))
+                webview_add_js_interface(mut s.webview, obj_name, cls_name)
+            }
+            return vm_core.Val.Int(0)
+        }
+        if method_name == "evaluateJavascript" && args.len() >= base_i + 1u64 {
+            let script = vm_core.get_string(s.vm.heap, vm_core.val_as_ref(args[base_i]))
+            let act = webview_eval_js_action(mut s.webview, script)
+            let out_res = act.result.clone()
+            if act.bridge_method.len() > 0u64 {
+                let dex_res = session_invoke_webview_bridge(mut s, act.bridge_object, act.bridge_method, act.bridge_arg, act.has_arg)
+                if act.target_dom_id.len() > 0u64 {
+                    let _ = webview_set_dom_text(mut s.webview, act.target_dom_id, dex_res.clone())
+                }
+                if dex_res.len() > 0u64 { out_res = dex_res }
+            }
             session_sync_webview_nodes(mut s)
-            return vm_core.Val.Ref(vm_core.alloc_string(mut s.vm.heap, js_res))
+            return vm_core.Val.Ref(vm_core.alloc_string(mut s.vm.heap, out_res))
         }
         if method_name == "goBack" {
             let ok = webview_go_back(mut s.webview)
@@ -2995,6 +3130,7 @@ pub fn session_dispatch_tap(
     s.focused_node_id = target_id
     if s.webview.active && tag.len() > 0u64 {
         let nav_href = ""
+        let onclick_js = ""
         let is_wv_node = false
         let wi: u64 = 0u64
         while wi < s.webview.dom_nodes.len() {
@@ -3003,9 +3139,22 @@ pub fn session_dispatch_tap(
                 if s.webview.dom_nodes[wi].href.len() > 0u64 {
                     nav_href = s.webview.dom_nodes[wi].href.clone()
                 }
+                if s.webview.dom_nodes[wi].onclick.len() > 0u64 {
+                    onclick_js = s.webview.dom_nodes[wi].onclick.clone()
+                }
                 break
             }
             wi += 1u64
+        }
+        if is_wv_node && onclick_js.len() > 0u64 {
+            let act = webview_eval_js_action(mut s.webview, onclick_js)
+            if act.bridge_method.len() > 0u64 {
+                let dex_res = session_invoke_webview_bridge(mut s, act.bridge_object, act.bridge_method, act.bridge_arg, act.has_arg)
+                if act.target_dom_id.len() > 0u64 {
+                    let _ = webview_set_dom_text(mut s.webview, act.target_dom_id, dex_res)
+                }
+            }
+            session_sync_webview_nodes(mut s)
         }
         if is_wv_node && nav_href.len() > 0u64 {
             let (_rc, rtt_ms) = webview_load_url_via_simnet(mut s.webview, mut s.sim_net, nav_href)
