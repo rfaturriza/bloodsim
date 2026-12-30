@@ -718,3 +718,37 @@ test "Flutter 3.x wire updateSemantics decoder parses nodes, propagates parent i
         assert s.views[2].text == "Count: 1"
     }
 }
+
+
+test "flutter_mcp_tap_and_type_text_queue" {
+    provide { std.sys.MemFs() } {
+        let s = open_session("com.bloodsim.flutter.mcp", 1700000000000000000u64)?
+        defer { close_session(move s) }
+        let pkt: Vec<u8> = Vec.new()
+        // Parent Semantics(identifier: 'btn_increment') -> child button sem_id=6
+        append_flutter_wire_node(mut pkt, 5, 0, 0, 0, -1, 0x43A40000, 0x42400000, [6])
+        append_flutter_wire_node(mut pkt, 6, 0x000000C8, 1, -1, 1, 0x43A40000, 0x42400000, [])
+        // TextField node sem_id=8: flags=0x10 (isTextField), identifier='name_input', label='Enter name'
+        append_flutter_wire_node(mut pkt, 8, 0x00000010, 1, 2, 3, 0x43A40000, 0x42400000, [])
+
+        let n = session_apply_flutter_wire_semantics_packet(mut s, pkt, ["btn_increment", "Increment", "name_input", "Enter name"])
+        assert n == 3u64
+        let rev0 = s.ui_revision
+        assert rev0 >= 1u64
+
+        // Tap button view[1] (sem_id=6)
+        let (hit, _nid, _l, _t, _r, _b) = session_dispatch_tap(mut s, Option.Some(s.views[1].node_id), 100, 24, Option.None)?
+        assert hit
+        assert s.flutter_dispatched_actions.len() == 1u64
+        let (sid0, act0, _pay0) = s.flutter_dispatched_actions[0]
+        assert sid0 == 6 && act0 == 1
+
+        // Type text into name_input (view[2], sem_id=8)
+        let ok_txt = session_dispatch_text(mut s, Option.Some(s.views[2].node_id), "Rizky", Option.None)?
+        assert ok_txt
+        assert s.flutter_dispatched_actions.len() == 2u64
+        let (sid1, act1, pay1) = s.flutter_dispatched_actions[1]
+        assert sid1 == 8 && act1 == (1 << 20) && pay1 == "Rizky"
+        assert s.ui_revision > rev0
+    }
+}
