@@ -626,6 +626,304 @@ fn str_in_vec(list: [str], item: str) -> bool {
     false
 }
 
+
+
+fn ensure_android_font_root() needs { std.sys.Fs } {
+    let xml_path = "/tmp/bloodsim_android_root/etc/fonts.xml"
+    let ttf_path = "/tmp/bloodsim_android_root/fonts/Roboto-Regular.ttf"
+    let has_xml = try { std.sys.Fs.exists(xml_path)? } catch { _ => false }
+    let has_ttf = try { std.sys.Fs.exists(ttf_path)? } catch { _ => false }
+    if has_xml && has_ttf { return }
+    let _ = try { std.sys.Fs.make_dir_all("/tmp/bloodsim_android_root/etc")? } catch { _ => {} }
+    let _ = try { std.sys.Fs.make_dir_all("/tmp/bloodsim_android_root/fonts")? } catch { _ => {} }
+    if !has_xml {
+        let xml = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<familyset version=\"22\">\n  <family name=\"sans-serif\">\n    <font weight=\"400\" style=\"normal\">Roboto-Regular.ttf</font>\n  </family>\n</familyset>\n"
+        let _ = try { std.sys.Fs.write(xml_path, std.bytes.of_str(xml))? } catch { _ => {} }
+    }
+    if !has_ttf {
+        let candidates = [
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+            "/usr/share/fonts/TTF/DejaVuSans.ttf",
+            "/usr/share/fonts/dejavu/DejaVuSans.ttf",
+            "/System/Library/Fonts/Helvetica.ttc",
+        ]
+        let ci: u64 = 0u64
+        while ci < candidates.len() {
+            let ok = try { std.sys.Fs.exists(candidates[ci])? } catch { _ => false }
+            if ok {
+                let font_bytes: Vec<u8> = try { std.sys.Fs.read_regular_bounded(candidates[ci], 32u64 * 1024u64 * 1024u64)?.into_vec() } catch { _ => Vec.new() }
+                if font_bytes.len() > 0u64 {
+                    let _ = try { std.sys.Fs.write(ttf_path, font_bytes)? } catch { _ => {} }
+                    break
+                }
+            }
+            ci += 1u64
+        }
+    }
+}
+
+fn encode_flutter_standard_string(text: str) -> Vec<u8> {
+    let n = text.len()
+    let out: Vec<u8> = Vec.with_capacity(n + 6u64)
+    out.push(7u8) // StandardMessageCodec valueString = 7
+    if n < 254u64 {
+        out.push(n.to_u8())
+    } else if n < 65536u64 {
+        out.push(254u8)
+        out.push((n & 0xFFu64).to_u8())
+        out.push(((n >> 8u64) & 0xFFu64).to_u8())
+    } else {
+        out.push(255u8)
+        out.push((n & 0xFFu64).to_u8())
+        out.push(((n >> 8u64) & 0xFFu64).to_u8())
+        out.push(((n >> 16u64) & 0xFFu64).to_u8())
+        out.push(((n >> 24u64) & 0xFFu64).to_u8())
+    }
+    let i: u64 = 0u64
+    while i < n {
+        out.push(text.byte(i))
+        i += 1u64
+    }
+    out
+}
+
+fn flutter_pump_frames(
+    mut reg: elf_abi.ElfRegistry,
+    shell_id: i64,
+    j_meths: [(u64, u64, str, str)],
+    mut s: aosp_bridge.SimSession,
+    vsync_in: u64,
+    sem_in: u64,
+    max_rounds: u64,
+    stop_on_sem: bool,
+) -> (u64, u64) needs { ffi_external.PosixExec, ffi_external.WinExec, ffi_external.DarwinJit } {
+    let vsync_n = vsync_in
+    let sem_n = sem_in
+    let prev_sem = sem_in
+    let r: u64 = 0u64
+    while r < max_rounds {
+        if stop_on_sem && sem_n > prev_sem { break }
+        let p: u64 = 0u64
+        while p < 12u64 {
+            let _ = ffi_external.shim_poll_alooper(reg.shim, 8)
+            p += 1u64
+        }
+        let ups = ffi_external.shim_drain_jni_upcalls(reg.shim)
+        let ui: u64 = 0u64
+        while ui < ups.len() {
+            let u = ups[ui]
+            let mname = "?"
+            let mj: u64 = 0u64
+            while mj < j_meths.len() {
+                let (mid, _mc, mn, _ms) = j_meths[mj]
+                if mid == u.method_id { mname = mn.clone(); break }
+                mj += 1u64
+            }
+            if mname == "asyncWaitForVsync" && u.arg0 != 0u64 {
+                let _ = elf_abi.elf_registry_call_jni_8(
+                    mut reg, "nativeOnVsync", 1u64,
+                    0i64, 16666667i64, u.arg0.to_i64(), 0i64, 0i64, 0i64,
+                )
+                vsync_n += 1u64
+            } else if mname == "updateSemantics" {
+                sem_n += 1u64
+                let sbuf = ffi_external.shim_read_jni_direct_buffer(reg.shim, u.arg0)
+                let sstrs = ffi_external.shim_read_jni_string_array(reg.shim, u.arg1)
+                let _ = aosp_bridge.session_apply_flutter_wire_semantics_packet(mut s, sbuf, sstrs)
+                aosp_bridge.session_sync_display_list(mut s, Option.None)
+            }
+            ui += 1u64
+        }
+        r += 1u64
+    }
+    (vsync_n, sem_n)
+}
+
+fn flutter_dispatch_live_action(
+    mut reg: elf_abi.ElfRegistry,
+    shell_id: i64,
+    j_meths: [(u64, u64, str, str)],
+    mut s: aosp_bridge.SimSession,
+    sem_id: i32,
+    action: i32,
+    payload: str,
+    vsync_in: u64,
+    sem_in: u64,
+) -> (u64, u64) needs { ffi_external.PosixExec, ffi_external.WinExec, ffi_external.DarwinJit } {
+    let vs = vsync_in
+    let sm = sem_in
+    if action == (1 << 20) {
+        // Focus TextField first via SemanticsAction.TAP (1), then dispatch Flutter 3.24 SemanticsAction.setText (1 << 21)
+        let _ = elf_abi.elf_registry_call_jni_8(
+            mut reg, "nativeDispatchSemanticsAction", 1u64,
+            shell_id, sem_id.to_i64(), 1i64, 0i64, 0i64, 0i64,
+        )
+        let _ = elf_abi.elf_registry_call_jni_8(mut reg, "nativeScheduleFrame", 1u64, shell_id, 0i64, 0i64, 0i64, 0i64, 0i64)
+        let (v1, s1) = flutter_pump_frames(mut reg, shell_id, j_meths, mut s, vs, sm, 3u64, true)
+        vs = v1
+        sm = s1
+        let enc = encode_flutter_standard_string(payload)
+        let j_buf = ffi_external.shim_alloc_jni_direct_buffer(reg.shim, enc)
+        let _ = elf_abi.elf_registry_call_jni_8(
+            mut reg, "nativeDispatchSemanticsAction", 1u64,
+            shell_id, sem_id.to_i64(), 2097152i64, j_buf.to_i64(), enc.len().to_i64(), 0i64,
+        )
+        let _ = elf_abi.elf_registry_call_jni_8(mut reg, "nativeScheduleFrame", 1u64, shell_id, 0i64, 0i64, 0i64, 0i64, 0i64)
+        flutter_pump_frames(mut reg, shell_id, j_meths, mut s, vs, sm, 6u64, true)
+    } else {
+        let _ = elf_abi.elf_registry_call_jni_8(
+            mut reg, "nativeDispatchSemanticsAction", 1u64,
+            shell_id, sem_id.to_i64(), action.to_i64(), 0i64, 0i64, 0i64,
+        )
+        let _ = elf_abi.elf_registry_call_jni_8(mut reg, "nativeScheduleFrame", 1u64, shell_id, 0i64, 0i64, 0i64, 0i64, 0i64)
+        flutter_pump_frames(mut reg, shell_id, j_meths, mut s, vs, sm, 6u64, true)
+    }
+}
+
+fn run_flutter_live_mcp_loop(
+    mut ctrl: mcp_adb.McpController,
+    raw_bytes: [u8],
+) needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio, ffi_external.PosixExec, ffi_external.WinExec, ffi_external.DarwinJit, ffi_external.CApiDynLib } fails { std.sys.IoError, mcp.Error, vm_core.ApkError, vm_core.VmError, elf_abi.ElfLoadError, bsqlite.Error, zip.Error } {
+    let host_abi = elf_abi.host_expected_android_abi()
+    let prefix = "lib/${host_abi}/"
+    let all_libs = vm_core.apk_extract_native_libs(raw_bytes)?
+    let matched: Vec<vm_core.ApkRawEntry> = Vec.new()
+    let i: u64 = 0u64
+    while i < all_libs.len() {
+        let p = all_libs[i].path
+        if p.len() > prefix.len() {
+            let ok = true
+            let k: u64 = 0u64
+            while k < prefix.len() {
+                if p.byte(k) != prefix.byte(k) { ok = false; break }
+                k += 1u64
+            }
+            if ok { matched.push(all_libs[i].clone()) }
+        }
+        i += 1u64
+    }
+    let reg = elf_abi.elf_registry_new()?
+    defer { elf_abi.elf_registry_free(move reg) }
+
+    ensure_android_font_root()
+    let libapp_path = "/tmp/bloodsim_flutter_libapp.so"
+    let mi: u64 = 0u64
+    while mi < matched.len() {
+        let bn = lib_basename(matched[mi].path)
+        if bn == "libapp.so" {
+            let _ = try { std.sys.Fs.write(libapp_path, matched[mi].bytes)? } catch { _ => {} }
+        }
+        let _ = elf_abi.elf_registry_load(mut reg, bn, matched[mi].bytes)?
+        mi += 1u64
+    }
+
+    let args_arr = ffi_external.shim_alloc_jni_string_array(
+        reg.shim,
+        [
+            "--aot-shared-library-name=${libapp_path}",
+            "--no-enable-impeller",
+            "--enable-software-rendering",
+            "--disable-service-auth-codes",
+        ],
+    )
+    let j_bundle = ffi_external.shim_alloc_jni_string(reg.shim, "/tmp")
+    let j_storage = ffi_external.shim_alloc_jni_string(reg.shim, "/tmp")
+    let j_caches = ffi_external.shim_alloc_jni_string(reg.shim, "/tmp")
+    let _ = elf_abi.elf_registry_call_jni_8(
+        mut reg, "nativeInit", 1u64,
+        1i64, args_arr.to_i64(), j_bundle.to_i64(), j_storage.to_i64(), j_caches.to_i64(), 0i64,
+    )
+    let shell_id = match elf_abi.elf_registry_call_jni_8(mut reg, "nativeAttach", 1u64, 2i64, 0i64, 0i64, 0i64, 0i64, 0i64) {
+        .Some(v) => v,
+        .None => 0i64,
+    }
+    let j_meths = ffi_external.shim_read_jni_methods(reg.shim)
+    let vsync_n: u64 = 0u64
+    let sem_n: u64 = 0u64
+    if shell_id != 0i64 {
+        let _ = elf_abi.elf_registry_call_jni_8(mut reg, "nativeSetSemanticsEnabled", 1u64, shell_id, 1i64, 0i64, 0i64, 0i64, 0i64)
+        let j_main = ffi_external.shim_alloc_jni_string(reg.shim, "main")
+        let j_empty = ffi_external.shim_alloc_jni_string(reg.shim, "")
+        let _ = elf_abi.elf_registry_call_jni_8(
+            mut reg, "nativeRunBundleAndSnapshotFromLibrary", 1u64,
+            shell_id, j_bundle.to_i64(), j_main.to_i64(), j_empty.to_i64(), 0i64, 0i64,
+        )
+        let _ = elf_abi.elf_registry_call_jni_8(mut reg, "nativeSurfaceCreated", 1u64, shell_id, 4i64, 0i64, 0i64, 0i64, 0i64)
+        let _ = elf_abi.elf_registry_call_jni_8(mut reg, "nativeSurfaceChanged", 1u64, shell_id, 360i64, 640i64, 0i64, 0i64, 0i64)
+        let _ = elf_abi.elf_registry_call_flutter_viewport(mut reg, shell_id, 360i64, 640i64)
+        let j_lc_ch = ffi_external.shim_alloc_jni_string(reg.shim, "flutter/lifecycle")
+        let lc_msg = "AppLifecycleState.resumed"
+        let lc_bytes: Vec<u8> = Vec.with_capacity(lc_msg.len())
+        let lbi: u64 = 0u64
+        while lbi < lc_msg.len() { lc_bytes.push(lc_msg.byte(lbi)); lbi += 1u64 }
+        let j_lc_buf = ffi_external.shim_alloc_jni_direct_buffer(reg.shim, lc_bytes)
+        let _ = elf_abi.elf_registry_call_jni_8(
+            mut reg, "nativeDispatchPlatformMessage", 1u64,
+            shell_id, j_lc_ch.to_i64(), j_lc_buf.to_i64(), lc_bytes.len().to_i64(), 0i64, 0i64,
+        )
+        let _ = elf_abi.elf_registry_call_jni_8(mut reg, "nativeScheduleFrame", 1u64, shell_id, 0i64, 0i64, 0i64, 0i64, 0i64)
+        let (v0, s0) = flutter_pump_frames(mut reg, shell_id, j_meths, mut ctrl.session, 0u64, 0u64, 12u64, true)
+        vsync_n = v0
+        sem_n = s0
+    }
+
+    // Live interactive MCP stdio loop: forward queued Flutter tap/type_text actions into live Dart AOT!
+    let framer = mcp.LineFramer.new(mcp.DEFAULT_MAX_MESSAGE_BYTES)?
+    let line_buf = std.bytes.Bytes.new()
+    let handled_actions = ctrl.session.flutter_dispatched_actions.len()
+    let eof = false
+    while !eof {
+        let buf = std.bytes.Bytes.new()
+        let n = std.sys.Stdio.read_in(mut buf)?
+        if n == 0u64 {
+            eof = true
+        } else {
+            let off: u64 = 0u64
+            let chunk = buf.into_vec()
+            while off < chunk.len() {
+                let tail: Vec<u8> = Vec.with_capacity(chunk.len() - off)
+                let k = off
+                while k < chunk.len() { tail.push(chunk[k]); k += 1u64 }
+                match framer.feed(tail, mut line_buf) {
+                    .Line { consumed: c } => {
+                        off += c
+                        let line = line_buf.into_str_lossy()
+                        line_buf = std.bytes.Bytes.new()
+                        let replies = mcp_adb.controller_feed_line(mut ctrl, line)?
+                        if shell_id != 0i64 {
+                            while handled_actions < ctrl.session.flutter_dispatched_actions.len() {
+                                let (fsid, act, payload) = ctrl.session.flutter_dispatched_actions[handled_actions]
+                                handled_actions += 1u64
+                                let (vn, sn) = flutter_dispatch_live_action(
+                                    mut reg, shell_id, j_meths, mut ctrl.session,
+                                    fsid, act, payload, vsync_n, sem_n,
+                                )
+                                vsync_n = vn
+                                sem_n = sn
+                            }
+                        }
+                        let r: u64 = 0u64
+                        while r < replies.len() {
+                            std.sys.Stdio.write_out("${replies[r]}
+")?
+                            r += 1u64
+                        }
+                    },
+                    .TooLong { consumed: c } => {
+                        off += c
+                        ctrl.mcp_session.reject_oversized()
+                    },
+                    .NeedMore => {
+                        off = chunk.len()
+                    },
+                }
+            }
+        }
+    }
+}
+
 fn apk_has_flutter_aot(raw_bytes: [u8]) -> bool {
     let host_abi = elf_abi.host_expected_android_abi()
     let libflutter_p = "lib/${host_abi}/libflutter.so"
@@ -747,7 +1045,8 @@ fn load_apk_native_into_session(
         }
         if (boot_flutter || has_flag("--boot-flutter")) && has_libflutter && has_libapp {
             // Write libapp.so to /tmp so libflutter.so dlopen(--aot-shared-library-name=...) resolves it directly.
-            let libapp_path = "/tmp/bloodsim_flutter_libapp.so"
+            ensure_android_font_root()
+    let libapp_path = "/tmp/bloodsim_flutter_libapp.so"
             let mi: u64 = 0u64
             while mi < matched.len() {
                 if names[mi] == "libapp.so" {
@@ -1618,21 +1917,39 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random
         if has_flag("--mcp") {
             let ctrl = open_controller_for_apk(path, cache_dir)?
             defer { mcp_adb.close_mcp_controller(move ctrl) }
+            let ran_live_flutter = false
             if path.len() > 0u64 && path != "--demo" {
                 let raw = std.sys.Fs.read_regular_bounded(path, 512u64 * 1024u64 * 1024u64)?.into_vec()
-                let _ = provide { std.Unsafe } {
-                    provide { ffi_external.PosixExec } {
-                        provide { ffi_external.WinExec } {
-                            provide { ffi_external.DarwinJit } {
-                                provide { ffi_external.CApiDynLib } {
-                                    load_apk_native_into_session(mut ctrl.session, raw, true, true)?
+                if apk_has_flutter_aot(raw) {
+                    ran_live_flutter = true
+                    provide { std.Unsafe } {
+                        provide { ffi_external.PosixExec } {
+                            provide { ffi_external.WinExec } {
+                                provide { ffi_external.DarwinJit } {
+                                    provide { ffi_external.CApiDynLib } {
+                                        run_flutter_live_mcp_loop(mut ctrl, raw)?
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    let _ = provide { std.Unsafe } {
+                        provide { ffi_external.PosixExec } {
+                            provide { ffi_external.WinExec } {
+                                provide { ffi_external.DarwinJit } {
+                                    provide { ffi_external.CApiDynLib } {
+                                        load_apk_native_into_session(mut ctrl.session, raw, true, true)?
+                                    }
                                 }
                             }
                         }
                     }
                 }
             }
-            mcp_adb.run_stdio_mcp_loop(mut ctrl)?
+            if !ran_live_flutter {
+                mcp_adb.run_stdio_mcp_loop(mut ctrl)?
+            }
             0u8
         } else if has_flag("--window") {
             let ctrl = open_controller_for_apk(path, cache_dir)?
