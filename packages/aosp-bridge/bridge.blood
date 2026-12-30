@@ -3647,6 +3647,9 @@ pub fn session_apply_flutter_wire_semantics_packet(
         }
         pi += 1u64
     }
+    if added > 0u64 {
+        s.ui_revision += 1u64
+    }
     added
 }
 
