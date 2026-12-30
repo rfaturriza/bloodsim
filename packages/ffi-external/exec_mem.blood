@@ -564,6 +564,11 @@ pub struct BionicShimSlab {
     pub stub_strlen_chk_fp: u64,
     pub stub_identity_ref_fp: u64,
     pub stub_bionic_sf_ptr: u64,
+    pub stub_ret1_fp: u64,
+    pub stub_ret360_fp: u64,
+    pub stub_ret640_fp: u64,
+    pub stub_ret_neg1_fp: u64,
+    pub stub_ret_neg3_fp: u64,
     pub win_ms64_to_sysv_gate_fp: u64,
     pub win_guard_flag_addr: u64,
 }
@@ -613,6 +618,12 @@ pub fn bionic_resolve_host_symbol(slab: BionicShimSlab, name: str) -> u64 needs 
             i += 1u64
         }
         return 0u64
+    }
+    if name == "OPENSSL_memory_alloc" {
+        return lookup_host_sym_in_libs(slab.host_libs, "malloc")
+    }
+    if name == "OPENSSL_memory_free" || name == "sdallocx" {
+        return lookup_host_sym_in_libs(slab.host_libs, "free")
     }
     lookup_host_sym_in_libs(slab.host_libs, name)
 }
@@ -684,6 +695,11 @@ pub fn bionic_shim_slab_new() -> BionicShimSlab needs { PosixExec, WinExec, Darw
     let off_sysprop: u64 = 0x340u64
     let off_strlen_chk: u64 = 0x3C0u64
     let off_idref: u64 = 0x400u64
+    let off_ret1: u64 = 0x440u64
+    let off_ret360: u64 = 0x460u64
+    let off_ret640: u64 = 0x480u64
+    let off_ret_neg1: u64 = 0x4A0u64
+    let off_ret_neg3: u64 = 0x4C0u64
     let off_win_pthread_join: u64 = 0x500u64
     let off_win_thread_thunk: u64 = 0x580u64
     let off_win_srw_lock: u64 = 0x680u64
@@ -699,6 +715,17 @@ pub fn bionic_shim_slab_new() -> BionicShimSlab needs { PosixExec, WinExec, Darw
     if is_x64_sysv_guest {
         // 1. stub_zero: xor eax, eax; ret
         exec_region_write_bytes(code, off_zero, [0x31u8, 0xC0u8, 0xC3u8])?
+        // 1b. NDK constant-return stubs (x86_64 SysV)
+        // mov eax, 1; ret
+        exec_region_write_bytes(code, off_ret1, [0xB8u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0xC3u8])?
+        // mov eax, 360 (0x0168); ret
+        exec_region_write_bytes(code, off_ret360, [0xB8u8, 0x68u8, 0x01u8, 0x00u8, 0x00u8, 0xC3u8])?
+        // mov eax, 640 (0x0280); ret
+        exec_region_write_bytes(code, off_ret640, [0xB8u8, 0x80u8, 0x02u8, 0x00u8, 0x00u8, 0xC3u8])?
+        // mov eax, -1 (0xFFFFFFFF); ret
+        exec_region_write_bytes(code, off_ret_neg1, [0xB8u8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xC3u8])?
+        // mov eax, -3 (0xFFFFFFFD); ret
+        exec_region_write_bytes(code, off_ret_neg3, [0xB8u8, 0xFDu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xC3u8])?
 
         // 2. stub_errno: movabs rax, state+OFF_ERRNO; ret
         let s_errno: Vec<u8> = [0x48u8, 0xB8u8]
@@ -1154,6 +1181,27 @@ pub fn bionic_shim_slab_new() -> BionicShimSlab needs { PosixExec, WinExec, Darw
         push_u32_le(mut a_id, 0xAA0103E0u32)
         push_u32_le(mut a_id, 0xD65F03C0u32)
         exec_region_write_bytes(code, off_idref, a_id)?
+        // 12. NDK constant-return stubs (ARM64)
+        let a_r1: Vec<u8> = Vec.new()
+        push_u32_le(mut a_r1, 0xD2800020u32) // movz x0, #1
+        push_u32_le(mut a_r1, 0xD65F03C0u32) // ret
+        exec_region_write_bytes(code, off_ret1, a_r1)?
+        let a_r360: Vec<u8> = Vec.new()
+        push_u32_le(mut a_r360, 0xD2802D00u32) // movz x0, #360
+        push_u32_le(mut a_r360, 0xD65F03C0u32) // ret
+        exec_region_write_bytes(code, off_ret360, a_r360)?
+        let a_r640: Vec<u8> = Vec.new()
+        push_u32_le(mut a_r640, 0xD2805000u32) // movz x0, #640
+        push_u32_le(mut a_r640, 0xD65F03C0u32) // ret
+        exec_region_write_bytes(code, off_ret640, a_r640)?
+        let a_rn1: Vec<u8> = Vec.new()
+        push_u32_le(mut a_rn1, 0x92800000u32) // movn x0, #0 (-1)
+        push_u32_le(mut a_rn1, 0xD65F03C0u32) // ret
+        exec_region_write_bytes(code, off_ret_neg1, a_rn1)?
+        let a_rn3: Vec<u8> = Vec.new()
+        push_u32_le(mut a_rn3, 0x92800040u32) // movn x0, #2 (-3)
+        push_u32_le(mut a_rn3, 0xD65F03C0u32) // ret
+        exec_region_write_bytes(code, off_ret_neg3, a_rn3)?
     }
 
     exec_region_protect(code, 0u64, 32768u64, true, false, true)?
@@ -1176,6 +1224,11 @@ pub fn bionic_shim_slab_new() -> BionicShimSlab needs { PosixExec, WinExec, Darw
     let stub_strlen_chk_fp = cb + off_strlen_chk
     let stub_identity_ref_fp = cb + off_idref
     let stub_bionic_sf_ptr = sb + OFF_BIONIC_SF
+    let stub_ret1_fp = cb + off_ret1
+    let stub_ret360_fp = cb + off_ret360
+    let stub_ret640_fp = cb + off_ret640
+    let stub_ret_neg1_fp = cb + off_ret_neg1
+    let stub_ret_neg3_fp = cb + off_ret_neg3
     let win_gate_fp = if std.os.target() is .Windows { cb + off_win_ms64_to_sysv_gate } else { 0u64 }
 
     // Wire JavaVM + JNIInvokeInterface
@@ -1231,6 +1284,11 @@ pub fn bionic_shim_slab_new() -> BionicShimSlab needs { PosixExec, WinExec, Darw
         stub_strlen_chk_fp: stub_strlen_chk_fp,
         stub_identity_ref_fp: stub_identity_ref_fp,
         stub_bionic_sf_ptr: stub_bionic_sf_ptr,
+        stub_ret1_fp: stub_ret1_fp,
+        stub_ret360_fp: stub_ret360_fp,
+        stub_ret640_fp: stub_ret640_fp,
+        stub_ret_neg1_fp: stub_ret_neg1_fp,
+        stub_ret_neg3_fp: stub_ret_neg3_fp,
         win_ms64_to_sysv_gate_fp: win_gate_fp,
         win_guard_flag_addr: sb + OFF_WIN_GUARD_FLAG,
     }
@@ -1345,7 +1403,33 @@ pub fn shim_lookup_stub(slab: BionicShimSlab, sym: str) -> u64 {
         slab.stub_bionic_sf_ptr
     } else if sym == "__strlen_chk" {
         slab.stub_strlen_chk_fp
-    } else if sym == "__cxa_atexit" || sym == "__cxa_finalize" || sym == "__register_atfork" || sym == "android_set_abort_message" || sym == "__stack_chk_fail" || sym == "getauxval" {
+    } else if sym == "ANativeWindow_getWidth" {
+        slab.stub_ret360_fp
+    } else if sym == "ANativeWindow_getHeight" {
+        slab.stub_ret640_fp
+    } else if sym == "ANativeWindow_getFormat"
+        || sym == "ALooper_addFd"
+        || sym == "ALooper_removeFd"
+    {
+        slab.stub_ret1_fp
+    } else if sym == "ALooper_pollOnce" {
+        slab.stub_ret_neg3_fp
+    } else if sym == "ANativeWindow_lock"
+        || sym == "AndroidBitmap_getInfo"
+        || sym == "AndroidBitmap_lockPixels"
+    {
+        slab.stub_ret_neg1_fp
+    } else if sym == "__cxa_atexit" || sym == "__cxa_finalize" || sym == "__register_atfork"
+        || sym == "android_set_abort_message" || sym == "__stack_chk_fail" || sym == "getauxval"
+        || sym == "ANativeWindow_fromSurface" || sym == "ANativeWindow_release" || sym == "ANativeWindow_unlockAndPost"
+        || sym == "AAssetManager_fromJava" || sym == "AAssetManager_open"
+        || sym == "AAsset_close" || sym == "AAsset_getLength" || sym == "AAsset_getBuffer" || sym == "AAsset_isAllocated"
+        || sym == "ALooper_forThread" || sym == "ALooper_prepare" || sym == "ALooper_acquire"
+        || sym == "ALooper_release" || sym == "ALooper_wake"
+        || sym == "AndroidBitmap_unlockPixels"
+        || sym == "eglCreateImageKHR" || sym == "eglDestroyImageKHR" || sym == "glEGLImageTargetTexture2DOES"
+        || sym == "OPENSSL_memory_get_size"
+    {
         slab.stub_zero_fp
     } else {
         0u64

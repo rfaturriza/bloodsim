@@ -69,6 +69,9 @@ pub struct SessionSnapshotMeta {
     pub compose_in_button_node: u32,
     pub compose_in_label_node: u32,
     pub compose_next_y: i32,
+    pub flutter_semantics_enabled: bool,
+    pub flutter_semantics_ids: Vec<(u32, i32)>,
+    pub flutter_dispatched_actions: Vec<(i32, i32, str)>,
 }
 
 pub struct SimSession {
@@ -131,6 +134,9 @@ pub struct SimSession {
     pub compose_in_button_node: u32,
     pub compose_in_label_node: u32,
     pub compose_next_y: i32,
+    pub flutter_semantics_enabled: bool,
+    pub flutter_semantics_ids: Vec<(u32, i32)>,
+    pub flutter_dispatched_actions: Vec<(i32, i32, str)>,
 }
 
 fn clone_view_node(v: ViewNode) -> ViewNode {
@@ -257,6 +263,9 @@ pub fn open_session(package_name: str, initial_wall_ns: u64) -> SimSession needs
         compose_in_button_node: 0u32,
         compose_in_label_node: 0u32,
         compose_next_y: 64,
+        flutter_semantics_enabled: false,
+        flutter_semantics_ids: Vec.new(),
+        flutter_dispatched_actions: Vec.new(),
     }
 }
 
@@ -511,6 +520,17 @@ fn clone_u32_val_pairs(src: [(u32, vm_core.Val)]) -> Vec<(u32, vm_core.Val)> {
     out
 }
 
+fn clone_flutter_actions(src: [(i32, i32, str)]) -> Vec<(i32, i32, str)> {
+    let out: Vec<(i32, i32, str)> = Vec.with_capacity(src.len())
+    let i: u64 = 0u64
+    while i < src.len() {
+        let (sid, act, txt) = src[i]
+        out.push((sid, act, txt.clone()))
+        i += 1u64
+    }
+    out
+}
+
 pub fn session_sync_webview_nodes(mut s: SimSession) {
     let kept: Vec<ViewNode> = Vec.new()
     let i: u64 = 0u64
@@ -599,6 +619,9 @@ pub fn session_checkpoint_create(mut s: SimSession, label: str) -> u32 needs { s
         compose_in_button_node: s.compose_in_button_node,
         compose_in_label_node: s.compose_in_label_node,
         compose_next_y: s.compose_next_y,
+        flutter_semantics_enabled: s.flutter_semantics_enabled,
+        flutter_semantics_ids: clone_u32_i32_pairs(s.flutter_semantics_ids),
+        flutter_dispatched_actions: clone_flutter_actions(s.flutter_dispatched_actions),
     })
     cp_id
 }
@@ -654,6 +677,9 @@ pub fn session_checkpoint_rewind(mut s: SimSession, cp_id: u32) needs { std.sys.
             s.compose_in_button_node = s.cp_meta[i].compose_in_button_node
             s.compose_in_label_node = s.cp_meta[i].compose_in_label_node
             s.compose_next_y = s.cp_meta[i].compose_next_y
+            s.flutter_semantics_enabled = s.cp_meta[i].flutter_semantics_enabled
+            s.flutter_semantics_ids = clone_u32_i32_pairs(s.cp_meta[i].flutter_semantics_ids)
+            s.flutter_dispatched_actions = clone_flutter_actions(s.cp_meta[i].flutter_dispatched_actions)
             while s.cp_meta.len() > i + 1u64 {
                 try { let _ = s.cp_meta.pop()? } catch { std.NotFound => {} }
             }
@@ -1838,6 +1864,20 @@ fn handle_native_call(
             s.gpu_backend = vm_core.get_string(s.vm.heap, vm_core.val_as_ref(args[0]))
             return vm_core.Val.Int(0)
         }
+        if method_name == "setSemanticsEnabled" && args.len() >= 1u64 {
+            s.flutter_active = true
+            let arg_idx = if args.len() >= 2u64 { 1u64 } else { 0u64 }
+            s.flutter_semantics_enabled = vm_core.val_as_int(args[arg_idx]) != 0
+            return vm_core.Val.Int(0)
+        }
+        if method_name == "dispatchSemanticsAction" && args.len() >= 2u64 {
+            s.flutter_active = true
+            let base = if args.len() >= 3u64 { 1u64 } else { 0u64 }
+            let sid = vm_core.val_as_int(args[base])
+            let act = vm_core.val_as_int(args[base + 1u64])
+            s.flutter_dispatched_actions.push((sid, act, ""))
+            return vm_core.Val.Int(0)
+        }
     }
     if class_name == "Lio/flutter/view/TextureRegistry;" {
         if method_name == "createSurfaceTexture" {
@@ -2801,6 +2841,12 @@ pub fn session_dispatch_tap(
             }
         },
     }
+    match lookup_u32_i32(s.flutter_semantics_ids, target_id) {
+        .Some(fsid) => {
+            s.flutter_dispatched_actions.push((fsid, 1, "")) // SemanticsAction.TAP = 1 << 0
+        },
+        .None => {},
+    }
     match lookup_u32_pair(s.compose_click_listeners, target_id) {
         .Some(fn_ref) => {
             if fn_ref != vm_core.NULL_REF {
@@ -2889,6 +2935,12 @@ pub fn session_dispatch_text(
         session_sync_webview_nodes(mut s)
     }
     s.focused_node_id = target_id
+    match lookup_u32_i32(s.flutter_semantics_ids, target_id) {
+        .Some(fsid) => {
+            s.flutter_dispatched_actions.push((fsid, 1 << 20, text.clone())) // SemanticsAction.SET_TEXT = 1 << 20
+        },
+        .None => {},
+    }
     match lookup_u32_pair(s.compose_text_listeners, target_id) {
         .Some(fn_ref) => {
             if fn_ref != vm_core.NULL_REF {
@@ -3130,4 +3182,102 @@ pub fn session_state_digest(s: SimSession) -> u64 {
         h = (h ^ s.webview.cookies.len()) * prime
     }
     h
+}
+
+fn fl_read_i32_le(buf: [u8], off: u64) -> i32 {
+    let b0 = buf[off].to_u32()
+    let b1 = buf[off + 1u64].to_u32() << 8u32
+    let b2 = buf[off + 2u64].to_u32() << 16u32
+    let b3 = buf[off + 3u64].to_u32() << 24u32
+    (b0 | b1 | b2 | b3).to_i32()
+}
+
+fn fl_lookup_str(strings: [str], idx: i32) -> str {
+    if idx < 0 || idx.to_u64() >= strings.len() {
+        return ""
+    }
+    strings[idx.to_u64()].clone()
+}
+
+// Decodes a packed little-endian Flutter AccessibilityBridge SemanticsNode packet
+// (44 bytes/node: id, flags, actions, label_idx, value_idx, hint_idx, identifier_idx, l, t, r, b)
+// and synchronizes `source="flutter"` ViewNodes into the session UI tree.
+pub fn session_apply_flutter_semantics_packet(
+    mut s: SimSession,
+    buf: [u8],
+    strings: [str],
+) -> u64 {
+    let stride: u64 = 44u64
+    let kept: Vec<ViewNode> = Vec.new()
+    let vi: u64 = 0u64
+    while vi < s.views.len() {
+        if s.views[vi].source != "flutter" {
+            kept.push(clone_view_node(s.views[vi]))
+        }
+        vi += 1u64
+    }
+    s.views = kept
+    s.flutter_semantics_ids.clear()
+    s.flutter_active = true
+    let wid = top_window_id(s.windows)
+    let off: u64 = 0u64
+    let added: u64 = 0u64
+    while off + stride <= buf.len() {
+        let sem_id = fl_read_i32_le(buf, off)
+        let flags = fl_read_i32_le(buf, off + 4u64)
+        let actions = fl_read_i32_le(buf, off + 8u64)
+        let label = fl_lookup_str(strings, fl_read_i32_le(buf, off + 12u64))
+        let val = fl_lookup_str(strings, fl_read_i32_le(buf, off + 16u64))
+        let hint = fl_lookup_str(strings, fl_read_i32_le(buf, off + 20u64))
+        let ident = fl_lookup_str(strings, fl_read_i32_le(buf, off + 24u64))
+        let l = fl_read_i32_le(buf, off + 28u64)
+        let t = fl_read_i32_le(buf, off + 32u64)
+        let r = fl_read_i32_le(buf, off + 36u64)
+        let b = fl_read_i32_le(buf, off + 40u64)
+
+        let has_checked = (flags & 1) != 0
+        let is_checked = (flags & 2) != 0
+        let is_button = (flags & 8) != 0
+        let is_text_field = (flags & 16) != 0
+        let is_focused = (flags & 32) != 0
+        let has_enabled = (flags & 64) != 0
+        let is_enabled = if has_enabled { (flags & 128) != 0 } else { true }
+        let clickable = is_button || is_text_field || has_checked || ((actions & 1) != 0)
+        let role = if is_text_field {
+            "input"
+        } else if has_checked {
+            "checkbox"
+        } else if is_button {
+            "button"
+        } else {
+            "text"
+        }
+        let text = if val.len() > 0u64 { val } else { label.clone() }
+        let cdesc = if hint.len() > 0u64 { hint } else if val.len() > 0u64 { label } else { "" }
+        let nid = s.next_node_id
+        s.next_node_id += 1u32
+        s.views.push(ViewNode {
+            node_id: nid,
+            window_id: wid,
+            source: "flutter",
+            role: role,
+            text: text,
+            content_desc: cdesc,
+            test_tag: ident,
+            left: l,
+            top: t,
+            right: r,
+            bottom: b,
+            enabled: is_enabled,
+            clickable: clickable,
+            focused: is_focused,
+            checked: if has_checked { if is_checked { 1 } else { 0 } } else { -1 },
+        })
+        set_u32_i32(mut s.flutter_semantics_ids, nid, sem_id)
+        added += 1u64
+        off += stride
+    }
+    s.ui_revision += 1u64
+    session_sync_display_list(mut s, Option.None)
+    added
 }
