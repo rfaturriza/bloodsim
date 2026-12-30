@@ -11,6 +11,7 @@ pub struct WebViewDomNode {
     pub role: str,
     pub text: str,
     pub href: str,
+    pub onclick: str,
     pub input_value: str,
     pub clickable: bool,
     pub left: i32,
@@ -28,6 +29,7 @@ pub struct WebViewCookie {
 pub struct WebViewBridgeBinding {
     pub object_name: str,
     pub class_name: str,
+    pub obj_ref: u32,
 }
 
 pub struct WebViewState {
@@ -85,6 +87,7 @@ pub fn webview_clone(w: WebViewState) -> WebViewState {
             role: n.role.clone(),
             text: n.text.clone(),
             href: n.href.clone(),
+            onclick: n.onclick.clone(),
             input_value: n.input_value.clone(),
             clickable: n.clickable,
             left: n.left,
@@ -112,6 +115,7 @@ pub fn webview_clone(w: WebViewState) -> WebViewState {
         binds.push(WebViewBridgeBinding {
             object_name: b.object_name.clone(),
             class_name: b.class_name.clone(),
+            obj_ref: b.obj_ref,
         })
         i += 1u64
     }
@@ -246,6 +250,7 @@ pub fn webview_parse_html(mut w: WebViewState, html: str) {
                         role: "input",
                         text: if val.len() > 0u64 { val.clone() } else { placeholder },
                         href: "",
+                        onclick: wv_extract_attr(body, "onclick"),
                         input_value: val,
                         clickable: true,
                         left: w.left + 12,
@@ -267,6 +272,7 @@ pub fn webview_parse_html(mut w: WebViewState, html: str) {
                             let dom_id = wv_extract_attr(body, "id")
                             if dom_id.len() == 0u64 { dom_id = "wv_el_${auto_id}"; auto_id += 1u32 }
                             let href = wv_extract_attr(body, "href")
+                            let onclick = wv_extract_attr(body, "onclick")
                             let role = if tname == "button" || tname == "a" { "button" } else { "text" }
                             let h_px = if tname == "h1" { 34 } else if tname == "button" || tname == "a" { 38 } else { 28 }
                             w.dom_nodes.push(WebViewDomNode {
@@ -275,6 +281,7 @@ pub fn webview_parse_html(mut w: WebViewState, html: str) {
                                 role: role,
                                 text: inner,
                                 href: href,
+                                onclick: onclick,
                                 input_value: "",
                                 clickable: tname == "button" || tname == "a",
                                 left: w.left + 12,
@@ -331,15 +338,47 @@ pub fn webview_get_cookie_header(w: WebViewState, url: str) -> str {
 }
 
 pub fn webview_add_js_interface(mut w: WebViewState, obj_name: str, class_name: str) {
+    webview_add_js_interface_ref(mut w, obj_name, class_name, 0u32)
+}
+
+pub fn webview_add_js_interface_ref(mut w: WebViewState, obj_name: str, class_name: str, obj_ref: u32) {
     let i: u64 = 0u64
     while i < w.bindings.len() {
         if w.bindings[i].object_name == obj_name {
             w.bindings[i].class_name = class_name.clone()
+            w.bindings[i].obj_ref = obj_ref
             return
         }
         i += 1u64
     }
-    w.bindings.push(WebViewBridgeBinding { object_name: obj_name.clone(), class_name: class_name.clone() })
+    w.bindings.push(WebViewBridgeBinding { object_name: obj_name.clone(), class_name: class_name.clone(), obj_ref: obj_ref })
+}
+
+pub fn webview_set_dom_text(mut w: WebViewState, dom_id: str, txt: str) -> bool {
+    let i: u64 = 0u64
+    while i < w.dom_nodes.len() {
+        if w.dom_nodes[i].dom_id == dom_id {
+            w.dom_nodes[i].text = txt.clone()
+            w.revision += 1u64
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+pub fn webview_get_dom_value(w: WebViewState, dom_id: str) -> str {
+    let i: u64 = 0u64
+    while i < w.dom_nodes.len() {
+        if w.dom_nodes[i].dom_id == dom_id {
+            if w.dom_nodes[i].role == "input" {
+                return w.dom_nodes[i].input_value.clone()
+            }
+            return w.dom_nodes[i].text.clone()
+        }
+        i += 1u64
+    }
+    ""
 }
 
 fn wv_push_history(mut w: WebViewState, url: str, html: str) {
@@ -551,6 +590,107 @@ pub fn webview_eval_js(mut w: WebViewState, script_in: str) -> (str, Option<(str
     }
     w.last_js_result = ""
     ("", Option.None)
+}
+
+
+pub struct WebViewJsAction {
+    pub result: str,
+    pub bridge_object: str,
+    pub bridge_class: str,
+    pub bridge_obj_ref: u32,
+    pub bridge_method: str,
+    pub bridge_arg: str,
+    pub has_arg: bool,
+    pub target_dom_id: str,
+}
+
+fn wv_eval_arg_expr(w: WebViewState, expr_in: str) -> str {
+    let e = wv_trim(expr_in)
+    let pat = "document.getElementById("
+    if str_index_of(e, pat) == 0 {
+        let lp = pat.len()
+        let rp = str_index_of(str_substr(e, lp, e.len()), ")")
+        if rp > 0 {
+            let dom_id = wv_strip_quotes(str_substr(e, lp, lp + rp.to_u64()))
+            let rest = wv_trim(str_substr(e, lp + rp.to_u64() + 1u64, e.len()))
+            if rest == ".value" || rest == ".textContent" {
+                return webview_get_dom_value(w, dom_id)
+            }
+        }
+    }
+    wv_strip_quotes(e)
+}
+
+pub fn webview_eval_js_action(mut w: WebViewState, script_in: str) -> WebViewJsAction {
+    let s = wv_trim(script_in)
+    let target_dom = ""
+    let rhs = s.clone()
+    let pat = "document.getElementById("
+    if str_index_of(s, pat) == 0 {
+        let lp = pat.len()
+        let rp = str_index_of(str_substr(s, lp, s.len()), ")")
+        if rp > 0 {
+            let dom_id = wv_strip_quotes(str_substr(s, lp, lp + rp.to_u64()))
+            let rest = str_substr(s, lp + rp.to_u64() + 1u64, s.len())
+            if str_index_of(rest, ".textContent") == 0 {
+                let eq = str_index_of(rest, "=")
+                if eq >= 0 {
+                    target_dom = dom_id
+                    rhs = wv_trim(str_substr(rest, eq.to_u64() + 1u64, rest.len()))
+                }
+            }
+        }
+    }
+    let bi: u64 = 0u64
+    while bi < w.bindings.len() {
+        let b = w.bindings[bi]
+        let p1 = "window.${b.object_name}."
+        let p2 = "${b.object_name}."
+        let prefix = if str_index_of(rhs, p1) == 0 { p1 } else if str_index_of(rhs, p2) == 0 { p2 } else { "" }
+        if prefix.len() > 0u64 {
+            let tail = str_substr(rhs, prefix.len(), rhs.len())
+            let open_p = str_index_of(tail, "(")
+            if open_p > 0 {
+                // Find the matching last ')'
+                let close_p: i64 = -1i64
+                let ci = tail.len()
+                while ci > open_p.to_u64() {
+                    ci -= 1u64
+                    if tail.byte(ci) == 41u8 { close_p = ci.to_i64(); break }
+                }
+                if close_p > open_p.to_i64() {
+                    let mname = wv_trim(str_substr(tail, 0u64, open_p.to_u64()))
+                    let raw_arg = wv_trim(str_substr(tail, open_p.to_u64() + 1u64, close_p.to_u64()))
+                    let has_arg = raw_arg.len() > 0u64
+                    let arg_val = if has_arg { wv_eval_arg_expr(w, raw_arg) } else { "" }
+                    w.js_logs.push("${b.object_name}.${mname}(${arg_val})")
+                    w.last_js_result = "dispatched:${b.object_name}.${mname}"
+                    return WebViewJsAction {
+                        result: w.last_js_result.clone(),
+                        bridge_object: b.object_name.clone(),
+                        bridge_class: b.class_name.clone(),
+                        bridge_obj_ref: b.obj_ref,
+                        bridge_method: mname,
+                        bridge_arg: arg_val,
+                        has_arg: has_arg,
+                        target_dom_id: target_dom,
+                    }
+                }
+            }
+        }
+        bi += 1u64
+    }
+    let (res, _cb) = webview_eval_js(mut w, s)
+    WebViewJsAction {
+        result: res,
+        bridge_object: "",
+        bridge_class: "",
+        bridge_obj_ref: 0u32,
+        bridge_method: "",
+        bridge_arg: "",
+        has_arg: false,
+        target_dom_id: "",
+    }
 }
 
 pub fn webview_render_layer(w: WebViewState, layer_id: u32) -> render_pipeline.ExternalLayer {
