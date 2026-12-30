@@ -3543,3 +3543,120 @@ pub fn session_rn_dispatch_command(
     s.rn_active = true
     s.rn_dispatched_events.push((react_tag, command_name.clone(), payload.clone()))
 }
+
+fn jni_class_to_descriptor(cls: str) -> str {
+    if cls.len() == 0u64 { return "" }
+    if cls.byte(0u64) == 76u8 && cls.byte(cls.len() - 1u64) == 59u8 {
+        return cls.clone()
+    }
+    let out: Vec<u8> = Vec.with_capacity(cls.len() + 2u64)
+    out.push(76u8) // 'L'
+    let i: u64 = 0u64
+    while i < cls.len() {
+        let b = cls.byte(i)
+        out.push(if b == 46u8 { 47u8 } else { b }) // '.' -> '/'
+        i += 1u64
+    }
+    out.push(59u8) // ';'
+    std.text.from_utf8_lossy(out)
+}
+
+// Bidirectional JNIEnv -> DEX VM upcall dispatcher.
+// Routes native C++/Dart/Hermes JNIEnv::Call*Method upcalls (captured via BionicShimSlab)
+// directly into FlutterJNI, React Native UIManager/RCTEventEmitter, or any loaded DEX method.
+pub fn session_dispatch_jni_upcall(
+    mut s: SimSession,
+    class_name: str,
+    method_name: str,
+    _sig: str,
+    int_args: [i32],
+    str_args: [str],
+) -> bool needs { std.sys.Fs } fails { vm_core.VmError, bsqlite.Error } {
+    let desc = jni_class_to_descriptor(class_name)
+    if desc.len() == 0u64 || method_name.len() == 0u64 {
+        return false
+    }
+    if desc == "Lio/flutter/embedding/engine/FlutterJNI;" {
+        if method_name == "setSemanticsEnabled" && int_args.len() >= 1u64 {
+            s.flutter_active = true
+            s.flutter_semantics_enabled = int_args[0] != 0
+            return true
+        }
+        if method_name == "dispatchSemanticsAction" && int_args.len() >= 2u64 {
+            s.flutter_active = true
+            let payload = if str_args.len() >= 1u64 { str_args[0].clone() } else { "" }
+            s.flutter_dispatched_actions.push((int_args[0], int_args[1], payload))
+            return true
+        }
+        if method_name == "onFirstFrame" || method_name == "onEngineRestart" {
+            s.flutter_active = true
+            s.logs.push(LogEntry {
+                level: "I", tag: "FlutterJNI", message: method_name.clone(),
+                uptime_ms: s.vm.scheduler.clock.uptime_ns / vm_core.NS_PER_MS,
+            })
+            return true
+        }
+    }
+    if desc == "Lcom/facebook/react/uimanager/UIManagerModule;"
+        || desc == "Lcom/facebook/react/uimanager/UIImplementation;"
+        || desc == "Lcom/facebook/react/uimanager/NativeViewHierarchyManager;"
+    {
+        if method_name == "createView" && int_args.len() >= 1u64 && str_args.len() >= 1u64 {
+            let rtag = int_args[0]
+            let vcls = str_args[0].clone()
+            let test_id = if str_args.len() >= 2u64 { str_args[1].clone() } else { "" }
+            let txt = if str_args.len() >= 3u64 { str_args[2].clone() } else { "" }
+            let clickable = vcls == "RCTPressable" || vcls == "AndroidButton" || vcls == "RCTTextInput" || vcls == "AndroidTextInput"
+            let _ = session_rn_create_view(mut s, rtag, vcls, test_id, txt, clickable)
+            return true
+        }
+        if method_name == "updateView" && int_args.len() >= 1u64 && str_args.len() >= 1u64 {
+            let rtag = int_args[0]
+            let txt = str_args[0].clone()
+            let test_id = if str_args.len() >= 2u64 { str_args[1].clone() } else { "" }
+            return session_rn_update_view(mut s, rtag, txt, test_id)
+        }
+        if (method_name == "removeRootView" || method_name == "dropView") && int_args.len() >= 1u64 {
+            return session_rn_remove_view(mut s, int_args[0])
+        }
+        if method_name == "dispatchViewManagerCommand" && int_args.len() >= 1u64 && str_args.len() >= 1u64 {
+            let payload = if str_args.len() >= 2u64 { str_args[1].clone() } else { "" }
+            session_rn_dispatch_command(mut s, int_args[0], str_args[0].clone(), payload)
+            return true
+        }
+    }
+    if desc == "Lcom/facebook/react/uimanager/events/RCTEventEmitter;"
+        || desc == "Lcom/facebook/react/uimanager/events/RCTModernEventEmitter;"
+    {
+        if method_name == "receiveEvent" && int_args.len() >= 1u64 && str_args.len() >= 1u64 {
+            let payload = if str_args.len() >= 2u64 { str_args[1].clone() } else { "" }
+            s.rn_active = true
+            s.rn_dispatched_events.push((int_args[0], str_args[0].clone(), payload))
+            return true
+        }
+    }
+    // Generic fallback: invoke DEX method directly in the VM if present.
+    let vals: Vec<vm_core.Val> = Vec.new()
+    let shorty_b: Vec<u8> = [86u8] // 'V'
+    let ii: u64 = 0u64
+    while ii < int_args.len() {
+        vals.push(vm_core.Val.Int(int_args[ii]))
+        shorty_b.push(73u8) // 'I'
+        ii += 1u64
+    }
+    let si: u64 = 0u64
+    while si < str_args.len() {
+        let sref = vm_core.alloc_string(mut s.vm.heap, str_args[si].clone())
+        vals.push(vm_core.Val.Ref(sref))
+        shorty_b.push(76u8) // 'L'
+        si += 1u64
+    }
+    try {
+        let _ = session_invoke(mut s, desc, method_name, std.text.from_utf8_lossy(shorty_b), vals)?
+        true
+    } catch {
+        vm_core.VmError.MethodNotFound(_) => false,
+        vm_core.VmError.ClassNotFound(_) => false,
+        e => fail e,
+    }
+}

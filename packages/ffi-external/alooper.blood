@@ -1,0 +1,359 @@
+// Stateful Android NDK ALooper backed by Linux kernel epoll_create1 + eventfd
+// (resolved dynamically from libc.so.6 via dlsym + @indirect so macOS/Windows link cleanly),
+// with deterministic in-memory fallback on non-Linux hosts. Pure Blood (ADR-0005).
+namespace ffi_external
+
+pub const ALOOPER_POLL_WAKE: i32 = -1
+pub const ALOOPER_POLL_CALLBACK: i32 = -2
+pub const ALOOPER_POLL_TIMEOUT: i32 = -3
+pub const ALOOPER_POLL_ERROR: i32 = -4
+
+pub const ALOOPER_EVENT_INPUT: i32 = 1
+pub const ALOOPER_EVENT_OUTPUT: i32 = 2
+pub const ALOOPER_EVENT_ERROR: i32 = 4
+pub const ALOOPER_EVENT_HANGUP: i32 = 8
+
+const LINUX_EPOLL_CLOEXEC: i64 = 0x80000i64
+const LINUX_EFD_NONBLOCK: i64 = 0x800i64
+const LINUX_EFD_CLOEXEC: i64 = 0x80000i64
+const LINUX_EPOLL_CTL_ADD: i64 = 1i64
+const LINUX_EPOLL_CTL_DEL: i64 = 2i64
+const LINUX_EPOLLIN: u32 = 1u32
+const LINUX_EPOLLOUT: u32 = 4u32
+
+pub struct ALooperFdEntry {
+    pub fd: i32,
+    pub ident: i32,
+    pub events: i32,
+    pub callback_fp: u64,
+    pub data: u64,
+}
+
+pub struct ALooperPollResult {
+    pub result_code: i32,
+    pub out_fd: i32,
+    pub out_events: i32,
+    pub out_data: u64,
+    pub callbacks_invoked: u64,
+}
+
+pub struct ALooperState {
+    priv scratch: ExecRegion,
+    pub epoll_fd: i32,
+    pub wake_efd: i32,
+    pub using_kernel_epoll: bool,
+    pub wake_pending: bool,
+    pub refcount: i32,
+    pub wake_count: u64,
+    pub poll_count: u64,
+    pub fds: Vec<ALooperFdEntry>,
+    priv fp_epoll_ctl: u64,
+    priv fp_epoll_wait: u64,
+    priv fp_read: u64,
+    priv fp_write: u64,
+    priv fp_close: u64,
+}
+
+fn alooper_dlsym(h: u64, sym: str) -> u64 needs { CApiDynLib } {
+    if h == 0u64 { return 0u64 }
+    let buf = sym_c_bytes(sym)
+    let fp = CApiDynLib.dlsym_bytes(h, buf)
+    keep_shim_bytes(buf)
+    fp
+}
+
+fn alooper_write_u32(r: ExecRegion, off: u64, v: u32) needs { PosixExec, WinExec, DarwinJit } fails { ExecMemError } {
+    let b: Vec<u8> = [
+        (v & 0xFFu32).to_u8(),
+        ((v >> 8u32) & 0xFFu32).to_u8(),
+        ((v >> 16u32) & 0xFFu32).to_u8(),
+        ((v >> 24u32) & 0xFFu32).to_u8(),
+    ]
+    exec_region_write_bytes(r, off, b)?
+}
+
+fn alooper_read_u32(r: ExecRegion, off: u64) -> u32 needs { PosixExec, WinExec } fails { ExecMemError } {
+    let b = exec_region_read_bytes(r, off, 4u64)?
+    b[0].to_u32() | (b[1].to_u32() << 8u32) | (b[2].to_u32() << 16u32) | (b[3].to_u32() << 24u32)
+}
+
+fn alooper_epoll_event_data_off() -> u64 {
+    // Linux x86_64 struct epoll_event is __attribute__((packed)) (events@0, data@4, size=12).
+    // Linux aarch64 struct epoll_event is naturally aligned (events@0, data@8, size=16).
+    if std.os.host_cpu() is .X86_64 { 4u64 } else { 8u64 }
+}
+
+fn alooper_epoll_event_stride() -> u64 {
+    if std.os.host_cpu() is .X86_64 { 12u64 } else { 16u64 }
+}
+
+pub fn alooper_new() -> ALooperState needs { PosixExec, WinExec, DarwinJit, CApiDynLib } fails { ExecMemError } {
+    let scratch = exec_region_alloc_rw(4096u64)?
+    exec_region_zero(scratch, 0u64, 4096u64)?
+    let epfd: i32 = -1
+    let efd: i32 = -1
+    let kernel_ok = false
+    let fp_ectl: u64 = 0u64
+    let fp_ewait: u64 = 0u64
+    let fp_read: u64 = 0u64
+    let fp_write: u64 = 0u64
+    let fp_close: u64 = 0u64
+
+    if std.os.target() is .Linux {
+        let h_libc = CApiDynLib.dlopen_lit(c"libc.so.6", 1)
+        let fp_ecreate = alooper_dlsym(h_libc, "epoll_create1")
+        let fp_efd = alooper_dlsym(h_libc, "eventfd")
+        fp_ectl = alooper_dlsym(h_libc, "epoll_ctl")
+        fp_ewait = alooper_dlsym(h_libc, "epoll_wait")
+        fp_read = alooper_dlsym(h_libc, "read")
+        fp_write = alooper_dlsym(h_libc, "write")
+        fp_close = alooper_dlsym(h_libc, "close")
+        if fp_ecreate != 0u64 && fp_efd != 0u64 && fp_ectl != 0u64 && fp_ewait != 0u64 && fp_read != 0u64 && fp_write != 0u64 && fp_close != 0u64 {
+            epfd = PosixExec.call_i64_1(fp_ecreate, LINUX_EPOLL_CLOEXEC).to_i32()
+            efd = PosixExec.call_i64_2(fp_efd, 0i64, LINUX_EFD_NONBLOCK | LINUX_EFD_CLOEXEC).to_i32()
+            if epfd >= 0 && efd >= 0 {
+                let sb = exec_region_base(scratch)
+                alooper_write_u32(scratch, 0u64, LINUX_EPOLLIN)?
+                exec_region_write_u64(scratch, alooper_epoll_event_data_off(), efd.to_u64())?
+                let rc = PosixExec.call_i64_4(fp_ectl, epfd.to_i64(), LINUX_EPOLL_CTL_ADD, efd.to_i64(), sb.to_i64()).to_i32()
+                if rc == 0 {
+                    kernel_ok = true
+                }
+            }
+        }
+    }
+
+    ALooperState {
+        scratch: scratch,
+        epoll_fd: epfd,
+        wake_efd: efd,
+        using_kernel_epoll: kernel_ok,
+        wake_pending: false,
+        refcount: 1,
+        wake_count: 0u64,
+        poll_count: 0u64,
+        fds: Vec.new(),
+        fp_epoll_ctl: fp_ectl,
+        fp_epoll_wait: fp_ewait,
+        fp_read: fp_read,
+        fp_write: fp_write,
+        fp_close: fp_close,
+    }
+}
+
+pub fn alooper_acquire(mut l: ALooperState) {
+    l.refcount += 1
+}
+
+pub fn alooper_release(mut l: ALooperState) {
+    if l.refcount > 0 {
+        l.refcount -= 1
+    }
+}
+
+pub fn alooper_add_fd(
+    mut l: ALooperState,
+    fd: i32,
+    ident: i32,
+    events: i32,
+    callback_fp: u64,
+    data: u64,
+) -> i32 needs { PosixExec, WinExec, DarwinJit } fails { ExecMemError } {
+    if fd < 0 {
+        return -1
+    }
+    let updated = false
+    let i: u64 = 0u64
+    while i < l.fds.len() {
+        if l.fds[i].fd == fd {
+            l.fds[i].ident = ident
+            l.fds[i].events = events
+            l.fds[i].callback_fp = callback_fp
+            l.fds[i].data = data
+            updated = true
+            break
+        }
+        i += 1u64
+    }
+    if !updated {
+        l.fds.push(ALooperFdEntry {
+            fd: fd,
+            ident: ident,
+            events: events,
+            callback_fp: callback_fp,
+            data: data,
+        })
+    }
+    if l.using_kernel_epoll {
+        let ep_ev: u32 = 0u32
+        if (events & ALOOPER_EVENT_INPUT) != 0 { ep_ev = ep_ev | LINUX_EPOLLIN }
+        if (events & ALOOPER_EVENT_OUTPUT) != 0 { ep_ev = ep_ev | LINUX_EPOLLOUT }
+        if ep_ev == 0u32 { ep_ev = LINUX_EPOLLIN }
+        let sb = exec_region_base(l.scratch)
+        alooper_write_u32(l.scratch, 0u64, ep_ev)?
+        exec_region_write_u64(l.scratch, alooper_epoll_event_data_off(), fd.to_u64())?
+        let _ = PosixExec.call_i64_4(l.fp_epoll_ctl, l.epoll_fd.to_i64(), LINUX_EPOLL_CTL_ADD, fd.to_i64(), sb.to_i64())
+    }
+    1
+}
+
+pub fn alooper_remove_fd(mut l: ALooperState, fd: i32) -> i32 needs { PosixExec, WinExec } {
+    let kept: Vec<ALooperFdEntry> = Vec.new()
+    let found = false
+    let i: u64 = 0u64
+    while i < l.fds.len() {
+        if l.fds[i].fd == fd {
+            found = true
+        } else {
+            kept.push(ALooperFdEntry {
+                fd: l.fds[i].fd,
+                ident: l.fds[i].ident,
+                events: l.fds[i].events,
+                callback_fp: l.fds[i].callback_fp,
+                data: l.fds[i].data,
+            })
+        }
+        i += 1u64
+    }
+    l.fds = kept
+    if l.using_kernel_epoll && found {
+        let _ = PosixExec.call_i64_4(l.fp_epoll_ctl, l.epoll_fd.to_i64(), LINUX_EPOLL_CTL_DEL, fd.to_i64(), 0i64)
+    }
+    if found { 1 } else { 0 }
+}
+
+pub fn alooper_wake(mut l: ALooperState) needs { PosixExec, WinExec, DarwinJit } fails { ExecMemError } {
+    l.wake_pending = true
+    l.wake_count += 1u64
+    if l.using_kernel_epoll && l.wake_efd >= 0 {
+        exec_region_write_u64(l.scratch, 64u64, 1u64)?
+        let sb = exec_region_base(l.scratch)
+        let _ = PosixExec.call_i64_3(l.fp_write, l.wake_efd.to_i64(), (sb + 64u64).to_i64(), 8i64)
+    }
+}
+
+pub fn alooper_poll_once(mut l: ALooperState, timeout_ms: i32) -> ALooperPollResult needs { PosixExec, WinExec } fails { ExecMemError } {
+    l.poll_count += 1u64
+    if !l.using_kernel_epoll {
+        if l.wake_pending {
+            l.wake_pending = false
+            return ALooperPollResult {
+                result_code: ALOOPER_POLL_WAKE,
+                out_fd: -1,
+                out_events: 0,
+                out_data: 0u64,
+                callbacks_invoked: 0u64,
+            }
+        }
+        return ALooperPollResult {
+            result_code: ALOOPER_POLL_TIMEOUT,
+            out_fd: -1,
+            out_events: 0,
+            out_data: 0u64,
+            callbacks_invoked: 0u64,
+        }
+    }
+
+    let sb = exec_region_base(l.scratch)
+    let ev_base: u64 = 128u64
+    let n = PosixExec.call_i64_4(l.fp_epoll_wait, l.epoll_fd.to_i64(), (sb + ev_base).to_i64(), 16i64, timeout_ms.to_i64()).to_i32()
+    if n < 0 {
+        return ALooperPollResult {
+            result_code: ALOOPER_POLL_ERROR,
+            out_fd: -1,
+            out_events: 0,
+            out_data: 0u64,
+            callbacks_invoked: 0u64,
+        }
+    }
+    if n == 0 {
+        return ALooperPollResult {
+            result_code: ALOOPER_POLL_TIMEOUT,
+            out_fd: -1,
+            out_events: 0,
+            out_data: 0u64,
+            callbacks_invoked: 0u64,
+        }
+    }
+
+    let stride = alooper_epoll_event_stride()
+    let data_off = alooper_epoll_event_data_off()
+    let awoke = false
+    let cbs: u64 = 0u64
+    let idx: i32 = 0
+    while idx < n {
+        let off = ev_base + idx.to_u64() * stride
+        let ev_mask = alooper_read_u32(l.scratch, off)?
+        let ev_fd = exec_region_read_u64(l.scratch, off + data_off)?.to_i32()
+        if ev_fd == l.wake_efd {
+            let _ = PosixExec.call_i64_3(l.fp_read, l.wake_efd.to_i64(), (sb + 80u64).to_i64(), 8i64)
+            l.wake_pending = false
+            awoke = true
+        } else {
+            let a_ev: i32 = 0
+            if (ev_mask & LINUX_EPOLLIN) != 0u32 { a_ev = a_ev | ALOOPER_EVENT_INPUT }
+            if (ev_mask & LINUX_EPOLLOUT) != 0u32 { a_ev = a_ev | ALOOPER_EVENT_OUTPUT }
+            let fi: u64 = 0u64
+            while fi < l.fds.len() {
+                if l.fds[fi].fd == ev_fd {
+                    if l.fds[fi].callback_fp != 0u64 {
+                        let keep = PosixExec.call_i64_3(l.fds[fi].callback_fp, ev_fd.to_i64(), a_ev.to_i64(), l.fds[fi].data.to_i64()).to_i32()
+                        cbs += 1u64
+                        if keep == 0 {
+                            let _ = alooper_remove_fd(mut l, ev_fd)
+                        }
+                    } else {
+                        return ALooperPollResult {
+                            result_code: l.fds[fi].ident,
+                            out_fd: ev_fd,
+                            out_events: a_ev,
+                            out_data: l.fds[fi].data,
+                            callbacks_invoked: cbs,
+                        }
+                    }
+                    break
+                }
+                fi += 1u64
+            }
+        }
+        idx += 1
+    }
+
+    if cbs > 0u64 {
+        return ALooperPollResult {
+            result_code: ALOOPER_POLL_CALLBACK,
+            out_fd: -1,
+            out_events: 0,
+            out_data: 0u64,
+            callbacks_invoked: cbs,
+        }
+    }
+    if awoke {
+        return ALooperPollResult {
+            result_code: ALOOPER_POLL_WAKE,
+            out_fd: -1,
+            out_events: 0,
+            out_data: 0u64,
+            callbacks_invoked: 0u64,
+        }
+    }
+    ALooperPollResult {
+        result_code: ALOOPER_POLL_TIMEOUT,
+        out_fd: -1,
+        out_events: 0,
+        out_data: 0u64,
+        callbacks_invoked: 0u64,
+    }
+}
+
+pub fn alooper_free(move l: ALooperState) needs { PosixExec, WinExec } {
+    if l.using_kernel_epoll && l.fp_close != 0u64 {
+        if l.wake_efd >= 0 {
+            let _ = PosixExec.call_i64_1(l.fp_close, l.wake_efd.to_i64())
+        }
+        if l.epoll_fd >= 0 {
+            let _ = PosixExec.call_i64_1(l.fp_close, l.epoll_fd.to_i64())
+        }
+    }
+    exec_region_free(move l.scratch)
+}

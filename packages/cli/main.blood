@@ -630,9 +630,9 @@ fn load_apk_native_into_session(
     mut s: aosp_bridge.SimSession,
     raw_bytes: [u8],
     run_entry: bool,
-) -> (u64, u64, i32, i64, u64, bool, u64, u64, u64) needs { ffi_external.PosixExec, ffi_external.WinExec, ffi_external.DarwinJit, ffi_external.CApiDynLib } fails { vm_core.ApkError, elf_abi.ElfLoadError } {
+) -> (u64, u64, i32, i64, u64, bool, u64, u64, u64, u64, u64, u64) needs { std.sys.Fs, ffi_external.PosixExec, ffi_external.WinExec, ffi_external.DarwinJit, ffi_external.CApiDynLib } fails { vm_core.ApkError, elf_abi.ElfLoadError } {
     if std.os.target() is .Windows && !(std.os.host_cpu() is .X86_64) {
-        return (0u64, 0u64, 0, 0i64, 0u64, false, 0u64, 0u64, 0u64)
+        return (0u64, 0u64, 0, 0i64, 0u64, false, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
     }
     let host_abi = elf_abi.host_expected_android_abi()
     let prefix = "lib/${host_abi}/"
@@ -653,7 +653,7 @@ fn load_apk_native_into_session(
         i += 1u64
     }
     if matched.len() == 0u64 {
-        return (0u64, 0u64, 0, 0i64, 0u64, false, 0u64, 0u64, 0u64)
+        return (0u64, 0u64, 0, 0i64, 0u64, false, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
     }
 
     let reg = elf_abi.elf_registry_new()?
@@ -731,7 +731,71 @@ fn load_apk_native_into_session(
     if escalated {
         aosp_bridge.session_escalate_mode_b(mut s, "native .so called pthread_create")
     }
-    (reg.libs.len(), reg.total_relocations, jni_ver, native_res, pt_cnt, escalated, reg_nat_total, reg.total_unresolved_symbols, reg.libs_init_skipped)
+    // Drain any native JNIEnv->Call*Method upcalls captured during JNI_OnLoad and dispatch into the DEX/UI bridge.
+    let jni_classes = ffi_external.shim_read_jni_classes(reg.shim)
+    let jni_methods = ffi_external.shim_read_jni_methods(reg.shim)
+    let jni_strings = ffi_external.shim_read_jni_strings(reg.shim)
+    let upcalls = ffi_external.shim_drain_jni_upcalls(reg.shim)
+    let upcalls_dispatched: u64 = 0u64
+    let ui: u64 = 0u64
+    while ui < upcalls.len() {
+        let up = upcalls[ui]
+        let m_cls: u64 = 0u64
+        let m_name = ""
+        let m_sig = ""
+        let mi: u64 = 0u64
+        while mi < jni_methods.len() {
+            let (mid, mch, mn, ms) = jni_methods[mi]
+            if mid == up.method_id {
+                m_cls = mch
+                m_name = mn.clone()
+                m_sig = ms.clone()
+                break
+            }
+            mi += 1u64
+        }
+        let c_name = ""
+        let ci: u64 = 0u64
+        while ci < jni_classes.len() {
+            let (ch, cn) = jni_classes[ci]
+            if ch == m_cls || ch == up.obj_or_cls {
+                c_name = cn.clone()
+                break
+            }
+            ci += 1u64
+        }
+        if c_name.len() > 0u64 && m_name.len() > 0u64 {
+            let i_args: Vec<i32> = Vec.new()
+            let s_args: Vec<str> = Vec.new()
+            let raw_args: Vec<u64> = [up.arg0, up.arg1, up.arg2, up.arg3]
+            let ai: u64 = 0u64
+            while ai < raw_args.len() {
+                let rv = raw_args[ai]
+                if (rv & ffi_external.JNI_STRING_HANDLE_TAG) == ffi_external.JNI_STRING_HANDLE_TAG {
+                    let si: u64 = 0u64
+                    while si < jni_strings.len() {
+                        let (sh, sv) = jni_strings[si]
+                        if sh == rv {
+                            s_args.push(sv.clone())
+                            break
+                        }
+                        si += 1u64
+                    }
+                } else {
+                    i_args.push(rv.to_i32())
+                }
+                ai += 1u64
+            }
+            let ok = try {
+                aosp_bridge.session_dispatch_jni_upcall(mut s, c_name, m_name, m_sig, i_args, s_args)?
+            } catch {
+                _ => false,
+            }
+            if ok { upcalls_dispatched += 1u64 }
+        }
+        ui += 1u64
+    }
+    (reg.libs.len(), reg.total_relocations, jni_ver, native_res, pt_cnt, escalated, reg_nat_total, reg.total_unresolved_symbols, reg.libs_init_skipped, jni_classes.len(), jni_methods.len(), upcalls_dispatched)
 }
 
 fn cmd_compat(path: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, vm_core.ApkError } {
@@ -753,11 +817,11 @@ fn cmd_elf_verify(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, ffi_extern
     let s = aosp_bridge.open_session(path, 1700000000000000000u64)?
     defer { aosp_bridge.close_session(move s) }
     aosp_bridge.session_load_apk_with_assets(mut s, apk, raw)?
-    let (libs_n, relocs, jni_ver, nat_res, pt_cnt, escalated, reg_nat_cnt, unres_n, skipped_n) = load_apk_native_into_session(mut s, raw, true)?
+    let (libs_n, relocs, jni_ver, nat_res, pt_cnt, escalated, reg_nat_cnt, unres_n, skipped_n, jni_cls_n, jni_meth_n, jni_up_n) = load_apk_native_into_session(mut s, raw, true)?
     let vm_mode = if s.vm_mode_b { "ModeB_MultiThread" } else { "ModeA_Deterministic" }
     let status = if skipped_n > 0u64 { "unresolved_symbols" } else { "ok" }
     std.sys.Stdio.write_out(
-        "{\"status\":\"${status}\",\"libs_loaded\":${libs_n},\"libs_init_skipped\":${skipped_n},\"unresolved_symbols\":${unres_n},\"relocations\":${relocs},\"jni_onload_version\":${jni_ver},\"registered_natives\":${reg_nat_cnt},\"native_result\":${nat_res},\"pthread_create_count\":${pt_cnt},\"escalated\":${if escalated { "true" } else { "false" }},\"vm_mode\":\"${vm_mode}\",\"rn_bundle_bytes\":${s.rn_bundle_text.len()}}\n",
+        "{\"status\":\"${status}\",\"libs_loaded\":${libs_n},\"libs_init_skipped\":${skipped_n},\"unresolved_symbols\":${unres_n},\"relocations\":${relocs},\"jni_onload_version\":${jni_ver},\"registered_natives\":${reg_nat_cnt},\"native_result\":${nat_res},\"pthread_create_count\":${pt_cnt},\"escalated\":${if escalated { "true" } else { "false" }},\"vm_mode\":\"${vm_mode}\",\"rn_bundle_bytes\":${s.rn_bundle_text.len()},\"jni_classes_found\":${jni_cls_n},\"jni_methods_resolved\":${jni_meth_n},\"jni_upcalls_dispatched\":${jni_up_n}}\n",
     )?
     if skipped_n > 0u64 { 1u8 } else { 0u8 }
 }
