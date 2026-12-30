@@ -377,17 +377,20 @@ fn cmd_exec_dex(dex_path: str, cls_name: str, m_name: str, shorty: str) -> u8 ne
 }
 
 fn cmd_run_apk(path: str, cls_name: str, m_name: str, shorty: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, vm_core.ApkError, vm_core.VmError, aosp_bridge.ArscError, bsqlite.Error } {
-    let raw = std.sys.Fs.read_regular_bounded(path, 512u64 * 1024u64 * 1024u64)?
-    let apk = vm_core.load_apk(raw.into_vec())?
+    let raw = std.sys.Fs.read_regular_bounded(path, 512u64 * 1024u64 * 1024u64)?.into_vec()
+    let apk = vm_core.load_apk(raw)?
     provide { std.sys.MemFs() } {
         let s = aosp_bridge.open_session(path, 1700000000000000000u64)?
         defer { aosp_bridge.close_session(move s) }
-        aosp_bridge.session_load_apk(mut s, apk)?
+        let has_manifest = apk.manifest_bytes.len() > 0u64
+        aosp_bridge.session_load_apk_with_assets(mut s, apk, raw)?
         if cls_name.len() > 0u64 && m_name.len() > 0u64 {
             let res = aosp_bridge.session_invoke(mut s, cls_name, m_name, shorty, [])?
             std.sys.Stdio.write_out("${format_exec_json(s, shorty, res)}\n")?
         } else {
-            if vm_core.vm_find_class_id(s.vm, "LComposeShopApp;") is .Some(_) {
+            if has_manifest {
+                let _ = aosp_bridge.session_boot_launcher_activity(mut s)?
+            } else if vm_core.vm_find_class_id(s.vm, "LComposeShopApp;") is .Some(_) {
                 let _ = aosp_bridge.session_invoke(mut s, "LComposeShopApp;", "boot", "V", [])?
             }
             std.sys.Stdio.write_out("UI_TREE ${aosp_bridge.session_ui_tree_json(s)}\n")?
@@ -627,9 +630,9 @@ fn load_apk_native_into_session(
     mut s: aosp_bridge.SimSession,
     raw_bytes: [u8],
     run_entry: bool,
-) -> (u64, u64, i32, i64, u64, bool, u64) needs { ffi_external.PosixExec, ffi_external.WinExec, ffi_external.DarwinJit, ffi_external.CApiDynLib } fails { vm_core.ApkError, elf_abi.ElfLoadError } {
+) -> (u64, u64, i32, i64, u64, bool, u64, u64, u64) needs { ffi_external.PosixExec, ffi_external.WinExec, ffi_external.DarwinJit, ffi_external.CApiDynLib } fails { vm_core.ApkError, elf_abi.ElfLoadError } {
     if std.os.target() is .Windows && !(std.os.host_cpu() is .X86_64) {
-        return (0u64, 0u64, 0, 0i64, 0u64, false, 0u64)
+        return (0u64, 0u64, 0, 0i64, 0u64, false, 0u64, 0u64, 0u64)
     }
     let host_abi = elf_abi.host_expected_android_abi()
     let prefix = "lib/${host_abi}/"
@@ -650,7 +653,7 @@ fn load_apk_native_into_session(
         i += 1u64
     }
     if matched.len() == 0u64 {
-        return (0u64, 0u64, 0, 0i64, 0u64, false, 0u64)
+        return (0u64, 0u64, 0, 0i64, 0u64, false, 0u64, 0u64, 0u64)
     }
 
     let reg = elf_abi.elf_registry_new()?
@@ -728,7 +731,7 @@ fn load_apk_native_into_session(
     if escalated {
         aosp_bridge.session_escalate_mode_b(mut s, "native .so called pthread_create")
     }
-    (reg.libs.len(), reg.total_relocations, jni_ver, native_res, pt_cnt, escalated, reg_nat_total)
+    (reg.libs.len(), reg.total_relocations, jni_ver, native_res, pt_cnt, escalated, reg_nat_total, reg.total_unresolved_symbols, reg.libs_init_skipped)
 }
 
 fn cmd_compat(path: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, vm_core.ApkError } {
@@ -750,12 +753,13 @@ fn cmd_elf_verify(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, ffi_extern
     let s = aosp_bridge.open_session(path, 1700000000000000000u64)?
     defer { aosp_bridge.close_session(move s) }
     aosp_bridge.session_load_apk_with_assets(mut s, apk, raw)?
-    let (libs_n, relocs, jni_ver, nat_res, pt_cnt, escalated, reg_nat_cnt) = load_apk_native_into_session(mut s, raw, true)?
+    let (libs_n, relocs, jni_ver, nat_res, pt_cnt, escalated, reg_nat_cnt, unres_n, skipped_n) = load_apk_native_into_session(mut s, raw, true)?
     let vm_mode = if s.vm_mode_b { "ModeB_MultiThread" } else { "ModeA_Deterministic" }
+    let status = if skipped_n > 0u64 { "unresolved_symbols" } else { "ok" }
     std.sys.Stdio.write_out(
-        "{\"status\":\"ok\",\"libs_loaded\":${libs_n},\"relocations\":${relocs},\"jni_onload_version\":${jni_ver},\"registered_natives\":${reg_nat_cnt},\"native_result\":${nat_res},\"pthread_create_count\":${pt_cnt},\"escalated\":${if escalated { "true" } else { "false" }},\"vm_mode\":\"${vm_mode}\",\"rn_bundle_bytes\":${s.rn_bundle_text.len()}}\n",
+        "{\"status\":\"${status}\",\"libs_loaded\":${libs_n},\"libs_init_skipped\":${skipped_n},\"unresolved_symbols\":${unres_n},\"relocations\":${relocs},\"jni_onload_version\":${jni_ver},\"registered_natives\":${reg_nat_cnt},\"native_result\":${nat_res},\"pthread_create_count\":${pt_cnt},\"escalated\":${if escalated { "true" } else { "false" }},\"vm_mode\":\"${vm_mode}\",\"rn_bundle_bytes\":${s.rn_bundle_text.len()}}\n",
     )?
-    0u8
+    if skipped_n > 0u64 { 1u8 } else { 0u8 }
 }
 
 fn build_tier2_sum_dex() -> (Vec<u8>, vm_core.DexCodeItem, u32) {
