@@ -337,6 +337,30 @@ pub fn session_load_apk_with_assets(
         s.apk_layouts.push((layouts[li].path.clone(), layouts[li].bytes.clone()))
         li += 1u64
     }
+    // AGP/aapt2 release builds flatten res/layout/*.xml -> res/<hash>.xml; load any extra layout_paths from resources.arsc.
+    match s.arsc {
+        .Some(tbl) => {
+            let api: u64 = 0u64
+            while api < tbl.layout_paths.len() {
+                let (_rid, lp) = tbl.layout_paths[api]
+                let already = false
+                let ei: u64 = 0u64
+                while ei < s.apk_layouts.len() {
+                    let (ep, _eb) = s.apk_layouts[ei]
+                    if ep == lp { already = true; break }
+                    ei += 1u64
+                }
+                if !already && lp.len() > 0u64 {
+                    match vm_core.apk_read_asset(raw_apk_bytes, lp)? {
+                        .Some(xb) => s.apk_layouts.push((lp.clone(), xb)),
+                        .None => {},
+                    }
+                }
+                api += 1u64
+            }
+        },
+        .None => {},
+    }
 }
 
 pub fn session_escalate_mode_b(mut s: SimSession, reason: str) {
