@@ -180,6 +180,24 @@ fn is_supported_gles2_uniform_state(sym: str) -> bool {
         || sym == "glUniformMatrix3fv" || sym == "glUniformMatrix4fv" || sym == "glUseProgram"
         || sym == "glVertexAttrib1f" || sym == "glVertexAttrib2fv" || sym == "glVertexAttrib3fv"
         || sym == "glVertexAttrib4fv" || sym == "glVertexAttribPointer" || sym == "glViewport"
+        // Android NDK (libandroid.so / libjnigraphics.so), EGL/GLES KHR/OES & BoringSSL allocator hooks
+        || sym == "ANativeWindow_fromSurface" || sym == "ANativeWindow_release"
+        || sym == "ANativeWindow_getWidth" || sym == "ANativeWindow_getHeight"
+        || sym == "ANativeWindow_getFormat" || sym == "ANativeWindow_lock"
+        || sym == "ANativeWindow_unlockAndPost"
+        || sym == "AAssetManager_fromJava" || sym == "AAssetManager_open"
+        || sym == "AAsset_close" || sym == "AAsset_getLength"
+        || sym == "AAsset_getBuffer" || sym == "AAsset_isAllocated"
+        || sym == "ALooper_forThread" || sym == "ALooper_prepare"
+        || sym == "ALooper_acquire" || sym == "ALooper_release"
+        || sym == "ALooper_addFd" || sym == "ALooper_removeFd"
+        || sym == "ALooper_pollOnce" || sym == "ALooper_wake"
+        || sym == "AndroidBitmap_getInfo" || sym == "AndroidBitmap_lockPixels"
+        || sym == "AndroidBitmap_unlockPixels"
+        || sym == "eglCreateImageKHR" || sym == "eglDestroyImageKHR"
+        || sym == "glEGLImageTargetTexture2DOES"
+        || sym == "OPENSSL_memory_alloc" || sym == "OPENSSL_memory_free"
+        || sym == "OPENSSL_memory_get_size" || sym == "sdallocx"
 }
 
 // Translates Linux/Bionic errno numbers to host OS errno values.

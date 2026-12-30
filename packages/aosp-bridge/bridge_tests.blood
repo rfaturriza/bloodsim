@@ -453,3 +453,58 @@ test "Jetpack Compose runtime state and checkpoint rewind preserve remember slot
         assert vm_core.val_as_int(v2) == 5
     }
 }
+
+fn push_i32_le_bt(mut out: Vec<u8>, v: i32) {
+    let u = v.to_u32()
+    out.push((u & 0xFFu32).to_u8())
+    out.push(((u >> 8u32) & 0xFFu32).to_u8())
+    out.push(((u >> 16u32) & 0xFFu32).to_u8())
+    out.push(((u >> 24u32) & 0xFFu32).to_u8())
+}
+
+test "Flutter AccessibilityBridge binary semantics packet decodes nodes and dispatches TAP/SET_TEXT with rewind" {
+    provide { std.sys.MemFs() } {
+        let s = open_session("com.example.flutter_app", 1700000000000000000u64)?
+        defer { close_session(move s) }
+        let strings: Vec<str> = ["Enter name", "name_input", "Increment", "btn_increment", "Count: 0"]
+        let pkt: Vec<u8> = Vec.new()
+        // Node 1: TextField (sem_id=10, IS_TEXT_FIELD=16, actions=1|(1<<20))
+        push_i32_le_bt(mut pkt, 10)
+        push_i32_le_bt(mut pkt, 16)
+        push_i32_le_bt(mut pkt, 1 | (1 << 20))
+        push_i32_le_bt(mut pkt, -1) // label
+        push_i32_le_bt(mut pkt, -1) // value
+        push_i32_le_bt(mut pkt, 0)  // hint = "Enter name"
+        push_i32_le_bt(mut pkt, 1)  // identifier = "name_input"
+        push_i32_le_bt(mut pkt, 16); push_i32_le_bt(mut pkt, 64); push_i32_le_bt(mut pkt, 344); push_i32_le_bt(mut pkt, 108)
+        // Node 2: Button (sem_id=11, IS_BUTTON=8, actions=1)
+        push_i32_le_bt(mut pkt, 11)
+        push_i32_le_bt(mut pkt, 8)
+        push_i32_le_bt(mut pkt, 1)
+        push_i32_le_bt(mut pkt, 2)  // label = "Increment"
+        push_i32_le_bt(mut pkt, -1)
+        push_i32_le_bt(mut pkt, -1)
+        push_i32_le_bt(mut pkt, 3)  // identifier = "btn_increment"
+        push_i32_le_bt(mut pkt, 16); push_i32_le_bt(mut pkt, 120); push_i32_le_bt(mut pkt, 344); push_i32_le_bt(mut pkt, 164)
+
+        let n = session_apply_flutter_semantics_packet(mut s, pkt, strings)
+        assert n == 2u64
+        assert s.views.len() == 2u64
+        assert s.views[0].source == "flutter" && s.views[0].role == "input" && s.views[0].test_tag == "name_input"
+        assert s.views[1].source == "flutter" && s.views[1].role == "button" && s.views[1].text == "Increment"
+
+        let cp0 = session_checkpoint_create(mut s, "fl_init")?
+        let (ok, _tid, _l, _t, _r, _b) = session_dispatch_tap(mut s, Option.Some(s.views[1].node_id), 0, 0, Option.None)?
+        assert ok
+        let ok_txt = session_dispatch_text(mut s, Option.Some(s.views[0].node_id), "Rizky", Option.None)?
+        assert ok_txt
+        assert s.flutter_dispatched_actions.len() == 2u64
+        let (s0, a0, _t0) = s.flutter_dispatched_actions[0]
+        let (s1, a1, t1) = s.flutter_dispatched_actions[1]
+        assert s0 == 11 && a0 == 1
+        assert s1 == 10 && a1 == (1 << 20) && t1 == "Rizky"
+
+        session_checkpoint_rewind(mut s, cp0)?
+        assert s.flutter_dispatched_actions.len() == 0u64
+    }
+}

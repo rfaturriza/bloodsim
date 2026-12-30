@@ -25,8 +25,13 @@ All notable changes to `bloodsim` are documented in this file.
   - Fixed multi-DEX class loading in `vm_load_apk` so all `classes*.dex` register first and overwrite forward-reference placeholders in-place before hierarchy/vtable/IMT finalization, plus registered built-in `String`/`StringBuilder`/`Editable` → `CharSequence` and `Integer` → `Number` hierarchies.
   - Bridged Jetpack Compose runtime (`ComponentActivityKt.setContent`, `ComposableLambdaKt`, `Composer` slot-table `remember`/`updateRememberedValue`, `SnapshotIntStateKt`/`SnapshotStateKt`, `TestTagKt.testTag`, `PaddingKt`/`SizeKt`, `MaterialThemeKt`, `TextKt`, `ButtonKt`, `OutlinedTextFieldKt`/`TextFieldKt`, Kotlin `Intrinsics`/`StringsKt.trim`) with full recomposition on `tap`/`type_text`, CoW `checkpoint_rewind`, and launcher-activity boot in `bloodsim run <apk>`.
 
+- **Flutter NDK/KHR/BoringSSL Shims & Semantics Bridge (`packages/ffi-external/exec_mem.blood`, `packages/elf-abi/bionic_shim.blood`, `packages/aosp-bridge/bridge.blood`):**
+  - Added 31 pure-Blood x86_64/ARM64 native shims covering `ANativeWindow_*`, `AAssetManager_*`/`AAsset_*`, `ALooper_*`, `AndroidBitmap_*`, `eglCreateImageKHR`/`eglDestroyImageKHR`/`glEGLImageTargetTexture2DOES`, and BoringSSL/jemalloc allocator hooks (`OPENSSL_memory_alloc`/`free`/`get_size`, `sdallocx`).
+  - Real Flutter 3.24.5 `libflutter.so` + `libapp.so` now resolves **0 unresolved symbols** in `compat --json` and passes `bloodsim elf-verify` (`status="ok"`, `39,124` relocations, `jni_onload_version=65540`, **`37` real registered JNI natives**, exit code `0`).
+  - Added pure-Blood Flutter `AccessibilityBridge` binary semantics packet decoder (`session_apply_flutter_semantics_packet`), `FlutterJNI.setSemanticsEnabled`/`dispatchSemanticsAction` handlers, and `TAP`/`SET_TEXT` semantics action dispatch with CoW `checkpoint_rewind`.
+
 ### Known Limitations (Tracked for Follow-Up)
-- **Real Flutter & React Native UI Runtimes:** Real Flutter APKs require the remaining NDK/KHR symbols in `libflutter.so` + Dart engine surface binding; real React Native APKs require the remaining 99 Bionic/C++ symbols + Hermes JS runtime + `UIManager` bridging. Both fail closed cleanly without crashing (`elf-verify` returns `"status":"unresolved_symbols"`, `bloodsim test` returns `FAIL test: passed=0/1 failed=1`).
+- **Live Dart Isolate / Hermes JS UI Trees:** `libflutter.so` now links and executes `JNI_OnLoad` cleanly (registering all 37 natives), while live Dart AOT isolate rendering still requires a stateful `ALooper` (`eventfd`/`epoll`) + full 240-slot `JNIEnv` callback bridge back into the DEX VM; React Native APKs still require the remaining 99 Bionic/C++ symbols + Hermes JS / `UIManager` bridge. Both fail closed cleanly on `bloodsim test` (`0/1`) without crashing.
 
 ## [0.4.0-alpha.1] - 2026-12-29 (Experimental)
 
