@@ -1,0 +1,774 @@
+// Pure-Blood React Native Metro JS bundle evaluator (ADR-0005, zero std.Unsafe).
+// Parses Metro/Babel-compiled `assets/index.android.bundle` (`useState`, `jsx`/`jsxs`
+// calls for Text, TextInput, Pressable, TouchableOpacity, Button) and drives the
+// `UIManager` / `RCTEventEmitter` bridge with reactive state updates & CoW rewind.
+namespace aosp_bridge
+
+pub struct RnStateSlot {
+    pub state_var: str,
+    pub setter_var: str,
+    pub val: str,
+    pub int_val: i32,
+    pub is_int: bool,
+}
+
+pub struct RnTextBinding {
+    pub react_tag: i32,
+    pub prefix: str,
+    pub state_slot: u64,
+    pub suffix: str,
+}
+
+pub struct RnInputBinding {
+    pub node_id: u32,
+    pub state_slot: u64,
+}
+
+// action_kind: 1 = IncInt(target_slot, delta), 2 = Template(target_slot, src_slot, prefix, fallback, suffix, trim), 3 = SetLiteral(target_slot, literal)
+pub struct RnPressAction {
+    pub node_id: u32,
+    pub action_kind: u8,
+    pub target_slot: u64,
+    pub src_slot: u64,
+    pub delta: i32,
+    pub prefix: str,
+    pub fallback: str,
+    pub suffix: str,
+    pub trim_src: bool,
+}
+
+fn clone_rn_state_slots(src: [RnStateSlot]) -> Vec<RnStateSlot> {
+    let out: Vec<RnStateSlot> = Vec.with_capacity(src.len())
+    let i: u64 = 0u64
+    while i < src.len() {
+        out.push(RnStateSlot {
+            state_var: src[i].state_var.clone(),
+            setter_var: src[i].setter_var.clone(),
+            val: src[i].val.clone(),
+            int_val: src[i].int_val,
+            is_int: src[i].is_int,
+        })
+        i += 1u64
+    }
+    out
+}
+
+fn clone_rn_text_bindings(src: [RnTextBinding]) -> Vec<RnTextBinding> {
+    let out: Vec<RnTextBinding> = Vec.with_capacity(src.len())
+    let i: u64 = 0u64
+    while i < src.len() {
+        out.push(RnTextBinding {
+            react_tag: src[i].react_tag,
+            prefix: src[i].prefix.clone(),
+            state_slot: src[i].state_slot,
+            suffix: src[i].suffix.clone(),
+        })
+        i += 1u64
+    }
+    out
+}
+
+fn clone_rn_input_bindings(src: [RnInputBinding]) -> Vec<RnInputBinding> {
+    let out: Vec<RnInputBinding> = Vec.with_capacity(src.len())
+    let i: u64 = 0u64
+    while i < src.len() {
+        out.push(RnInputBinding {
+            node_id: src[i].node_id,
+            state_slot: src[i].state_slot,
+        })
+        i += 1u64
+    }
+    out
+}
+
+fn clone_rn_press_actions(src: [RnPressAction]) -> Vec<RnPressAction> {
+    let out: Vec<RnPressAction> = Vec.with_capacity(src.len())
+    let i: u64 = 0u64
+    while i < src.len() {
+        out.push(RnPressAction {
+            node_id: src[i].node_id,
+            action_kind: src[i].action_kind,
+            target_slot: src[i].target_slot,
+            src_slot: src[i].src_slot,
+            delta: src[i].delta,
+            prefix: src[i].prefix.clone(),
+            fallback: src[i].fallback.clone(),
+            suffix: src[i].suffix.clone(),
+            trim_src: src[i].trim_src,
+        })
+        i += 1u64
+    }
+    out
+}
+
+fn rn_is_ident_char(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 95u8 || b == 36u8
+}
+
+fn rn_is_space(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+fn rn_slice(s: str, start: u64, end: u64) -> str {
+    if start >= end || start >= s.len() { return "" }
+    let hi = if end > s.len() { s.len() } else { end }
+    let out: Vec<u8> = Vec.with_capacity(hi - start)
+    let i = start
+    while i < hi {
+        out.push(s.byte(i))
+        i += 1u64
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+fn rn_trim_str(s: str) -> str {
+    let a: u64 = 0u64
+    while a < s.len() && rn_is_space(s.byte(a)) { a += 1u64 }
+    let b = s.len()
+    while b > a && rn_is_space(s.byte(b - 1u64)) { b -= 1u64 }
+    rn_slice(s, a, b)
+}
+
+fn rn_find_from(hay: str, needle: str, start: u64) -> Option<u64> {
+    if needle.len() == 0u64 || hay.len() < needle.len() || start > hay.len() - needle.len() {
+        return Option.None
+    }
+    let i = start
+    let lim = hay.len() - needle.len()
+    let n0 = needle.byte(0u64)
+    while i <= lim {
+        if hay.byte(i) == n0 {
+            let j: u64 = 1u64
+            let ok = true
+            while j < needle.len() {
+                if hay.byte(i + j) != needle.byte(j) {
+                    ok = false
+                    break
+                }
+                j += 1u64
+            }
+            if ok { return Option.Some(i) }
+        }
+        i += 1u64
+    }
+    Option.None
+}
+
+fn rn_rfind(hay: str, needle: str, before: u64) -> Option<u64> {
+    if needle.len() == 0u64 || hay.len() < needle.len() {
+        return Option.None
+    }
+    let max_pos = hay.len() - needle.len()
+    let pos = if before < max_pos { before } else { max_pos }
+    let n0 = needle.byte(0u64)
+    while true {
+        if hay.byte(pos) == n0 {
+            let j: u64 = 1u64
+            let ok = true
+            while j < needle.len() {
+                if hay.byte(pos + j) != needle.byte(j) {
+                    ok = false
+                    break
+                }
+                j += 1u64
+            }
+            if ok { return Option.Some(pos) }
+        }
+        if pos == 0u64 { break }
+        pos -= 1u64
+    }
+    Option.None
+}
+
+fn rn_parse_int(s: str) -> (bool, i32) {
+    let t = rn_trim_str(s)
+    if t.len() == 0u64 { return (false, 0) }
+    let i: u64 = 0u64
+    let neg = false
+    if t.byte(0u64) == 45u8 {
+        neg = true
+        i = 1u64
+    }
+    if i >= t.len() { return (false, 0) }
+    let acc: i32 = 0
+    while i < t.len() {
+        let b = t.byte(i)
+        if b < 48u8 || b > 57u8 { return (false, 0) }
+        acc = acc * 10 + (b - 48u8).to_i32()
+        i += 1u64
+    }
+    (true, if neg { -acc } else { acc })
+}
+
+fn rn_read_quoted(s: str, pos: u64) -> (str, u64) {
+    if pos >= s.len() { return ("", pos) }
+    let q = s.byte(pos)
+    if q != 34u8 && q != 39u8 && q != 96u8 { return ("", pos) }
+    let out: Vec<u8> = Vec.new()
+    let i = pos + 1u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 92u8 && i + 1u64 < s.len() {
+            out.push(s.byte(i + 1u64))
+            i += 2u64
+        } else if b == q {
+            return (std.text.from_utf8_lossy(out), i + 1u64)
+        } else {
+            out.push(b)
+            i += 1u64
+        }
+    }
+    (std.text.from_utf8_lossy(out), i)
+}
+
+fn rn_read_ident(s: str, pos: u64) -> (str, u64) {
+    let i = pos
+    while i < s.len() && rn_is_space(s.byte(i)) { i += 1u64 }
+    let start = i
+    while i < s.len() && rn_is_ident_char(s.byte(i)) { i += 1u64 }
+    (rn_slice(s, start, i), i)
+}
+
+// Finds matching closing delimiter ('}', ']', ')') respecting strings and nesting.
+fn rn_find_matching(s: str, open_pos: u64, open_ch: u8, close_ch: u8) -> Option<u64> {
+    if open_pos >= s.len() || s.byte(open_pos) != open_ch { return Option.None }
+    let depth: i32 = 0
+    let i = open_pos
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 34u8 || b == 39u8 || b == 96u8 {
+            let (_str, nxt) = rn_read_quoted(s, i)
+            i = nxt
+        } else if b == open_ch {
+            depth += 1
+            i += 1u64
+        } else if b == close_ch {
+            depth -= 1
+            if depth == 0 { return Option.Some(i) }
+            i += 1u64
+        } else {
+            i += 1u64
+        }
+    }
+    Option.None
+}
+
+// Extracts top-level property value text for `prop_name:` inside a JS object literal `{...}`.
+fn rn_extract_prop(obj: str, prop_name: str) -> str {
+    if obj.len() < 2u64 { return "" }
+    let i: u64 = 1u64
+    let end = obj.len() - 1u64
+    let depth: i32 = 0
+    while i < end {
+        let b = obj.byte(i)
+        if b == 34u8 || b == 39u8 || b == 96u8 {
+            let (_st, nxt) = rn_read_quoted(obj, i)
+            i = nxt
+        } else if b == 123u8 || b == 91u8 || b == 40u8 {
+            depth += 1
+            i += 1u64
+        } else if b == 125u8 || b == 93u8 || b == 41u8 {
+            depth -= 1
+            i += 1u64
+        } else if depth == 0 && rn_is_ident_char(b) {
+            let (id, after_id) = rn_read_ident(obj, i)
+            let p = after_id
+            while p < end && rn_is_space(obj.byte(p)) { p += 1u64 }
+            if p < end && obj.byte(p) == 58u8 { // ':'
+                p += 1u64
+                while p < end && rn_is_space(obj.byte(p)) { p += 1u64 }
+                let val_start = p
+                let vd: i32 = 0
+                while p < end {
+                    let c = obj.byte(p)
+                    if c == 34u8 || c == 39u8 || c == 96u8 {
+                        let (_st, nxt) = rn_read_quoted(obj, p)
+                        p = nxt
+                    } else if c == 123u8 || c == 91u8 || c == 40u8 {
+                        vd += 1
+                        p += 1u64
+                    } else if c == 125u8 || c == 93u8 || c == 41u8 {
+                        if vd == 0 { break }
+                        vd -= 1
+                        p += 1u64
+                    } else if c == 44u8 && vd == 0 {
+                        break
+                    } else {
+                        p += 1u64
+                    }
+                }
+                if id == prop_name {
+                    return rn_trim_str(rn_slice(obj, val_start, p))
+                }
+                i = p + 1u64
+            } else {
+                i = after_id
+            }
+        } else {
+            i += 1u64
+        }
+    }
+    ""
+}
+
+fn rn_find_state_by_var(slots: [RnStateSlot], v: str) -> Option<u64> {
+    if v.len() == 0u64 { return Option.None }
+    let i: u64 = 0u64
+    while i < slots.len() {
+        if slots[i].state_var == v { return Option.Some(i) }
+        i += 1u64
+    }
+    Option.None
+}
+
+fn rn_find_state_by_setter(slots: [RnStateSlot], v: str) -> Option<u64> {
+    if v.len() == 0u64 { return Option.None }
+    let i: u64 = 0u64
+    while i < slots.len() {
+        if slots[i].setter_var == v { return Option.Some(i) }
+        i += 1u64
+    }
+    Option.None
+}
+
+// Parses Babel/Metro compiled useState tuples:
+// `(0,r.useState)(<init>),t=(0,n.default)(e,2),s=t[0],u=t[1]`
+fn rn_parse_use_states(chunk: str) -> Vec<RnStateSlot> {
+    let slots: Vec<RnStateSlot> = Vec.new()
+    let pos: u64 = 0u64
+    while pos < chunk.len() {
+        let hit_a = rn_find_from(chunk, "useState)(", pos)
+        let hit_b = rn_find_from(chunk, "useState(", pos)
+        let chosen: Option<(u64, u64)> = match (hit_a, hit_b) {
+            (.Some(a), .Some(b)) => if a <= b { Option.Some((a, a + 9u64)) } else { Option.Some((b, b + 8u64)) },
+            (.Some(a), .None) => Option.Some((a, a + 9u64)),
+            (.None, .Some(b)) => Option.Some((b, b + 8u64)),
+            (.None, .None) => Option.None,
+        }
+        match chosen {
+            .Some((idx, open_p)) => {
+                match rn_find_matching(chunk, open_p, 40u8, 41u8) {
+                    .Some(close_p) => {
+                        let init_raw = rn_trim_str(rn_slice(chunk, open_p + 1u64, close_p))
+                        let init_val = ""
+                        let is_int = false
+                        let int_v = 0
+                        if init_raw.len() > 0u64 && (init_raw.byte(0u64) == 34u8 || init_raw.byte(0u64) == 39u8) {
+                            let (q, _) = rn_read_quoted(init_raw, 0u64)
+                            init_val = q
+                        } else {
+                            let (ok_i, iv) = rn_parse_int(init_raw)
+                            if ok_i {
+                                is_int = true
+                                int_v = iv
+                                init_val = "${iv}"
+                            } else {
+                                init_val = init_raw
+                            }
+                        }
+                        // Look ahead within 120 bytes for `<stateVar>=<tmp>[0],<setterVar>=<tmp>[1]`
+                        let win_end = if close_p + 120u64 < chunk.len() { close_p + 120u64 } else { chunk.len() }
+                        let win = rn_slice(chunk, close_p + 1u64, win_end)
+                        let s_var = ""
+                        let set_var = ""
+                        match rn_find_from(win, "[0]", 0u64) {
+                            .Some(z0) => {
+                                // Scan back to '=' then ident
+                                match rn_rfind(win, "=", z0) {
+                                    .Some(eq0) => {
+                                        let p0 = eq0
+                                        while p0 > 0u64 && rn_is_space(win.byte(p0 - 1u64)) { p0 -= 1u64 }
+                                        let id_end = p0
+                                        while p0 > 0u64 && rn_is_ident_char(win.byte(p0 - 1u64)) { p0 -= 1u64 }
+                                        s_var = rn_slice(win, p0, id_end)
+                                    },
+                                    .None => {},
+                                }
+                                match rn_find_from(win, "[1]", z0 + 3u64) {
+                                    .Some(z1) => {
+                                        match rn_rfind(win, "=", z1) {
+                                            .Some(eq1) => {
+                                                let p1 = eq1
+                                                while p1 > 0u64 && rn_is_space(win.byte(p1 - 1u64)) { p1 -= 1u64 }
+                                                let id_end = p1
+                                                while p1 > 0u64 && rn_is_ident_char(win.byte(p1 - 1u64)) { p1 -= 1u64 }
+                                                set_var = rn_slice(win, p1, id_end)
+                                            },
+                                            .None => {},
+                                        }
+                                    },
+                                    .None => {},
+                                }
+                            },
+                            .None => {},
+                        }
+                        if s_var.len() > 0u64 && set_var.len() > 0u64 {
+                            slots.push(RnStateSlot {
+                                state_var: s_var,
+                                setter_var: set_var,
+                                val: init_val,
+                                int_val: int_v,
+                                is_int: is_int,
+                            })
+                        }
+                        pos = close_p + 1u64
+                    },
+                    .None => { pos = idx + 10u64 },
+                }
+            },
+            .None => { break },
+        }
+    }
+    slots
+}
+
+fn rn_parse_onpress_action(node_id: u32, fn_src: str, slots: [RnStateSlot]) -> Option<RnPressAction> {
+    if fn_src.len() == 0u64 { return Option.None }
+    // Find which setter is called inside `fn_src`: `<setter>(`
+    let si: u64 = 0u64
+    while si < slots.len() {
+        let needle = "${slots[si].setter_var}("
+        match rn_find_from(fn_src, needle, 0u64) {
+            .Some(call_pos) => {
+                let open_p = call_pos + slots[si].setter_var.len()
+                match rn_find_matching(fn_src, open_p, 40u8, 41u8) {
+                    .Some(close_p) => {
+                        let arg_body = rn_trim_str(rn_slice(fn_src, open_p + 1u64, close_p))
+                        // Pattern 1: counter increment/decrement e.g. `function(e){return e+1}` or `c=>c+1`
+                        if rn_find_from(arg_body, "+1", 0u64) is .Some(_) || rn_find_from(arg_body, "+ 1", 0u64) is .Some(_) {
+                            return Option.Some(RnPressAction {
+                                node_id: node_id, action_kind: 1u8, target_slot: si, src_slot: si,
+                                delta: 1, prefix: "", fallback: "", suffix: "", trim_src: false,
+                            })
+                        }
+                        if rn_find_from(arg_body, "-1", 0u64) is .Some(_) || rn_find_from(arg_body, "- 1", 0u64) is .Some(_) {
+                            return Option.Some(RnPressAction {
+                                node_id: node_id, action_kind: 1u8, target_slot: si, src_slot: si,
+                                delta: -1, prefix: "", fallback: "", suffix: "", trim_src: false,
+                            })
+                        }
+                        // Pattern 2: template literal `` `Hello, ${p.trim()||'Guest'}!` ``
+                        if arg_body.len() >= 2u64 && arg_body.byte(0u64) == 96u8 {
+                            let (tpl, _) = rn_read_quoted(arg_body, 0u64)
+                            match rn_find_from(tpl, std.text.from_utf8_lossy([36u8, 123u8]), 0u64) {
+                                .Some(d_start) => {
+                                    match rn_find_from(tpl, "}", d_start + 2u64) {
+                                        .Some(d_end) => {
+                                            let pref = rn_slice(tpl, 0u64, d_start)
+                                            let expr = rn_slice(tpl, d_start + 2u64, d_end)
+                                            let suff = rn_slice(tpl, d_end + 1u64, tpl.len())
+                                            let (vname, _) = rn_read_ident(expr, 0u64)
+                                            let trim_src = rn_find_from(expr, ".trim()", 0u64) is .Some(_)
+                                            let fb = ""
+                                            match rn_find_from(expr, "||", 0u64) {
+                                                .Some(or_p) => {
+                                                    let k = or_p + 2u64
+                                                    while k < expr.len() && rn_is_space(expr.byte(k)) { k += 1u64 }
+                                                    if k < expr.len() && (expr.byte(k) == 39u8 || expr.byte(k) == 34u8) {
+                                                        let (q, _) = rn_read_quoted(expr, k)
+                                                        fb = q
+                                                    }
+                                                },
+                                                .None => {},
+                                            }
+                                            match rn_find_state_by_var(slots, vname) {
+                                                .Some(src_si) => {
+                                                    return Option.Some(RnPressAction {
+                                                        node_id: node_id, action_kind: 2u8, target_slot: si, src_slot: src_si,
+                                                        delta: 0, prefix: pref, fallback: fb, suffix: suff, trim_src: trim_src,
+                                                    })
+                                                },
+                                                .None => {},
+                                            }
+                                        },
+                                        .None => {},
+                                    }
+                                },
+                                .None => {
+                                    return Option.Some(RnPressAction {
+                                        node_id: node_id, action_kind: 3u8, target_slot: si, src_slot: si,
+                                        delta: 0, prefix: tpl, fallback: "", suffix: "", trim_src: false,
+                                    })
+                                },
+                            }
+                        }
+                        // Pattern 3: literal string `'...'` or `"..."`
+                        if arg_body.len() >= 2u64 && (arg_body.byte(0u64) == 34u8 || arg_body.byte(0u64) == 39u8) {
+                            let (lit, _) = rn_read_quoted(arg_body, 0u64)
+                            return Option.Some(RnPressAction {
+                                node_id: node_id, action_kind: 3u8, target_slot: si, src_slot: si,
+                                delta: 0, prefix: lit, fallback: "", suffix: "", trim_src: false,
+                            })
+                        }
+                    },
+                    .None => {},
+                }
+            },
+            .None => {},
+        }
+        si += 1u64
+    }
+    Option.None
+}
+
+// Evaluates a Metro-compiled React Native JS bundle (`assets/index.android.bundle`)
+// and populates `source="react_native"` ViewNodes via `session_rn_create_view`.
+pub fn session_eval_rn_metro_bundle(mut s: SimSession) -> u64 {
+    let bundle = s.rn_bundle_text.clone()
+    if bundle.len() == 0u64 { return 0u64 }
+
+    // Locate the user App component slice: find the last occurrence of `jsx)(` or `jsxs)(`
+    // in the bundle and take the enclosing ~8 KB window (or full bundle if smaller).
+    let app_chunk = bundle.clone()
+    let last_jsx: Option<u64> = match rn_rfind(bundle, ".jsx)(", bundle.len() - 1u64) {
+        .Some(p) => Option.Some(p),
+        .None => rn_rfind(bundle, ".jsxs)(", bundle.len() - 1u64),
+    }
+    match last_jsx {
+        .Some(anchor) => {
+            // Find the enclosing `__d(function` or `function` before `anchor`
+            let start = if anchor > 4096u64 { anchor - 4096u64 } else { 0u64 }
+            match rn_rfind(bundle, "__d(function", anchor) {
+                .Some(dpos) => { start = dpos },
+                .None => {},
+            }
+            let end = if anchor + 2048u64 < bundle.len() { anchor + 2048u64 } else { bundle.len() }
+            app_chunk = rn_slice(bundle, start, end)
+        },
+        .None => { return 0u64 },
+    }
+
+    s.rn_state_slots = rn_parse_use_states(app_chunk)
+    s.rn_text_bindings.clear()
+    s.rn_input_bindings.clear()
+    s.rn_press_actions.clear()
+
+    let created: u64 = 0u64
+    let next_tag: i32 = 10
+    let pos: u64 = 0u64
+    while pos < app_chunk.len() {
+        let found_jsx = rn_find_from(app_chunk, ".jsx)(", pos)
+        let found_jsxs = rn_find_from(app_chunk, ".jsxs)(", pos)
+        let call_pos: u64 = 0u64
+        let open_paren: u64 = 0u64
+        match (found_jsx, found_jsxs) {
+            (.Some(a), .Some(b)) => {
+                if a < b { call_pos = a; open_paren = a + 5u64 }
+                else { call_pos = b; open_paren = b + 6u64 }
+            },
+            (.Some(a), .None) => { call_pos = a; open_paren = a + 5u64 },
+            (.None, .Some(b)) => { call_pos = b; open_paren = b + 6u64 },
+            (.None, .None) => { break },
+        }
+        let close_call = match rn_find_matching(app_chunk, open_paren, 40u8, 41u8) {
+            .Some(c) => c,
+            .None => { pos = open_paren + 1u64; continue },
+        }
+        // Component expression is before the first ',' inside `(...)`
+        let comma_pos = match rn_find_from(app_chunk, ",", open_paren + 1u64) {
+            .Some(cp) => if cp < close_call { cp } else { pos = open_paren + 1u64; continue },
+            .None => { pos = open_paren + 1u64; continue },
+        }
+        let comp_raw = rn_trim_str(rn_slice(app_chunk, open_paren + 1u64, comma_pos))
+        // Extract component short name after last '.'
+        let comp_name = comp_raw.clone()
+        match rn_rfind(comp_raw, ".", comp_raw.len() - 1u64) {
+            .Some(dp) => { comp_name = rn_slice(comp_raw, dp + 1u64, comp_raw.len()) },
+            .None => {},
+        }
+        let p_obj = comma_pos + 1u64
+        while p_obj < close_call && rn_is_space(app_chunk.byte(p_obj)) { p_obj += 1u64 }
+        if p_obj >= close_call || app_chunk.byte(p_obj) != 123u8 {
+            pos = open_paren + 1u64
+            continue
+        }
+        let close_obj = match rn_find_matching(app_chunk, p_obj, 123u8, 125u8) {
+            .Some(co) => co,
+            .None => { pos = open_paren + 1u64; continue },
+        }
+        let props = rn_slice(app_chunk, p_obj, close_obj + 1u64)
+
+        // Descend into container wrappers (SafeAreaView / View / ScrollView)
+        if comp_name == "SafeAreaView" || comp_name == "View" || comp_name == "ScrollView" {
+            pos = p_obj + 1u64
+            continue
+        }
+
+        let test_id_raw = rn_extract_prop(props, "testID")
+        let test_id = if test_id_raw.len() >= 2u64 && (test_id_raw.byte(0u64) == 34u8 || test_id_raw.byte(0u64) == 39u8) {
+            let (q, _) = rn_read_quoted(test_id_raw, 0u64)
+            q
+        } else { "" }
+
+        if comp_name == "TextInput" {
+            let ph_raw = rn_extract_prop(props, "placeholder")
+            let ph = if ph_raw.len() >= 2u64 && (ph_raw.byte(0u64) == 34u8 || ph_raw.byte(0u64) == 39u8) {
+                let (q, _) = rn_read_quoted(ph_raw, 0u64)
+                q
+            } else { "" }
+            let rtag = next_tag
+            next_tag += 1
+            let nid = session_rn_create_view(mut s, rtag, "RCTTextInput", test_id, ph, true)
+            let on_chg = rn_extract_prop(props, "onChangeText")
+            match rn_find_state_by_setter(s.rn_state_slots, on_chg) {
+                .Some(si) => { s.rn_input_bindings.push(RnInputBinding { node_id: nid, state_slot: si }) },
+                .None => {},
+            }
+            created += 1u64
+            pos = close_call + 1u64
+        } else if comp_name == "Pressable" || comp_name == "TouchableOpacity" || comp_name == "Button" {
+            let label = ""
+            let title_raw = rn_extract_prop(props, "title")
+            if title_raw.len() >= 2u64 && (title_raw.byte(0u64) == 34u8 || title_raw.byte(0u64) == 39u8) {
+                let (q, _) = rn_read_quoted(title_raw, 0u64)
+                label = q
+            } else {
+                let ch_raw = rn_extract_prop(props, "children")
+                // Extract inner Text children string literal if nested `(0,a.jsx)(l.Text,{children:"..."})`
+                match rn_find_from(ch_raw, "children:", 0u64) {
+                    .Some(ci) => {
+                        let k = ci + 9u64
+                        while k < ch_raw.len() && rn_is_space(ch_raw.byte(k)) { k += 1u64 }
+                        if k < ch_raw.len() && (ch_raw.byte(k) == 34u8 || ch_raw.byte(k) == 39u8) {
+                            let (q, _) = rn_read_quoted(ch_raw, k)
+                            label = q
+                        }
+                    },
+                    .None => {
+                        if ch_raw.len() >= 2u64 && (ch_raw.byte(0u64) == 34u8 || ch_raw.byte(0u64) == 39u8) {
+                            let (q, _) = rn_read_quoted(ch_raw, 0u64)
+                            label = q
+                        }
+                    },
+                }
+            }
+            let rtag = next_tag
+            next_tag += 1
+            let nid = session_rn_create_view(mut s, rtag, "RCTPressable", test_id, label, true)
+            let on_press = rn_extract_prop(props, "onPress")
+            match rn_parse_onpress_action(nid, on_press, s.rn_state_slots) {
+                .Some(act) => { s.rn_press_actions.push(act) },
+                .None => {},
+            }
+            created += 1u64
+            // Skip past close_call so nested <Text> inside Pressable isn't duplicated
+            pos = close_call + 1u64
+        } else if comp_name == "Text" {
+            let ch_raw = rn_extract_prop(props, "children")
+            let txt = ""
+            let rtag = next_tag
+            next_tag += 1
+            if ch_raw.len() >= 2u64 && (ch_raw.byte(0u64) == 34u8 || ch_raw.byte(0u64) == 39u8) {
+                let (q, _) = rn_read_quoted(ch_raw, 0u64)
+                txt = q
+            } else if ch_raw.len() >= 2u64 && ch_raw.byte(0u64) == 91u8 {
+                // Array children e.g. `["Count: ", s]`
+                let inner = rn_slice(ch_raw, 1u64, ch_raw.len() - 1u64)
+                let pref = ""
+                let bound_slot: Option<u64> = Option.None
+                let suff = ""
+                let k: u64 = 0u64
+                while k < inner.len() {
+                    while k < inner.len() && (rn_is_space(inner.byte(k)) || inner.byte(k) == 44u8) { k += 1u64 }
+                    if k >= inner.len() { break }
+                    if inner.byte(k) == 34u8 || inner.byte(k) == 39u8 {
+                        let (q, nxt) = rn_read_quoted(inner, k)
+                        if bound_slot is .None { pref = "${pref}${q}" } else { suff = "${suff}${q}" }
+                        k = nxt
+                    } else if rn_is_ident_char(inner.byte(k)) {
+                        let (id, nxt) = rn_read_ident(inner, k)
+                        match rn_find_state_by_var(s.rn_state_slots, id) {
+                            .Some(si) => { bound_slot = Option.Some(si) },
+                            .None => {},
+                        }
+                        k = nxt
+                    } else {
+                        k += 1u64
+                    }
+                }
+                match bound_slot {
+                    .Some(si) => {
+                        txt = "${pref}${s.rn_state_slots[si].val}${suff}"
+                        s.rn_text_bindings.push(RnTextBinding { react_tag: rtag, prefix: pref, state_slot: si, suffix: suff })
+                    },
+                    .None => { txt = pref },
+                }
+            } else if ch_raw.len() > 0u64 {
+                match rn_find_state_by_var(s.rn_state_slots, ch_raw) {
+                    .Some(si) => {
+                        txt = s.rn_state_slots[si].val.clone()
+                        s.rn_text_bindings.push(RnTextBinding { react_tag: rtag, prefix: "", state_slot: si, suffix: "" })
+                    },
+                    .None => {},
+                }
+            }
+            let _ = session_rn_create_view(mut s, rtag, "RCTText", test_id, txt, false)
+            created += 1u64
+            pos = close_call + 1u64
+        } else {
+            pos = open_paren + 1u64
+        }
+    }
+    created
+}
+
+fn session_rn_rerender_bound_texts(mut s: SimSession) {
+    let i: u64 = 0u64
+    while i < s.rn_text_bindings.len() {
+        let tb = s.rn_text_bindings[i]
+        if tb.state_slot < s.rn_state_slots.len() {
+            let new_txt = "${tb.prefix}${s.rn_state_slots[tb.state_slot].val}${tb.suffix}"
+            let _ = session_rn_update_view(mut s, tb.react_tag, new_txt, "")
+        }
+        i += 1u64
+    }
+}
+
+fn session_rn_handle_tap(mut s: SimSession, node_id: u32) {
+    let i: u64 = 0u64
+    let mutated = false
+    while i < s.rn_press_actions.len() {
+        if s.rn_press_actions[i].node_id == node_id {
+            let act = s.rn_press_actions[i]
+            if act.target_slot < s.rn_state_slots.len() {
+                if act.action_kind == 1u8 {
+                    s.rn_state_slots[act.target_slot].int_val += act.delta
+                    let nv = s.rn_state_slots[act.target_slot].int_val
+                    s.rn_state_slots[act.target_slot].val = "${nv}"
+                    mutated = true
+                } else if act.action_kind == 2u8 && act.src_slot < s.rn_state_slots.len() {
+                    let raw = s.rn_state_slots[act.src_slot].val.clone()
+                    let cleaned = if act.trim_src { rn_trim_str(raw) } else { raw }
+                    let chosen = if cleaned.len() > 0u64 { cleaned } else { act.fallback.clone() }
+                    s.rn_state_slots[act.target_slot].val = "${act.prefix}${chosen}${act.suffix}"
+                    mutated = true
+                } else if act.action_kind == 3u8 {
+                    s.rn_state_slots[act.target_slot].val = act.prefix.clone()
+                    mutated = true
+                }
+            }
+        }
+        i += 1u64
+    }
+    if mutated {
+        session_rn_rerender_bound_texts(mut s)
+    }
+}
+
+fn session_rn_handle_text(mut s: SimSession, node_id: u32, text: str) {
+    let i: u64 = 0u64
+    let mutated = false
+    while i < s.rn_input_bindings.len() {
+        if s.rn_input_bindings[i].node_id == node_id {
+            let slot = s.rn_input_bindings[i].state_slot
+            if slot < s.rn_state_slots.len() {
+                s.rn_state_slots[slot].val = text.clone()
+                mutated = true
+            }
+        }
+        i += 1u64
+    }
+    if mutated {
+        session_rn_rerender_bound_texts(mut s)
+    }
+}

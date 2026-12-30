@@ -77,6 +77,10 @@ pub struct SessionSnapshotMeta {
     pub rn_view_to_tag: Vec<(u32, i32)>,
     pub rn_dispatched_events: Vec<(i32, str, str)>,
     pub rn_next_y: i32,
+    pub rn_state_slots: Vec<RnStateSlot>,
+    pub rn_text_bindings: Vec<RnTextBinding>,
+    pub rn_input_bindings: Vec<RnInputBinding>,
+    pub rn_press_actions: Vec<RnPressAction>,
 }
 
 pub struct SimSession {
@@ -147,6 +151,10 @@ pub struct SimSession {
     pub rn_view_to_tag: Vec<(u32, i32)>,
     pub rn_dispatched_events: Vec<(i32, str, str)>,
     pub rn_next_y: i32,
+    pub rn_state_slots: Vec<RnStateSlot>,
+    pub rn_text_bindings: Vec<RnTextBinding>,
+    pub rn_input_bindings: Vec<RnInputBinding>,
+    pub rn_press_actions: Vec<RnPressAction>,
 }
 
 fn clone_view_node(v: ViewNode) -> ViewNode {
@@ -281,6 +289,10 @@ pub fn open_session(package_name: str, initial_wall_ns: u64) -> SimSession needs
         rn_view_to_tag: Vec.new(),
         rn_dispatched_events: Vec.new(),
         rn_next_y: 80,
+        rn_state_slots: Vec.new(),
+        rn_text_bindings: Vec.new(),
+        rn_input_bindings: Vec.new(),
+        rn_press_actions: Vec.new(),
     }
 }
 
@@ -687,6 +699,10 @@ pub fn session_checkpoint_create(mut s: SimSession, label: str) -> u32 needs { s
         rn_view_to_tag: clone_u32_i32_pairs(s.rn_view_to_tag),
         rn_dispatched_events: clone_rn_events(s.rn_dispatched_events),
         rn_next_y: s.rn_next_y,
+        rn_state_slots: clone_rn_state_slots(s.rn_state_slots),
+        rn_text_bindings: clone_rn_text_bindings(s.rn_text_bindings),
+        rn_input_bindings: clone_rn_input_bindings(s.rn_input_bindings),
+        rn_press_actions: clone_rn_press_actions(s.rn_press_actions),
     })
     cp_id
 }
@@ -750,6 +766,10 @@ pub fn session_checkpoint_rewind(mut s: SimSession, cp_id: u32) needs { std.sys.
             s.rn_view_to_tag = clone_u32_i32_pairs(s.cp_meta[i].rn_view_to_tag)
             s.rn_dispatched_events = clone_rn_events(s.cp_meta[i].rn_dispatched_events)
             s.rn_next_y = s.cp_meta[i].rn_next_y
+            s.rn_state_slots = clone_rn_state_slots(s.cp_meta[i].rn_state_slots)
+            s.rn_text_bindings = clone_rn_text_bindings(s.cp_meta[i].rn_text_bindings)
+            s.rn_input_bindings = clone_rn_input_bindings(s.cp_meta[i].rn_input_bindings)
+            s.rn_press_actions = clone_rn_press_actions(s.cp_meta[i].rn_press_actions)
             while s.cp_meta.len() > i + 1u64 {
                 try { let _ = s.cp_meta.pop()? } catch { std.NotFound => {} }
             }
@@ -1174,11 +1194,27 @@ fn handle_native_call(
     }
 
     // ---------- React Native UIManager / RCTEventEmitter / ReactActivity ----------
-    if class_name == "Lcom/facebook/react/ReactActivity;" {
-        if method_name == "onCreate" {
+    if class_name == "Lcom/facebook/react/ReactActivity;"
+        || class_name == "Lcom/facebook/react/bridge/CatalystInstanceImpl;"
+    {
+        if method_name == "onCreate" || method_name == "runJSBundle" || method_name == "loadScriptFromAssets" {
             s.rn_active = true
+            if s.rn_bundle_text.len() > 0u64 && s.views.len() == 0u64 {
+                let _ = session_eval_rn_metro_bundle(mut s)
+            }
             s.logs.push(LogEntry {
-                level: "I", tag: "ReactActivity", message: "onCreate",
+                level: "I", tag: "ReactActivity", message: method_name.clone(),
+                uptime_ms: s.vm.scheduler.clock.uptime_ns / vm_core.NS_PER_MS,
+            })
+            return vm_core.Val.Int(0)
+        }
+    }
+    if class_name == "Lio/flutter/embedding/android/FlutterActivity;" {
+        if method_name == "onCreate" {
+            s.flutter_active = true
+            s.flutter_semantics_enabled = true
+            s.logs.push(LogEntry {
+                level: "I", tag: "FlutterActivity", message: "onCreate",
                 uptime_ms: s.vm.scheduler.clock.uptime_ns / vm_core.NS_PER_MS,
             })
             return vm_core.Val.Int(0)
@@ -2840,6 +2876,13 @@ pub fn session_boot_launcher_activity(mut s: SimSession) -> (bool, str) needs { 
         vm_core.VmError.ClassNotFound(_) => {},
         e => fail e,
     }
+    if s.views.len() == 0u64 && s.rn_bundle_text.len() > 0u64 {
+        let _ = session_eval_rn_metro_bundle(mut s)
+    }
+    if vm_core.vm_find_class_id(s.vm, "Lio/flutter/embedding/android/FlutterActivity;") is .Some(_) {
+        s.flutter_active = true
+        s.flutter_semantics_enabled = true
+    }
     session_sync_display_list(mut s, Option.None)
     (true, target_name)
 }
@@ -2981,6 +3024,7 @@ pub fn session_dispatch_tap(
     match lookup_u32_i32(s.rn_view_to_tag, target_id) {
         .Some(rtag) => {
             s.rn_dispatched_events.push((rtag, "topPress", ""))
+            session_rn_handle_tap(mut s, target_id)
         },
         .None => {},
     }
@@ -3081,6 +3125,7 @@ pub fn session_dispatch_text(
     match lookup_u32_i32(s.rn_view_to_tag, target_id) {
         .Some(rtag) => {
             s.rn_dispatched_events.push((rtag, "topChangeText", text.clone()))
+            session_rn_handle_text(mut s, target_id, text)
         },
         .None => {},
     }
