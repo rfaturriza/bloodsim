@@ -94,7 +94,7 @@ fn is_supported_libc_pthread_proc(sym: str) -> bool {
         || sym == "pthread_mutexattr_settype" || sym == "pthread_setname_np" || sym == "pthread_sigmask"
         || sym == "sched_setaffinity" || sym == "sem_destroy" || sym == "sem_init"
         || sym == "sem_post" || sym == "sem_trywait" || sym == "sem_wait"
-        || sym == "setpriority" || sym == "setsid" || sym == "sigaction" || sym == "sigaddset"
+        || sym == "setpriority" || sym == "setsid" || sym == "sigaction" || sym == "sigaltstack" || sym == "sigaddset"
         || sym == "sigemptyset" || sym == "time" || sym == "tzset" || sym == "wait"
 }
 
@@ -198,6 +198,30 @@ fn is_supported_gles2_uniform_state(sym: str) -> bool {
         || sym == "glEGLImageTargetTexture2DOES"
         || sym == "OPENSSL_memory_alloc" || sym == "OPENSSL_memory_free"
         || sym == "OPENSSL_memory_get_size" || sym == "sdallocx"
+        // React Native / libc++_shared / folly / hermes Bionic, POSIX, libm & fortify shims
+        || sym == "AAsset_read" || sym == "__android_log_assert" || sym == "__assert2"
+        || sym == "__gnu_strerror_r" || sym == "__memchr_chk" || sym == "__memrchr_chk"
+        || sym == "__memset_chk" || sym == "__poll_chk" || sym == "__strchr_chk"
+        || sym == "__strncat_chk" || sym == "__strncpy_chk" || sym == "__strncpy_chk2"
+        || sym == "__vsprintf_chk" || sym == "access" || sym == "atoll" || sym == "btowc"
+        || sym == "dirname" || sym == "expm1" || sym == "fchmod" || sym == "fchmodat"
+        || sym == "fdatasync" || sym == "feclearexcept" || sym == "fetestexcept"
+        || sym == "fgetc" || sym == "flock" || sym == "frexp" || sym == "inet_addr"
+        || sym == "iswalpha_l" || sym == "iswblank_l" || sym == "iswcntrl_l"
+        || sym == "iswdigit_l" || sym == "iswprint_l" || sym == "iswpunct_l"
+        || sym == "iswspace_l" || sym == "iswupper_l" || sym == "iswxdigit_l"
+        || sym == "link" || sym == "lldiv" || sym == "localeconv" || sym == "log10"
+        || sym == "log1p" || sym == "memrchr" || sym == "mkstemp" || sym == "modf"
+        || sym == "nan" || sym == "pathconf" || sym == "pclose" || sym == "popen"
+        || sym == "pthread_kill" || sym == "pwrite" || sym == "readv" || sym == "recv"
+        || sym == "recvmmsg" || sym == "remove" || sym == "send" || sym == "sendfile"
+        || sym == "sigfillset" || sym == "statvfs" || sym == "stderr" || sym == "stdout"
+        || sym == "strcasecmp" || sym == "strcoll_l" || sym == "strtold"
+        || sym == "strxfrm_l" || sym == "swprintf" || sym == "tolower_l" || sym == "toupper_l"
+        || sym == "towlower_l" || sym == "towupper_l" || sym == "uname" || sym == "wcscoll_l"
+        || sym == "wcstod" || sym == "wcstof" || sym == "wcstol" || sym == "wcstold"
+        || sym == "wcstoll" || sym == "wcstoul" || sym == "wcstoull" || sym == "wcsxfrm_l"
+        || sym == "wctob" || sym == "wmemcmp" || sym == "writev"
 }
 
 // Translates Linux/Bionic errno numbers to host OS errno values.

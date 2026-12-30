@@ -508,3 +508,43 @@ test "Flutter AccessibilityBridge binary semantics packet decodes nodes and disp
         assert s.flutter_dispatched_actions.len() == 0u64
     }
 }
+
+test "React Native UIManager bridge creates/updates/removes views and dispatches topPress/topChangeText with rewind" {
+    provide { std.sys.MemFs() } {
+        let s = open_session("com.bloodsim.rnapp", 1700000000000000000u64)?
+        defer { close_session(move s) }
+        let n_title = session_rn_create_view(mut s, 101, "RCTText", "lbl_title", "BloodSim RN Validation", false)
+        let n_input = session_rn_create_view(mut s, 102, "RCTTextInput", "name_input", "", true)
+        let n_btn = session_rn_create_view(mut s, 103, "RCTPressable", "btn_increment", "Increment", true)
+        let n_count = session_rn_create_view(mut s, 104, "RCTText", "lbl_count", "Count: 0", false)
+        assert n_title > 0u32 && n_input > 0u32 && n_btn > 0u32 && n_count > 0u32
+        assert s.rn_active
+        assert s.views.len() == 4u64
+        assert s.views[0].source == "react_native" && s.views[0].role == "text"
+        assert s.views[1].role == "input" && s.views[1].test_tag == "name_input"
+        assert s.views[2].role == "button" && s.views[2].clickable
+
+        let cp0 = session_checkpoint_create(mut s, "rn_init")?
+        let (ok_tap, _tid, _l, _t, _r, _b) = session_dispatch_tap(mut s, Option.Some(n_btn), 0, 0, Option.None)?
+        assert ok_tap
+        let ok_txt = session_dispatch_text(mut s, Option.Some(n_input), "Rizky", Option.None)?
+        assert ok_txt
+        assert session_rn_update_view(mut s, 104, "Count: 1", "")
+        assert s.views[3].text == "Count: 1"
+        session_rn_dispatch_command(mut s, 102, "focus", "")
+        assert s.rn_dispatched_events.len() == 3u64
+        let (t0, e0, _p0) = s.rn_dispatched_events[0]
+        let (t1, e1, p1) = s.rn_dispatched_events[1]
+        let (t2, e2, _p2) = s.rn_dispatched_events[2]
+        assert t0 == 103 && e0 == "topPress"
+        assert t1 == 102 && e1 == "topChangeText" && p1 == "Rizky"
+        assert t2 == 102 && e2 == "focus"
+        assert session_rn_remove_view(mut s, 104)
+        assert s.views.len() == 3u64
+
+        session_checkpoint_rewind(mut s, cp0)?
+        assert s.views.len() == 4u64
+        assert s.views[3].text == "Count: 0"
+        assert s.rn_dispatched_events.len() == 0u64
+    }
+}
