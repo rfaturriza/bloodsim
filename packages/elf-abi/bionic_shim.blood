@@ -191,7 +191,7 @@ fn is_supported_gles2_uniform_state(sym: str) -> bool {
         || sym == "ALooper_forThread" || sym == "ALooper_prepare"
         || sym == "ALooper_acquire" || sym == "ALooper_release"
         || sym == "ALooper_addFd" || sym == "ALooper_removeFd"
-        || sym == "ALooper_pollOnce" || sym == "ALooper_wake"
+        || sym == "ALooper_pollOnce" || sym == "ALooper_pollAll" || sym == "ALooper_wake"
         || sym == "AndroidBitmap_getInfo" || sym == "AndroidBitmap_lockPixels"
         || sym == "AndroidBitmap_unlockPixels"
         || sym == "eglCreateImageKHR" || sym == "eglDestroyImageKHR"

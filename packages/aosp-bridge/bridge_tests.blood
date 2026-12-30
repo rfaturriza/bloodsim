@@ -548,3 +548,30 @@ test "React Native UIManager bridge creates/updates/removes views and dispatches
         assert s.rn_dispatched_events.len() == 0u64
     }
 }
+
+test "Bidirectional JNIEnv upcalls drive FlutterJNI and React Native UIManager bridges with CoW rewind" {
+    provide { std.sys.MemFs() } {
+        let s = open_session("com.bloodsim.bidirectional", 1700000000000000000u64)?
+        defer { close_session(move s) }
+
+        // FlutterJNI native upcalls
+        assert session_dispatch_jni_upcall(mut s, "io/flutter/embedding/engine/FlutterJNI", "setSemanticsEnabled", "(Z)V", [1], [])?
+        assert s.flutter_active && s.flutter_semantics_enabled
+        assert session_dispatch_jni_upcall(mut s, "io/flutter/embedding/engine/FlutterJNI", "onFirstFrame", "()V", [], [])?
+
+        let cp0 = session_checkpoint_create(mut s, "bi_init")?
+
+        // React Native UIManager + RCTEventEmitter native upcalls
+        assert session_dispatch_jni_upcall(mut s, "com/facebook/react/uimanager/UIManagerModule", "createView", "(ILjava/lang/String;)V", [201], ["RCTText", "lbl_hello", "Hello RN!"])?
+        assert session_dispatch_jni_upcall(mut s, "com/facebook/react/uimanager/UIManagerModule", "updateView", "(ILjava/lang/String;)V", [201], ["Hello Updated!"])?
+        assert session_dispatch_jni_upcall(mut s, "com/facebook/react/uimanager/events/RCTEventEmitter", "receiveEvent", "(ILjava/lang/String;)V", [201], ["topPress"])?
+        assert s.rn_active && s.views.len() == 1u64
+        assert s.views[0].text == "Hello Updated!" && s.views[0].test_tag == "lbl_hello"
+        assert s.rn_dispatched_events.len() == 1u64
+
+        session_checkpoint_rewind(mut s, cp0)?
+        assert s.views.len() == 0u64
+        assert s.rn_dispatched_events.len() == 0u64
+        assert s.flutter_active && s.flutter_semantics_enabled
+    }
+}

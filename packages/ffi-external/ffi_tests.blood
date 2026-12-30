@@ -205,3 +205,95 @@ test "Dynamic EGL/GLESv2 offscreen probe and pixel readback" {
 }
 
 
+
+test "Stateful ALooper kernel epoll/eventfd wake and bidirectional JNIEnv recording/upcalls" {
+    provide { std.Unsafe } {
+        provide { PosixExec } {
+            provide { WinExec } {
+                provide { DarwinJit } {
+                    provide { CApiDynLib } {
+                        // 1. Kernel epoll + eventfd ALooper lifecycle
+                        let lp = alooper_new()?
+                        if std.os.target() is .Linux {
+                            assert lp.using_kernel_epoll
+                            assert lp.epoll_fd >= 0 && lp.wake_efd >= 0
+                        }
+                        let r0 = alooper_poll_once(mut lp, 0)?
+                        assert r0.result_code == ALOOPER_POLL_TIMEOUT
+                        alooper_wake(mut lp)?
+                        let r1 = alooper_poll_once(mut lp, 0)?
+                        assert r1.result_code == ALOOPER_POLL_WAKE
+                        let r2 = alooper_poll_once(mut lp, 0)?
+                        assert r2.result_code == ALOOPER_POLL_TIMEOUT
+                        alooper_acquire(mut lp)
+                        assert lp.refcount == 2
+                        alooper_release(mut lp)
+                        assert lp.refcount == 1
+                        alooper_free(move lp)
+
+                        // 2. BionicShimSlab ALooper + FindClass + GetMethodID + NewStringUTF + CallVoidMethod upcall ring
+                        let slab = bionic_shim_slab_new()?
+                        let cb = exec_region_base(slab.code)
+                        let env_ptr = shim_jni_env_ptr(slab)
+                        assert shim_lookup_stub(slab, "ALooper_prepare") == slab.stub_alooper_get_fp
+                        assert shim_lookup_stub(slab, "ALooper_wake") == slab.stub_alooper_wake_fp
+                        assert shim_lookup_stub(slab, "ALooper_pollOnce") == slab.stub_alooper_poll_fp
+                        assert shim_lookup_stub(slab, "ALooper_pollAll") == slab.stub_alooper_poll_fp
+
+                        if !(std.os.target() is .Windows) {
+                            let lp_ptr = exec_call_i64_1(slab.code, slab.stub_alooper_get_fp - cb, 0i64)?
+                            assert lp_ptr != 0i64
+                            let p0 = exec_call_i64_4(slab.code, slab.stub_alooper_poll_fp - cb, 0i64, 0i64, 0i64, 0i64)?
+                            assert p0.to_i32() == ALOOPER_POLL_TIMEOUT
+                            let _ = exec_call_i64_1(slab.code, slab.stub_alooper_wake_fp - cb, lp_ptr)?
+                            let p1 = exec_call_i64_4(slab.code, slab.stub_alooper_poll_fp - cb, 0i64, 0i64, 0i64, 0i64)?
+                            assert p1.to_i32() == ALOOPER_POLL_WAKE
+                            let (wakes, polls) = shim_alooper_stats(slab)
+                            assert wakes == 1u64 && polls == 2u64
+
+                            let scratch = exec_region_alloc_rw(exec_page_size())?
+                            let sb = exec_region_base(scratch)
+                            exec_region_write_bytes(scratch, 0u64, sym_c_bytes("com/facebook/react/uimanager/UIManagerModule"))?
+                            exec_region_write_bytes(scratch, 128u64, sym_c_bytes("createView"))?
+                            exec_region_write_bytes(scratch, 192u64, sym_c_bytes("(ILjava/lang/String;)V"))?
+                            exec_region_write_bytes(scratch, 256u64, sym_c_bytes("RCTText"))?
+
+                            let cls_h = exec_call_i64_2(slab.code, slab.stub_find_class_fp - cb, env_ptr.to_i64(), sb.to_i64())?
+                            assert cls_h >= 1i64
+                            let mid = exec_call_i64_4(slab.code, slab.stub_get_method_id_fp - cb, env_ptr.to_i64(), cls_h, (sb + 128u64).to_i64(), (sb + 192u64).to_i64())?
+                            assert mid >= 1i64
+                            let jstr = exec_call_i64_2(slab.code, slab.stub_new_string_utf_fp - cb, env_ptr.to_i64(), (sb + 256u64).to_i64())?
+                            assert (jstr.to_u64() & JNI_STRING_HANDLE_TAG) == JNI_STRING_HANDLE_TAG
+                            let cptr = exec_call_i64_3(slab.code, slab.stub_get_string_utf_fp - cb, env_ptr.to_i64(), jstr, 0i64)?
+                            assert exec_read_cstr_from_addr(cptr.to_u64(), 64u64) == "RCTText"
+                            let _ = exec_call_i64_4(slab.code, slab.stub_jni_upcall_fp - cb, env_ptr.to_i64(), cls_h, mid, 101i64)?
+
+                            let clss = shim_read_jni_classes(slab)
+                            assert clss.len() == 1u64
+                            let (_ch, cname) = clss[0]
+                            assert cname == "com/facebook/react/uimanager/UIManagerModule"
+                            let meths = shim_read_jni_methods(slab)
+                            assert meths.len() == 1u64
+                            let (_mh, _mc, mname, msig) = meths[0]
+                            assert mname == "createView" && msig == "(ILjava/lang/String;)V"
+                            let strs = shim_read_jni_strings(slab)
+                            assert strs.len() == 1u64
+                            let (_sh, sval) = strs[0]
+                            assert sval == "RCTText"
+                            let upcalls = shim_drain_jni_upcalls(slab)
+                            assert upcalls.len() == 1u64
+                            assert upcalls[0].obj_or_cls == cls_h.to_u64()
+                            assert upcalls[0].method_id == mid.to_u64()
+                            assert upcalls[0].arg0 == 101u64
+                            let upcalls2 = shim_drain_jni_upcalls(slab)
+                            assert upcalls2.len() == 0u64
+
+                            exec_region_free(move scratch)
+                        }
+                        shim_slab_free(move slab)
+                    }
+                }
+            }
+        }
+    }
+}
