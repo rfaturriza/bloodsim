@@ -55,6 +55,20 @@ pub struct SessionSnapshotMeta {
     pub view_res_ids: Vec<(u32, u32)>,
     pub view_obj_to_node: Vec<(u32, u32)>,
     pub view_click_listeners: Vec<(u32, u32)>,
+    pub compose_root_lambda: u32,
+    pub compose_composer_ref: u32,
+    pub compose_empty_ref: u32,
+    pub compose_applier_ref: u32,
+    pub compose_remember_slots: Vec<vm_core.Val>,
+    pub compose_slot_cursor: u64,
+    pub compose_int_states: Vec<(u32, i32)>,
+    pub compose_obj_states: Vec<(u32, vm_core.Val)>,
+    pub compose_modifier_tags: Vec<(u32, str)>,
+    pub compose_click_listeners: Vec<(u32, u32)>,
+    pub compose_text_listeners: Vec<(u32, u32)>,
+    pub compose_in_button_node: u32,
+    pub compose_in_label_node: u32,
+    pub compose_next_y: i32,
 }
 
 pub struct SimSession {
@@ -103,6 +117,20 @@ pub struct SimSession {
     pub view_res_ids: Vec<(u32, u32)>,
     pub view_obj_to_node: Vec<(u32, u32)>,
     pub view_click_listeners: Vec<(u32, u32)>,
+    pub compose_root_lambda: u32,
+    pub compose_composer_ref: u32,
+    pub compose_empty_ref: u32,
+    pub compose_applier_ref: u32,
+    pub compose_remember_slots: Vec<vm_core.Val>,
+    pub compose_slot_cursor: u64,
+    pub compose_int_states: Vec<(u32, i32)>,
+    pub compose_obj_states: Vec<(u32, vm_core.Val)>,
+    pub compose_modifier_tags: Vec<(u32, str)>,
+    pub compose_click_listeners: Vec<(u32, u32)>,
+    pub compose_text_listeners: Vec<(u32, u32)>,
+    pub compose_in_button_node: u32,
+    pub compose_in_label_node: u32,
+    pub compose_next_y: i32,
 }
 
 fn clone_view_node(v: ViewNode) -> ViewNode {
@@ -165,6 +193,10 @@ pub fn open_session(package_name: str, initial_wall_ns: u64) -> SimSession needs
     vm_core.vm_register_builtin_super(mut vm, "Landroid/widget/ToggleButton;", "Landroid/widget/CompoundButton;")
     vm_core.vm_register_builtin_super(mut vm, "Landroid/widget/ImageView;", "Landroid/view/View;")
     vm_core.vm_register_builtin_super(mut vm, "Landroid/widget/ImageButton;", "Landroid/widget/ImageView;")
+    vm_core.vm_register_builtin_super(mut vm, "Ljava/lang/Integer;", "Ljava/lang/Number;")
+    vm_core.vm_register_builtin_interface(mut vm, "Ljava/lang/String;", "Ljava/lang/CharSequence;")
+    vm_core.vm_register_builtin_interface(mut vm, "Ljava/lang/StringBuilder;", "Ljava/lang/CharSequence;")
+    vm_core.vm_register_builtin_interface(mut vm, "Landroid/text/Editable;", "Ljava/lang/CharSequence;")
     SimSession {
         vm: vm,
         db: db,
@@ -211,6 +243,20 @@ pub fn open_session(package_name: str, initial_wall_ns: u64) -> SimSession needs
         view_res_ids: Vec.new(),
         view_obj_to_node: Vec.new(),
         view_click_listeners: Vec.new(),
+        compose_root_lambda: 0u32,
+        compose_composer_ref: 0u32,
+        compose_empty_ref: 0u32,
+        compose_applier_ref: 0u32,
+        compose_remember_slots: Vec.new(),
+        compose_slot_cursor: 0u64,
+        compose_int_states: Vec.new(),
+        compose_obj_states: Vec.new(),
+        compose_modifier_tags: Vec.new(),
+        compose_click_listeners: Vec.new(),
+        compose_text_listeners: Vec.new(),
+        compose_in_button_node: 0u32,
+        compose_in_label_node: 0u32,
+        compose_next_y: 64,
     }
 }
 
@@ -435,6 +481,36 @@ fn clone_kv_strs(src: [(u32, str)]) -> Vec<(u32, str)> {
     out
 }
 
+fn clone_vals(src: [vm_core.Val]) -> Vec<vm_core.Val> {
+    let out: Vec<vm_core.Val> = Vec.with_capacity(src.len())
+    let i: u64 = 0u64
+    while i < src.len() {
+        out.push(src[i])
+        i += 1u64
+    }
+    out
+}
+
+fn clone_u32_i32_pairs(src: [(u32, i32)]) -> Vec<(u32, i32)> {
+    let out: Vec<(u32, i32)> = Vec.with_capacity(src.len())
+    let i: u64 = 0u64
+    while i < src.len() {
+        out.push(src[i])
+        i += 1u64
+    }
+    out
+}
+
+fn clone_u32_val_pairs(src: [(u32, vm_core.Val)]) -> Vec<(u32, vm_core.Val)> {
+    let out: Vec<(u32, vm_core.Val)> = Vec.with_capacity(src.len())
+    let i: u64 = 0u64
+    while i < src.len() {
+        out.push(src[i])
+        i += 1u64
+    }
+    out
+}
+
 pub fn session_sync_webview_nodes(mut s: SimSession) {
     let kept: Vec<ViewNode> = Vec.new()
     let i: u64 = 0u64
@@ -509,6 +585,20 @@ pub fn session_checkpoint_create(mut s: SimSession, label: str) -> u32 needs { s
         view_res_ids: clone_u32_pairs(s.view_res_ids),
         view_obj_to_node: clone_u32_pairs(s.view_obj_to_node),
         view_click_listeners: clone_u32_pairs(s.view_click_listeners),
+        compose_root_lambda: s.compose_root_lambda,
+        compose_composer_ref: s.compose_composer_ref,
+        compose_empty_ref: s.compose_empty_ref,
+        compose_applier_ref: s.compose_applier_ref,
+        compose_remember_slots: clone_vals(s.compose_remember_slots),
+        compose_slot_cursor: s.compose_slot_cursor,
+        compose_int_states: clone_u32_i32_pairs(s.compose_int_states),
+        compose_obj_states: clone_u32_val_pairs(s.compose_obj_states),
+        compose_modifier_tags: clone_kv_strs(s.compose_modifier_tags),
+        compose_click_listeners: clone_u32_pairs(s.compose_click_listeners),
+        compose_text_listeners: clone_u32_pairs(s.compose_text_listeners),
+        compose_in_button_node: s.compose_in_button_node,
+        compose_in_label_node: s.compose_in_label_node,
+        compose_next_y: s.compose_next_y,
     })
     cp_id
 }
@@ -550,6 +640,20 @@ pub fn session_checkpoint_rewind(mut s: SimSession, cp_id: u32) needs { std.sys.
             s.view_res_ids = clone_u32_pairs(s.cp_meta[i].view_res_ids)
             s.view_obj_to_node = clone_u32_pairs(s.cp_meta[i].view_obj_to_node)
             s.view_click_listeners = clone_u32_pairs(s.cp_meta[i].view_click_listeners)
+            s.compose_root_lambda = s.cp_meta[i].compose_root_lambda
+            s.compose_composer_ref = s.cp_meta[i].compose_composer_ref
+            s.compose_empty_ref = s.cp_meta[i].compose_empty_ref
+            s.compose_applier_ref = s.cp_meta[i].compose_applier_ref
+            s.compose_remember_slots = clone_vals(s.cp_meta[i].compose_remember_slots)
+            s.compose_slot_cursor = s.cp_meta[i].compose_slot_cursor
+            s.compose_int_states = clone_u32_i32_pairs(s.cp_meta[i].compose_int_states)
+            s.compose_obj_states = clone_u32_val_pairs(s.cp_meta[i].compose_obj_states)
+            s.compose_modifier_tags = clone_kv_strs(s.cp_meta[i].compose_modifier_tags)
+            s.compose_click_listeners = clone_u32_pairs(s.cp_meta[i].compose_click_listeners)
+            s.compose_text_listeners = clone_u32_pairs(s.cp_meta[i].compose_text_listeners)
+            s.compose_in_button_node = s.cp_meta[i].compose_in_button_node
+            s.compose_in_label_node = s.cp_meta[i].compose_in_label_node
+            s.compose_next_y = s.cp_meta[i].compose_next_y
             while s.cp_meta.len() > i + 1u64 {
                 try { let _ = s.cp_meta.pop()? } catch { std.NotFound => {} }
             }
@@ -1825,6 +1929,317 @@ fn handle_native_call(
         }
     }
 
+    // ---------- java.lang.Integer & java.lang.Number ----------
+    if class_name == "Ljava/lang/Integer;" {
+        if method_name == "valueOf" && args.len() > 0u64 {
+            return vm_core.Val.Ref(alloc_boxed_int(mut s, vm_core.val_as_int(args[0])))
+        }
+        if method_name == "intValue" && args.len() > 0u64 {
+            let r = vm_core.val_as_ref(args[0])
+            if r == vm_core.NULL_REF { return vm_core.Val.Int(0) }
+            return vm_core.Val.Int(vm_core.read_word(s.vm.heap, r.to_u64() + vm_core.HEADER_WORDS).to_i32())
+        }
+    }
+    if class_name == "Ljava/lang/Number;" {
+        if method_name == "intValue" && args.len() > 0u64 {
+            let r = vm_core.val_as_ref(args[0])
+            if r == vm_core.NULL_REF { return vm_core.Val.Int(0) }
+            return vm_core.Val.Int(vm_core.read_word(s.vm.heap, r.to_u64() + vm_core.HEADER_WORDS).to_i32())
+        }
+    }
+
+    // ---------- kotlin.jvm.internal.Intrinsics & kotlin.text.StringsKt ----------
+    if class_name == "Lkotlin/jvm/internal/Intrinsics;" {
+        if method_name == "areEqual" && args.len() >= 2u64 {
+            let r0 = vm_core.val_as_ref(args[0])
+            let r1 = vm_core.val_as_ref(args[1])
+            if r0 == r1 { return vm_core.Val.Int(1) }
+            if vm_core.is_string_ref(r0) && vm_core.is_string_ref(r1) {
+                let s0 = vm_core.get_string(s.vm.heap, r0)
+                let s1 = vm_core.get_string(s.vm.heap, r1)
+                return vm_core.Val.Int(if s0 == s1 { 1 } else { 0 })
+            }
+            return vm_core.Val.Int(0)
+        }
+        return vm_core.Val.Int(0)
+    }
+    if class_name == "Lkotlin/text/StringsKt;" || class_name == "Lkotlin/text/StringsKt__StringsKt;" {
+        if method_name == "trim" && args.len() > 0u64 {
+            let raw = format_val_for_str(s, args[0])
+            let st: u64 = 0u64
+            while st < raw.len() && raw.byte(st) <= 32u8 { st += 1u64 }
+            let en = raw.len()
+            while en > st && raw.byte(en - 1u64) <= 32u8 { en -= 1u64 }
+            return vm_core.Val.Ref(vm_core.alloc_string(mut s.vm.heap, str_substr(raw, st, en)))
+        }
+        if method_name == "isBlank" && args.len() > 0u64 {
+            let raw = format_val_for_str(s, args[0])
+            let i: u64 = 0u64
+            while i < raw.len() {
+                if raw.byte(i) > 32u8 { return vm_core.Val.Int(0) }
+                i += 1u64
+            }
+            return vm_core.Val.Int(1)
+        }
+    }
+
+    // ---------- Jetpack Compose Runtime & Material3 Bridge ----------
+    if class_name == "Landroidx/compose/runtime/internal/ComposableLambdaKt;" {
+        if (method_name == "composableLambdaInstance" || method_name == "rememberComposableLambda") && args.len() >= 3u64 {
+            return args[2]
+        }
+        if method_name == "composableLambda" && args.len() >= 4u64 {
+            return args[3]
+        }
+        return vm_core.Val.Ref(vm_core.NULL_REF)
+    }
+    if class_name == "Landroidx/activity/compose/ComponentActivityKt;" {
+        if method_name == "setContent$$default" && args.len() >= 3u64 {
+            s.compose_root_lambda = vm_core.val_as_ref(args[2])
+            session_recompose(mut s)?
+            return vm_core.Val.Int(0)
+        }
+        if method_name == "setContent" && args.len() >= 2u64 {
+            let fn_idx = if args.len() >= 3u64 { 2u64 } else { 1u64 }
+            s.compose_root_lambda = vm_core.val_as_ref(args[fn_idx])
+            session_recompose(mut s)?
+            return vm_core.Val.Int(0)
+        }
+    }
+    if class_name == "Landroidx/compose/material3/MaterialThemeKt;" {
+        if method_name == "MaterialTheme" && args.len() >= 4u64 {
+            let content_ref = vm_core.val_as_ref(args[3])
+            ensure_compose_singletons(mut s)
+            if content_ref != vm_core.NULL_REF {
+                session_invoke_compose_fn2(mut s, content_ref, s.compose_composer_ref, 0)?
+            }
+            return vm_core.Val.Int(0)
+        }
+    }
+    if class_name == "Landroidx/compose/runtime/ComposerKt;" {
+        if method_name == "isTraceInProgress" {
+            return vm_core.Val.Int(0)
+        }
+        return vm_core.Val.Int(0)
+    }
+    if class_name == "Landroidx/compose/runtime/Composer$$Companion;" {
+        if method_name == "getEmpty" {
+            ensure_compose_singletons(mut s)
+            return vm_core.Val.Ref(s.compose_empty_ref)
+        }
+    }
+    if class_name == "Landroidx/compose/runtime/Composer;" {
+        if method_name == "getSkipping" {
+            return vm_core.Val.Int(0)
+        }
+        if method_name == "getInserting" {
+            return vm_core.Val.Int(0)
+        }
+        if method_name == "getApplier" {
+            ensure_compose_singletons(mut s)
+            return vm_core.Val.Ref(s.compose_applier_ref)
+        }
+        if method_name == "rememberedValue" {
+            ensure_compose_singletons(mut s)
+            let idx = s.compose_slot_cursor
+            s.compose_slot_cursor += 1u64
+            if idx < s.compose_remember_slots.len() {
+                return s.compose_remember_slots[idx]
+            }
+            let empty_v = vm_core.Val.Ref(s.compose_empty_ref)
+            s.compose_remember_slots.push(empty_v)
+            return empty_v
+        }
+        if method_name == "updateRememberedValue" && args.len() >= 2u64 {
+            if s.compose_slot_cursor > 0u64 {
+                let idx = s.compose_slot_cursor - 1u64
+                if idx < s.compose_remember_slots.len() {
+                    s.compose_remember_slots[idx] = args[1]
+                }
+            }
+            return vm_core.Val.Int(0)
+        }
+        return vm_core.Val.Int(0)
+    }
+    if class_name == "Landroidx/compose/runtime/SnapshotIntStateKt;" {
+        if method_name == "mutableIntStateOf" && args.len() >= 1u64 {
+            let init_v = vm_core.val_as_int(args[0])
+            let cid = vm_core.vm_ensure_class_id(mut s.vm, "Landroidx/compose/runtime/MutableIntState;", 0u8)
+            let oref = vm_core.alloc_object(mut s.vm.heap, cid, 0u64)
+            set_u32_i32(mut s.compose_int_states, oref, init_v)
+            return vm_core.Val.Ref(oref)
+        }
+    }
+    if class_name == "Landroidx/compose/runtime/SnapshotStateKt;" {
+        if (method_name == "mutableStateOf" || method_name == "mutableStateOf$$default") && args.len() >= 1u64 {
+            let cid = vm_core.vm_ensure_class_id(mut s.vm, "Landroidx/compose/runtime/MutableState;", 0u8)
+            let oref = vm_core.alloc_object(mut s.vm.heap, cid, 0u64)
+            set_u32_val(mut s.compose_obj_states, oref, args[0])
+            return vm_core.Val.Ref(oref)
+        }
+    }
+    if class_name == "Landroidx/compose/runtime/IntState;" || class_name == "Landroidx/compose/runtime/MutableIntState;" {
+        if method_name == "getIntValue" && args.len() >= 1u64 {
+            let oref = vm_core.val_as_ref(args[0])
+            return match lookup_u32_i32(s.compose_int_states, oref) {
+                .Some(v) => vm_core.Val.Int(v),
+                .None => vm_core.Val.Int(0),
+            }
+        }
+        if method_name == "setIntValue" && args.len() >= 2u64 {
+            let oref = vm_core.val_as_ref(args[0])
+            set_u32_i32(mut s.compose_int_states, oref, vm_core.val_as_int(args[1]))
+            return vm_core.Val.Int(0)
+        }
+    }
+    if class_name == "Landroidx/compose/runtime/State;" || class_name == "Landroidx/compose/runtime/MutableState;" {
+        if method_name == "getValue" && args.len() >= 1u64 {
+            let oref = vm_core.val_as_ref(args[0])
+            match lookup_u32_val(s.compose_obj_states, oref) {
+                .Some(v) => return v,
+                .None => {},
+            }
+            match lookup_u32_i32(s.compose_int_states, oref) {
+                .Some(iv) => return vm_core.Val.Ref(alloc_boxed_int(mut s, iv)),
+                .None => return vm_core.Val.Ref(vm_core.NULL_REF),
+            }
+        }
+        if method_name == "setValue" && args.len() >= 2u64 {
+            let oref = vm_core.val_as_ref(args[0])
+            set_u32_val(mut s.compose_obj_states, oref, args[1])
+            return vm_core.Val.Int(0)
+        }
+    }
+    if class_name == "Landroidx/compose/ui/platform/TestTagKt;" {
+        if method_name == "testTag" && args.len() >= 2u64 {
+            let tag_str = format_val_for_str(s, args[1])
+            let cid = vm_core.vm_ensure_class_id(mut s.vm, "Landroidx/compose/ui/Modifier;", 0u8)
+            let mref = vm_core.alloc_object(mut s.vm.heap, cid, 0u64)
+            set_u32_str(mut s.compose_modifier_tags, mref, tag_str)
+            return vm_core.Val.Ref(mref)
+        }
+    }
+    if class_name == "Landroidx/compose/foundation/layout/PaddingKt;" || class_name == "Landroidx/compose/foundation/layout/SizeKt;" {
+        if args.len() >= 1u64 {
+            return args[0]
+        }
+        return vm_core.Val.Ref(vm_core.NULL_REF)
+    }
+    if class_name == "Landroidx/compose/ui/ComposedModifierKt;" {
+        if method_name == "materializeModifier" && args.len() >= 2u64 {
+            return args[1]
+        }
+    }
+    if class_name == "Landroidx/compose/runtime/Updater;" {
+        if method_name == "constructor-impl" && args.len() >= 1u64 {
+            return args[0]
+        }
+        return vm_core.Val.Int(0)
+    }
+    if class_name == "Landroidx/compose/ui/unit/Dp;" {
+        if method_name == "constructor-impl" && args.len() >= 1u64 {
+            return args[0]
+        }
+    }
+    if class_name == "Landroidx/compose/material3/TextKt;" && compose_str_starts_with(method_name, "Text") {
+        let text_str = if args.len() >= 1u64 { format_val_for_str(s, args[0]) } else { "" }
+        let tag = if args.len() >= 2u64 {
+            lookup_u32_str(s.compose_modifier_tags, vm_core.val_as_ref(args[1]))
+        } else {
+            ""
+        }
+        if s.compose_in_button_node != 0u32 {
+            session_set_view_text(mut s, s.compose_in_button_node, text_str)
+        } else if s.compose_in_label_node != 0u32 {
+            let vi: u64 = 0u64
+            while vi < s.views.len() {
+                if s.views[vi].node_id == s.compose_in_label_node {
+                    s.views[vi].content_desc = text_str.clone()
+                    break
+                }
+                vi += 1u64
+            }
+        } else {
+            let wid = top_window_id(s.windows)
+            let y = s.compose_next_y
+            s.compose_next_y += 56
+            let _ = session_add_compose_node_in_window(mut s, wid, "text", text_str, tag, 16, y, 344, y + 44, false)
+        }
+        return vm_core.Val.Int(0)
+    }
+    if class_name == "Landroidx/compose/material3/ButtonKt;" {
+        if method_name == "Button"
+            || method_name == "OutlinedButton"
+            || method_name == "TextButton"
+            || method_name == "ElevatedButton"
+            || method_name == "FilledTonalButton"
+        {
+            let onclick_ref = if args.len() >= 1u64 { vm_core.val_as_ref(args[0]) } else { vm_core.NULL_REF }
+            let tag = if args.len() >= 2u64 {
+                lookup_u32_str(s.compose_modifier_tags, vm_core.val_as_ref(args[1]))
+            } else {
+                ""
+            }
+            let wid = top_window_id(s.windows)
+            let y = s.compose_next_y
+            s.compose_next_y += 56
+            let nid = session_add_compose_node_in_window(mut s, wid, "button", "", tag, 16, y, 344, y + 44, true)
+            if onclick_ref != vm_core.NULL_REF {
+                set_u32_pair(mut s.compose_click_listeners, nid, onclick_ref)
+            }
+            if args.len() >= 10u64 {
+                let content_ref = vm_core.val_as_ref(args[9])
+                if content_ref != vm_core.NULL_REF {
+                    ensure_compose_singletons(mut s)
+                    let prev_btn = s.compose_in_button_node
+                    s.compose_in_button_node = nid
+                    session_invoke_compose_fn3(mut s, content_ref, vm_core.NULL_REF, s.compose_composer_ref, 0)?
+                    s.compose_in_button_node = prev_btn
+                }
+            }
+            return vm_core.Val.Int(0)
+        }
+    }
+    if class_name == "Landroidx/compose/material3/OutlinedTextFieldKt;" || class_name == "Landroidx/compose/material3/TextFieldKt;" {
+        if method_name == "OutlinedTextField" || method_name == "TextField" {
+            let val_str = if args.len() >= 1u64 { format_val_for_str(s, args[0]) } else { "" }
+            let onchange_ref = if args.len() >= 2u64 { vm_core.val_as_ref(args[1]) } else { vm_core.NULL_REF }
+            let tag = if args.len() >= 3u64 {
+                lookup_u32_str(s.compose_modifier_tags, vm_core.val_as_ref(args[2]))
+            } else {
+                ""
+            }
+            let wid = top_window_id(s.windows)
+            let y = s.compose_next_y
+            s.compose_next_y += 56
+            let nid = session_add_compose_node_in_window(mut s, wid, "input", val_str, tag, 16, y, 344, y + 44, true)
+            if onchange_ref != vm_core.NULL_REF {
+                set_u32_pair(mut s.compose_text_listeners, nid, onchange_ref)
+            }
+            if args.len() >= 7u64 {
+                let label_ref = vm_core.val_as_ref(args[6])
+                if label_ref != vm_core.NULL_REF {
+                    ensure_compose_singletons(mut s)
+                    let prev_lbl = s.compose_in_label_node
+                    s.compose_in_label_node = nid
+                    session_invoke_compose_fn2(mut s, label_ref, s.compose_composer_ref, 0)?
+                    s.compose_in_label_node = prev_lbl
+                }
+            }
+            return vm_core.Val.Int(0)
+        }
+    }
+    if class_name == "Landroidx/compose/runtime/ComposablesKt;"
+        || class_name == "Landroidx/compose/foundation/layout/ColumnKt;"
+        || class_name == "Landroidx/compose/foundation/layout/RowKt;"
+        || class_name == "Landroidx/compose/foundation/layout/BoxKt;"
+        || class_name == "Landroidx/compose/foundation/layout/Arrangement;"
+        || class_name == "Landroidx/compose/ui/Alignment$$Companion;"
+        || class_name == "Landroidx/compose/ui/node/ComposeUiNode$$Companion;"
+    {
+        return vm_core.Val.Int(0)
+    }
+
     // ---------- invoke-polymorphic / invoke-custom ----------
     if class_name == "Ljava/lang/invoke/MethodHandle;" || class_name == "Ljava/lang/invoke/CallSite;" {
         if args.len() == 0u64 { return vm_core.Val.Int(0) }
@@ -1871,6 +2286,202 @@ fn set_u32_pair(mut list: Vec<(u32, u32)>, key: u32, val: u32) {
         i += 1u64
     }
     list.push((key, val))
+}
+
+fn lookup_u32_i32(list: [(u32, i32)], key: u32) -> Option<i32> {
+    let i: u64 = 0u64
+    while i < list.len() {
+        let (k, v) = list[i]
+        if k == key { return Option.Some(v) }
+        i += 1u64
+    }
+    Option.None
+}
+
+fn set_u32_i32(mut list: Vec<(u32, i32)>, key: u32, val: i32) {
+    let i: u64 = 0u64
+    while i < list.len() {
+        let (k, _v) = list[i]
+        if k == key {
+            list[i] = (key, val)
+            return
+        }
+        i += 1u64
+    }
+    list.push((key, val))
+}
+
+fn lookup_u32_val(list: [(u32, vm_core.Val)], key: u32) -> Option<vm_core.Val> {
+    let i: u64 = 0u64
+    while i < list.len() {
+        let (k, v) = list[i]
+        if k == key { return Option.Some(v) }
+        i += 1u64
+    }
+    Option.None
+}
+
+fn set_u32_val(mut list: Vec<(u32, vm_core.Val)>, key: u32, val: vm_core.Val) {
+    let i: u64 = 0u64
+    while i < list.len() {
+        let (k, _v) = list[i]
+        if k == key {
+            list[i] = (key, val)
+            return
+        }
+        i += 1u64
+    }
+    list.push((key, val))
+}
+
+fn lookup_u32_str(list: [(u32, str)], key: u32) -> str {
+    let i: u64 = 0u64
+    while i < list.len() {
+        let (k, v) = list[i]
+        if k == key { return v.clone() }
+        i += 1u64
+    }
+    ""
+}
+
+fn set_u32_str(mut list: Vec<(u32, str)>, key: u32, val: str) {
+    let i: u64 = 0u64
+    while i < list.len() {
+        let (k, _v) = list[i]
+        if k == key {
+            list[i] = (key, val.clone())
+            return
+        }
+        i += 1u64
+    }
+    list.push((key, val.clone()))
+}
+
+fn compose_str_starts_with(s: str, prefix: str) -> bool {
+    if s.len() < prefix.len() { return false }
+    let i: u64 = 0u64
+    while i < prefix.len() {
+        if s.byte(i) != prefix.byte(i) { return false }
+        i += 1u64
+    }
+    true
+}
+
+fn alloc_boxed_int(mut s: SimSession, v: i32) -> u32 {
+    let cid = vm_core.vm_ensure_class_id(mut s.vm, "Ljava/lang/Integer;", 0u8)
+    let oref = vm_core.alloc_object(mut s.vm.heap, cid, 1u64)
+    vm_core.write_word(mut s.vm.heap, oref.to_u64() + vm_core.HEADER_WORDS, v.to_u64())
+    oref
+}
+
+fn ensure_compose_singletons(mut s: SimSession) {
+    if s.compose_composer_ref == 0u32 {
+        let ccid = vm_core.vm_ensure_class_id(mut s.vm, "Landroidx/compose/runtime/Composer;", 0u8)
+        s.compose_composer_ref = vm_core.alloc_object(mut s.vm.heap, ccid, 0u64)
+    }
+    if s.compose_empty_ref == 0u32 {
+        let ocid = vm_core.vm_ensure_class_id(mut s.vm, "Ljava/lang/Object;", 0u8)
+        s.compose_empty_ref = vm_core.alloc_object(mut s.vm.heap, ocid, 0u64)
+    }
+    if s.compose_applier_ref == 0u32 {
+        let acid = vm_core.vm_ensure_class_id(mut s.vm, "Landroidx/compose/runtime/Applier;", 0u8)
+        s.compose_applier_ref = vm_core.alloc_object(mut s.vm.heap, acid, 0u64)
+    }
+}
+
+fn session_invoke_nested(
+    mut s: SimSession,
+    class_name: str,
+    method_name: str,
+    proto: str,
+    args: [vm_core.Val],
+) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let saved_frames = vm_core.vm_clone_frames(s.vm)
+    let saved_has_pending = s.vm.has_pending_result
+    let saved_pending = s.vm.pending_result
+    let ok = true
+    try {
+        let _ = session_invoke(mut s, class_name, method_name, proto, args)?
+    } catch {
+        vm_core.VmError.MethodNotFound(_) => { ok = false },
+        vm_core.VmError.ClassNotFound(_) => { ok = false },
+        _ => { ok = false },
+    }
+    vm_core.vm_set_frames(mut s.vm, move saved_frames)
+    s.vm.has_pending_result = saved_has_pending
+    s.vm.pending_result = saved_pending
+    ok
+}
+
+fn session_invoke_compose_fn2(mut s: SimSession, fn_ref: u32, composer_ref: u32, changed: i32) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if fn_ref == vm_core.NULL_REF { return }
+    let lcid = vm_core.obj_class_id(s.vm.heap, fn_ref).to_u64()
+    if lcid >= s.vm.classes.len() { return }
+    let lcls = s.vm.classes[lcid].name.clone()
+    let ok = session_invoke_nested(mut s, lcls, "invoke", "VLI", [vm_core.Val.Ref(fn_ref), vm_core.Val.Ref(composer_ref), vm_core.Val.Int(changed)])?
+    if !ok {
+        let boxed = alloc_boxed_int(mut s, changed)
+        let _ = session_invoke_nested(mut s, lcls, "invoke", "LLL", [vm_core.Val.Ref(fn_ref), vm_core.Val.Ref(composer_ref), vm_core.Val.Ref(boxed)])?
+    }
+}
+
+fn session_invoke_compose_fn3(mut s: SimSession, fn_ref: u32, scope_ref: u32, composer_ref: u32, changed: i32) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if fn_ref == vm_core.NULL_REF { return }
+    let lcid = vm_core.obj_class_id(s.vm.heap, fn_ref).to_u64()
+    if lcid >= s.vm.classes.len() { return }
+    let lcls = s.vm.classes[lcid].name.clone()
+    let ok = session_invoke_nested(mut s, lcls, "invoke", "VLLI", [vm_core.Val.Ref(fn_ref), vm_core.Val.Ref(scope_ref), vm_core.Val.Ref(composer_ref), vm_core.Val.Int(changed)])?
+    if !ok {
+        let boxed = alloc_boxed_int(mut s, changed)
+        let _ = session_invoke_nested(mut s, lcls, "invoke", "LLLL", [vm_core.Val.Ref(fn_ref), vm_core.Val.Ref(scope_ref), vm_core.Val.Ref(composer_ref), vm_core.Val.Ref(boxed)])?
+    }
+}
+
+fn session_invoke_compose_fn0(mut s: SimSession, fn_ref: u32) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if fn_ref == vm_core.NULL_REF { return }
+    let lcid = vm_core.obj_class_id(s.vm.heap, fn_ref).to_u64()
+    if lcid >= s.vm.classes.len() { return }
+    let lcls = s.vm.classes[lcid].name.clone()
+    let ok = session_invoke_nested(mut s, lcls, "invoke", "L", [vm_core.Val.Ref(fn_ref)])?
+    if !ok {
+        let _ = session_invoke_nested(mut s, lcls, "invoke", "V", [vm_core.Val.Ref(fn_ref)])?
+    }
+}
+
+fn session_invoke_compose_fn1(mut s: SimSession, fn_ref: u32, arg_ref: u32) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if fn_ref == vm_core.NULL_REF { return }
+    let lcid = vm_core.obj_class_id(s.vm.heap, fn_ref).to_u64()
+    if lcid >= s.vm.classes.len() { return }
+    let lcls = s.vm.classes[lcid].name.clone()
+    let ok = session_invoke_nested(mut s, lcls, "invoke", "LL", [vm_core.Val.Ref(fn_ref), vm_core.Val.Ref(arg_ref)])?
+    if !ok {
+        let _ = session_invoke_nested(mut s, lcls, "invoke", "VL", [vm_core.Val.Ref(fn_ref), vm_core.Val.Ref(arg_ref)])?
+    }
+}
+
+pub fn session_recompose(mut s: SimSession) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if s.compose_root_lambda == 0u32 { return }
+    let kept: Vec<ViewNode> = Vec.new()
+    let vi: u64 = 0u64
+    while vi < s.views.len() {
+        if s.views[vi].source != "compose" {
+            kept.push(clone_view_node(s.views[vi]))
+        }
+        vi += 1u64
+    }
+    s.views = kept
+    s.compose_click_listeners.clear()
+    s.compose_text_listeners.clear()
+    s.compose_modifier_tags.clear()
+    s.compose_slot_cursor = 0u64
+    s.compose_in_button_node = 0u32
+    s.compose_in_label_node = 0u32
+    s.compose_next_y = 64
+    ensure_compose_singletons(mut s)
+    let root = s.compose_root_lambda
+    session_invoke_compose_fn2(mut s, root, s.compose_composer_ref, 0)?
+    s.ui_revision += 1u64
+    session_sync_display_list(mut s, Option.None)
 }
 
 fn is_android_widget_class(cn: str) -> bool {
@@ -2079,6 +2690,14 @@ pub fn session_invoke(
                 done = true
             },
             .Thrown(exc) => {
+                let ecid = vm_core.obj_class_id(s.vm.heap, exc).to_u64()
+                let ename = if ecid < s.vm.classes.len() { s.vm.classes[ecid].name.clone() } else { "Throwable" }
+                s.logs.push(LogEntry {
+                    level: "E",
+                    tag: "BloodSimVM",
+                    message: "Uncaught ${ename} in ${class_name}.${method_name}",
+                    uptime_ms: s.vm.scheduler.clock.uptime_ns / vm_core.NS_PER_MS,
+                })
                 result = vm_core.Val.Ref(exc)
                 done = true
             },
@@ -2182,6 +2801,15 @@ pub fn session_dispatch_tap(
             }
         },
     }
+    match lookup_u32_pair(s.compose_click_listeners, target_id) {
+        .Some(fn_ref) => {
+            if fn_ref != vm_core.NULL_REF {
+                session_invoke_compose_fn0(mut s, fn_ref)?
+                session_recompose(mut s)?
+            }
+        },
+        .None => {},
+    }
     if s.last_event_cb_class.len() > 0u64 && tag.len() > 0u64 {
         let cb_cls = s.last_event_cb_class.clone()
         let tag_ref = vm_core.alloc_string(mut s.vm.heap, tag)
@@ -2261,6 +2889,16 @@ pub fn session_dispatch_text(
         session_sync_webview_nodes(mut s)
     }
     s.focused_node_id = target_id
+    match lookup_u32_pair(s.compose_text_listeners, target_id) {
+        .Some(fn_ref) => {
+            if fn_ref != vm_core.NULL_REF {
+                let txt_ref = vm_core.alloc_string(mut s.vm.heap, text)
+                session_invoke_compose_fn1(mut s, fn_ref, txt_ref)?
+                session_recompose(mut s)?
+            }
+        },
+        .None => {},
+    }
     if s.last_event_cb_class.len() > 0u64 && tag.len() > 0u64 {
         let cb_cls = s.last_event_cb_class.clone()
         let tag_ref = vm_core.alloc_string(mut s.vm.heap, tag)

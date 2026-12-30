@@ -193,3 +193,10 @@ test "Flutter host symbol coverage preserves Android-NDK gaps and segment-relati
         | (seg[3].to_u32() << 24u32)
     assert patched == (0x58000000u32 | (0x40u32 << 5u32) | 19u32)
 }
+
+test "elf_is_non_weak_undef gates unresolved global symbols while allowing weak undefs" {
+    assert elf_is_non_weak_undef(SHN_UNDEF, (1u8 << 4u8) | 2u8) // STB_GLOBAL | STT_FUNC
+    assert elf_is_non_weak_undef(SHN_UNDEF, (0u8 << 4u8) | 2u8) // STB_LOCAL | STT_FUNC
+    assert !elf_is_non_weak_undef(SHN_UNDEF, (2u8 << 4u8) | 2u8) // STB_WEAK | STT_FUNC
+    assert !elf_is_non_weak_undef(1u16, (1u8 << 4u8) | 2u8) // defined section
+}

@@ -424,3 +424,32 @@ test "AXML java class descriptor and ARSC resource lookups" {
     assert arsc_find_string_value(tbl, 0x7f0c0001u32) == Option.Some("Hello")
     assert arsc_find_id_name(tbl, 0x7f089999u32) == Option.None
 }
+
+test "Jetpack Compose runtime state and checkpoint rewind preserve remember slots and states" {
+    provide { std.sys.MemFs() } {
+        let s = open_session("com.bloodsim.compose.unit", 1700000000000000000u64)?
+        defer { close_session(move s) }
+        // Verify String -> CharSequence and Integer -> Number built-in hierarchy
+        let str_cid = vm_core.vm_ensure_class_id(mut s.vm, "Ljava/lang/String;", 0u8)
+        let cs_cid = vm_core.vm_ensure_class_id(mut s.vm, "Ljava/lang/CharSequence;", 0u8)
+        assert vm_core.vm_is_assignable_from(s.vm, str_cid, cs_cid)
+        let int_cid = vm_core.vm_ensure_class_id(mut s.vm, "Ljava/lang/Integer;", 0u8)
+        let num_cid = vm_core.vm_ensure_class_id(mut s.vm, "Ljava/lang/Number;", 0u8)
+        assert vm_core.vm_is_assignable_from(s.vm, int_cid, num_cid)
+
+        // Create Compose int state and checkpoint before mutation
+        let st_ref = handle_native_call(mut s, "Landroidx/compose/runtime/SnapshotIntStateKt;", "mutableIntStateOf", "LI", [vm_core.Val.Int(5)])?
+        let v0 = handle_native_call(mut s, "Landroidx/compose/runtime/IntState;", "getIntValue", "I", [st_ref])?
+        assert vm_core.val_as_int(v0) == 5
+
+        let cp0 = session_checkpoint_create(mut s, "compose_base")?
+        let _ = handle_native_call(mut s, "Landroidx/compose/runtime/MutableIntState;", "setIntValue", "VI", [st_ref, vm_core.Val.Int(42)])?
+        let v1 = handle_native_call(mut s, "Landroidx/compose/runtime/IntState;", "getIntValue", "I", [st_ref])?
+        assert vm_core.val_as_int(v1) == 42
+
+        // Rewind restores Compose MutableIntState back to 5
+        session_checkpoint_rewind(mut s, cp0)?
+        let v2 = handle_native_call(mut s, "Landroidx/compose/runtime/IntState;", "getIntValue", "I", [st_ref])?
+        assert vm_core.val_as_int(v2) == 5
+    }
+}

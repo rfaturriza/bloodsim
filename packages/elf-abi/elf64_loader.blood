@@ -32,6 +32,8 @@ pub struct LoadedElf {
     pub win64_fs_patches: u64,
     pub jni_onload_version: i32,
     pub pthread_escalated: bool,
+    pub unresolved_symbols: Vec<str>,
+    pub init_skipped: bool,
     pub ref_count: u32,
 }
 
@@ -40,6 +42,8 @@ pub struct ElfRegistry {
     pub shim: ffi_external.BionicShimSlab,
     pub mode_b_triggered: bool,
     pub total_relocations: u64,
+    pub total_unresolved_symbols: u64,
+    pub libs_init_skipped: u64,
 }
 
 fn expected_machine() -> u16 {
@@ -57,6 +61,8 @@ pub fn elf_registry_new() -> ElfRegistry needs { ffi_external.PosixExec, ffi_ext
         shim: shim,
         mode_b_triggered: false,
         total_relocations: 0u64,
+        total_unresolved_symbols: 0u64,
+        libs_init_skipped: 0u64,
     }
 }
 
@@ -202,6 +208,7 @@ pub fn elf_registry_load(
 
     // Apply DT_RELA and DT_JMPREL relocations
     let reloc_applied: u64 = 0u64
+    let unresolved_syms: Vec<str> = Vec.new()
     let irel_offs: Vec<(u64, u64)> = Vec.new()
     let ri: u64 = 0u64
     while ri < img.relas.len() {
@@ -244,6 +251,18 @@ pub fn elf_registry_load(
                     if sym_addr == 0u64 {
                         sym_addr = ffi_external.bionic_resolve_host_symbol(reg.shim, sym.name)
                     }
+                    // Fail-closed tracking for unresolved non-weak symbols (STB_WEAK == 2)
+                    if sym_addr == 0u64 && elf_is_non_weak_undef(sym.st_shndx, sym.st_info) {
+                        let seen = false
+                        let ui: u64 = 0u64
+                        while ui < unresolved_syms.len() {
+                            if unresolved_syms[ui] == sym.name { seen = true; break }
+                            ui += 1u64
+                        }
+                        if !seen {
+                            unresolved_syms.push(sym.name.clone())
+                        }
+                    }
                 }
             }
             let final_val = add_i64_to_u64(sym_addr, r.r_addend)
@@ -285,50 +304,55 @@ pub fn elf_registry_load(
         pi += 1u64
     }
 
-    // Resolve any IRELATIVE entries after executable segment is flipped RX
-    let iri: u64 = 0u64
-    while iri < irel_offs.len() {
-        let (t_off, r_off) = irel_offs[iri]
-        let resolved = try {
-            ffi_external.exec_call_sysv_i64_0(reg.shim, exec_reg, r_off)?.to_u64()
-        } catch {
-            _ => 0u64
-        }
-        let _ = try {
-            ffi_external.exec_region_write_u64(exec_reg, t_off, resolved)?
-        } catch {
-            _ => {}
-        }
-        reloc_applied += 1u64
-        iri += 1u64
-    }
-
-    // Run DT_INIT / DT_INIT_ARRAY constructors
-    if img.init_vaddr != 0u64 && img.init_vaddr >= min_va && img.init_vaddr < max_va {
-        let _ = try { ffi_external.exec_call_sysv_void_0(reg.shim, exec_reg, img.init_vaddr - min_va)? } catch { _ => {} }
-    }
-    if img.init_array_vaddr != 0u64 && img.init_array_sz >= 8u64 && img.init_array_vaddr >= min_va {
-        let ia_cnt = img.init_array_sz / 8u64
-        let ia_i: u64 = 0u64
-        while ia_i < ia_cnt {
-            let slot_off = (img.init_array_vaddr - min_va) + ia_i * 8u64
-            let fn_addr = try { ffi_external.exec_region_read_u64(exec_reg, slot_off)? } catch { _ => 0u64 }
-            if fn_addr >= base && fn_addr < base + span {
-                let _ = try { ffi_external.exec_call_sysv_void_0(reg.shim, exec_reg, fn_addr - base)? } catch { _ => {} }
-            }
-            ia_i += 1u64
-        }
-    }
-
-    // Invoke JNI_OnLoad(JavaVM*, NULL) if exported
+    // Fail-closed gate: never execute IRELATIVE, DT_INIT, DT_INIT_ARRAY, or JNI_OnLoad
+    // if non-weak relocations remain unresolved (prevents jumping through 0x0/0x3 GOT slots).
+    let init_skipped = unresolved_syms.len() > 0u64
     let jni_ver: i32 = 0
-    let jni_onload_addr = lookup_local_export(exports, "JNI_OnLoad")
-    if jni_onload_addr >= base && jni_onload_addr < base + span {
-        let vm_ptr = ffi_external.shim_java_vm_ptr(reg.shim)
-        jni_ver = try {
-            ffi_external.exec_call_sysv_jni_onload(reg.shim, exec_reg, jni_onload_addr - base, vm_ptr)?
-        } catch {
-            _ => -1
+    if !init_skipped {
+        // Resolve any IRELATIVE entries after executable segment is flipped RX
+        let iri: u64 = 0u64
+        while iri < irel_offs.len() {
+            let (t_off, r_off) = irel_offs[iri]
+            let resolved = try {
+                ffi_external.exec_call_sysv_i64_0(reg.shim, exec_reg, r_off)?.to_u64()
+            } catch {
+                _ => 0u64
+            }
+            let _ = try {
+                ffi_external.exec_region_write_u64(exec_reg, t_off, resolved)?
+            } catch {
+                _ => {}
+            }
+            reloc_applied += 1u64
+            iri += 1u64
+        }
+
+        // Run DT_INIT / DT_INIT_ARRAY constructors
+        if img.init_vaddr != 0u64 && img.init_vaddr >= min_va && img.init_vaddr < max_va {
+            let _ = try { ffi_external.exec_call_sysv_void_0(reg.shim, exec_reg, img.init_vaddr - min_va)? } catch { _ => {} }
+        }
+        if img.init_array_vaddr != 0u64 && img.init_array_sz >= 8u64 && img.init_array_vaddr >= min_va {
+            let ia_cnt = img.init_array_sz / 8u64
+            let ia_i: u64 = 0u64
+            while ia_i < ia_cnt {
+                let slot_off = (img.init_array_vaddr - min_va) + ia_i * 8u64
+                let fn_addr = try { ffi_external.exec_region_read_u64(exec_reg, slot_off)? } catch { _ => 0u64 }
+                if fn_addr >= base && fn_addr < base + span {
+                    let _ = try { ffi_external.exec_call_sysv_void_0(reg.shim, exec_reg, fn_addr - base)? } catch { _ => {} }
+                }
+                ia_i += 1u64
+            }
+        }
+
+        // Invoke JNI_OnLoad(JavaVM*, NULL) if exported
+        let jni_onload_addr = lookup_local_export(exports, "JNI_OnLoad")
+        if jni_onload_addr >= base && jni_onload_addr < base + span {
+            let vm_ptr = ffi_external.shim_java_vm_ptr(reg.shim)
+            jni_ver = try {
+                ffi_external.exec_call_sysv_jni_onload(reg.shim, exec_reg, jni_onload_addr - base, vm_ptr)?
+            } catch {
+                _ => -1
+            }
         }
     }
 
@@ -353,6 +377,10 @@ pub fn elf_registry_load(
         reg.mode_b_triggered = true
     }
     reg.total_relocations += reloc_applied
+    reg.total_unresolved_symbols += unresolved_syms.len()
+    if init_skipped {
+        reg.libs_init_skipped += 1u64
+    }
 
     let soname = if img.soname.len() > 0u64 { img.soname.clone() } else { fallback_soname.clone() }
     let idx = reg.libs.len()
@@ -368,6 +396,8 @@ pub fn elf_registry_load(
         win64_fs_patches: win64_fs_patches,
         jni_onload_version: jni_ver,
         pthread_escalated: escalated,
+        unresolved_symbols: unresolved_syms,
+        init_skipped: init_skipped,
         ref_count: 1u32,
     })
     idx
@@ -435,4 +465,8 @@ pub fn elf_registry_free(move reg: ElfRegistry) needs { ffi_external.PosixExec, 
         }
     }
     ffi_external.shim_slab_free(move reg.shim)
+}
+
+pub fn elf_is_non_weak_undef(st_shndx: u16, st_info: u8) -> bool {
+    st_shndx == SHN_UNDEF && (st_info >> 4u8) != 2u8
 }
