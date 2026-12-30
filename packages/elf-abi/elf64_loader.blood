@@ -516,3 +516,29 @@ pub fn elf_registry_free(move reg: ElfRegistry) needs { ffi_external.PosixExec, 
 pub fn elf_is_non_weak_undef(st_shndx: u16, st_info: u8) -> bool {
     st_shndx == SHN_UNDEF && (st_info >> 4u8) != 2u8
 }
+
+pub fn elf_registry_call_flutter_viewport(
+    mut reg: ElfRegistry,
+    shell_id: i64,
+    width: i64,
+    height: i64,
+) -> bool needs { ffi_external.PosixExec, ffi_external.WinExec } {
+    let (lib_idx, off) = match elf_registry_dlsym(reg, "nativeSetViewportMetrics") {
+        .Some(p) => p,
+        .None => return false,
+    }
+    let env_ptr = ffi_external.shim_jni_env_ptr(reg.shim)
+    let _ = try {
+        ffi_external.exec_call_flutter_viewport_metrics(
+            reg.shim,
+            reg.libs[lib_idx].exec_region,
+            off,
+            env_ptr,
+            1u64,
+            shell_id,
+            width,
+            height,
+        )?
+    } catch { _ => 0i64 }
+    true
+}
