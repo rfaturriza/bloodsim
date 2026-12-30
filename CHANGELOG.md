@@ -3,6 +3,9 @@
 All notable changes to `bloodsim` are documented in this file.
 
 ## [Unreleased]
+- **Repository Cleanup & Honest Testing/Limitations Documentation (`docs/TESTING-LIMITATIONS.md`, `README.md`, `docs/RISK-REGISTER.md`, `scripts/README.md`)**:
+  - Added [docs/TESTING-LIMITATIONS.md](docs/TESTING-LIMITATIONS.md) documenting the exact CI vs. local Linux `x86_64` test matrix, per-framework functional boundaries (XML, Compose, Flutter 3.24.5 AOT, React Native HBC v96 subset, headless vs. non-headless WebView), platform gaps (Windows real-APK validation, no macOS `arm64` CI runner, unit-tested-only native GUI), and non-goals.
+  - Refreshed `README.md` status banner and added an upfront Test Coverage & Known Limitations table; updated `docs/RISK-REGISTER.md` (R-11) and `scripts/README.md` (`real-apk-e2e-verify.py`).
 - **BloodSim Studio UI Revamp (`packages/gui-shell/web_preview.blood`, `packages/gui-shell/desktop_window.blood`, `packages/gui-shell/gui_tests.blood`)**:
   - Replaced both the Browser Live Preview (`bloodsim serve`) and Native Desktop Shell (`bloodsim gui`) from scratch using the `ui-ux-pro-max-skill` Design System Generator (`Dark Mode OLED` — `#0F172A` / `#1B2336` / `#22C55E` Code Dark + Run Green + accessible Light theme toggle, inline Lucide-style SVGs, `prefers-reduced-motion`, visible focus rings, IME-safe hotkeys, and 100% offline zero-CDN delivery).
   - Upgraded `bloodsim serve` into a 3-pane IDE workspace (Left quick action rail, Center device bezel stage with auto-detected `Framebuffer | Split | Live WebView` mode switcher and color-blind-safe semantic lease rings for `Agent Owned` / `Paused` / `Human Takeover`, and Right collapsible 3-tab Inspector for live searchable `UI Tree` with canvas bounds hover highlight + 1-click Tap/Type, `Device` config, and `Timeline` Mode A `<1ms` CoW Checkpoints + live Bridge/Action log).

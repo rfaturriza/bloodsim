@@ -1,6 +1,6 @@
 # bloodsim
 
-> **Status: `v0.4.0-alpha.1` (Experimental Pre-Release — Phase 0–4 Core Implemented; `linux-x86_64` & `windows-x86_64` CI Green)** — See [CHANGELOG.md](CHANGELOG.md), [docs/PHASE-0-REPORT.md](docs/PHASE-0-REPORT.md), and [docs/PLAN.md](docs/PLAN.md). All 8 Pure-Blood packages (`ffi-external`, `vm-core`, `elf-abi`, `render-pipeline`, `aosp-bridge`, `mcp-adb`, `gui-shell`, `cli`) pass **38/38 tests** (Linux & Windows CI), **12/12 real `d8` conformance**, **8/8 API 36 Compose UI Test scenarios**, **17-tool MCP + `.simrec` replay**, **real Android SDK `adb` v37 wire bridge + split-read-safe `tcp:<port>` Dart VM Service relay**, **`bloodsim test --parallel auto` (`1,000/1,000` at `825,082 tests/s` Linux CI / `502,008 tests/s` Windows CI)**, **`bloodsim serve` HTTP + RFC 6455 WebSocket live preview**, **Tier-2 native JIT cache (`76×–156×` speedup)**, **Windows `x86_64` native ELF64 ABI (`MS64 ↔ SysV`, `%fs:` rewriter, 17 `ucrtbase.dll` wrappers, Win32 shims)**, **ARM64 macOS plain `RW → RX` ELF loader + Guest TLS canary block**, **dynamic EGL 1.5 + GLESv2 (`llvmpipe` surfaceless verified on Linux + ANGLE/D3D11 WARP fallback) + `ExternalLayer` compositor + `FlutterJNI`**, **3-OS `webview-c` probe + pure-Blood `blood-dom-headless` WebView**, **real `libSkiaSharp.so` (`skia-c`) & real API 36 `android.jar` (`180,915` ARSC strings)**, **real Google `libandroidx.graphics.path.so` (`0` unresolved, `8` registered natives, `ModeA` — live on Linux & Windows CI)**, **real Flutter APK (`flutter-mapos-x86_64-release.apk`: `compat` `4.87×` faster than `apksim`, `libapp.so` + `libdatastore_shared_counter.so` live `elf-verify` on Linux & Windows CI, `libflutter.so` unresolved `347 → 31`)**, **`541 µs` cold boot**, **`max 5 µs` CoW rewind (`362×` faster)**, **`3,542.3 ops/s` MCP (`5,078.3 ops/s` CI)**, **`17.24 MB` RSS**, and **`9.62 MB` binary** (`ADR0005_ALL_OK=1`, zero local C/asm).
+> **Status: `v0.4.0-alpha.1` (Experimental Pre-Release — Phase 0–4 Implemented; `linux-x86_64` & `windows-x86_64` CI Green)** — See [CHANGELOG.md](CHANGELOG.md), [docs/TESTING-LIMITATIONS.md](docs/TESTING-LIMITATIONS.md), and [docs/PLAN.md](docs/PLAN.md). All 8 Pure-Blood packages (`ffi-external`, `vm-core`, `elf-abi`, `render-pipeline`, `aosp-bridge`, `mcp-adb`, `gui-shell`, `cli`) pass **57/57 workspace tests**, **12/12 real `d8` conformance vs. OpenJDK 21**, **8/8 API 36 Compose UI Test scenarios**, **17-tool MCP + `.simrec` replay**, **BloodSim Studio UI** (`bloodsim serve` 3-pane live browser IDE + `bloodsim gui` native desktop shell), and **9/9 real Gradle-built APKs across 5 frameworks** locally on Linux `x86_64` (Android XML, Jetpack Compose + Material3, Flutter 3.24.5 AOT, React Native 0.74.5 debug & release HBC v96, Android WebView + non-headless Human Takeover) with **`0` unresolved ELF symbols**, **`< 1 ms` Mode A CoW rewind**, and **`11 MB` Pure-Blood binary** (`ADR0005_ALL_OK=1`, zero local C/asm, zero binary APKs in Git).
 
 **`bloodsim`** is a **Zero-JVM, deterministic, cross-platform Android APK simulator** designed to be written in [Blood (`anomalyco/blood`)](https://github.com/anomalyco/blood) for **AI coding agents**, **headless CI test runners**, and **interactive human-in-the-loop desktop debugging**.
 
@@ -91,6 +91,20 @@ bloodsim test --app app-debug.apk --test-apk app-debug-androidTest.apk --paralle
 
 ---
 
+## Test Coverage & Known Limitations
+
+`bloodsim` is an **experimental user-space deterministic simulator**, not a full Linux-kernel Android emulator. Full details, per-framework boundaries, and local reproduction commands live in **[docs/TESTING-LIMITATIONS.md](docs/TESTING-LIMITATIONS.md)**.
+
+| Area | What Is Verified Today | Key Limitations |
+| :--- | :--- | :--- |
+| **CI Automation (`linux-x86_64` & `windows-x86_64`)** | 57/57 Pure-Blood workspace tests, 12/12 `d8` DEX conformance, 8/8 Compose scenarios, Phase 2–4 harnesses, Win64 ELF64 trampoline/TLS probe, Mesa `llvmpipe` GLES probe, ADR-0005/0006 gates. | **No macOS `arm64` CI runner yet**; native `bloodsim gui` window rendering (X11/Wayland/Win32/Cocoa) is unit-tested only, not visually diffed in headless CI. |
+| **Real Gradle-Built APKs (Local Linux `x86_64`)** | 9/9 real APKs across 5 frameworks (XML, Compose, Flutter 3.24.5 AOT, RN 0.74.5 Debug + Release HBC v96, WebView) passing `bloodsim test` + 5-step interactive MCP (`Count: 2`, `Hello, Rizky!`). | Not committed to Git (ADR-0006); validated on focused interactive APKs on Linux `x86_64` only — not yet verified on native Windows/macOS or arbitrary Play Store apps. |
+| **Flutter & React Native Runtimes** | Live `libflutter.so` + `libapp.so` AOT boot (`0` unresolved, software framebuffer, wire `updateSemantics`); `43/43` RN `.so` libs clean + Pure-Blood Metro JS & Hermes HBC v96 VM (`hbc_vm.blood`). | Flutter: software raster only (no Vulkan/Impeller), pinned to 3.24.5 wire format, no `PlatformViews`. RN: `hbc_vm.blood` implements a focused opcode subset, not full C++ JSI/TurboModules/Fabric. |
+| **Android WebView** | Real DEX `@JavascriptInterface` + `assets/*.html` + non-headless Human Takeover iframe (`bloodsim serve` `/webview` + `/webview/bridge`). | Headless mode uses a Pure-Blood DOM/`onclick` evaluator (not Chromium/V8), so complex client-side SPAs require non-headless `bloodsim serve`. |
+| **Android OS & Hardware** | Deterministic `VirtualClock`, `MemFs`, `bsqlite`, `MockNet`/HAR, fail-closed ELF & UI gates. | No QEMU/KVM kernel, no Google Play Services (GMS/Firebase), no camera/GPS/Bluetooth/NFC, and no `arm64-v8a`-only APK execution on `x86_64` hosts. |
+
+---
+
 ## Documentation Map
 
 ### Core Specifications & Plans
@@ -104,6 +118,7 @@ bloodsim test --app app-debug.apk --test-apk app-debug-androidTest.apk --paralle
 | [docs/SPEC-MCP-ADB.md](docs/SPEC-MCP-ADB.md) | MCP JSON-RPC 2.0 tool schemas, Semantics Tree JSON, Input Arbiter FSM, `.simrec`, `adb` wire protocol |
 | [docs/PLAN.md](docs/PLAN.md) | 6–18 month Phase 0–4 WBS, task checklists, Go/No-Go benchmark gates, conformance harness |
 | [docs/RISK-REGISTER.md](docs/RISK-REGISTER.md) | Ranked technical, Blood pre-alpha/no-PR, ABI, and schedule risks with quantitative triggers & mitigations |
+| [docs/TESTING-LIMITATIONS.md](docs/TESTING-LIMITATIONS.md) | Exact test matrix (CI vs. local Linux), per-framework boundaries, platform gaps, and non-goals |
 | [docs/PHASE-0-REPORT.md](docs/PHASE-0-REPORT.md) | Verified Linux `x86_64` Phase 0 spike results, real Blood v0.0.26 benchmarks, and remaining cross-host gates |
 
 ### Architecture Decision Records (ADRs)
