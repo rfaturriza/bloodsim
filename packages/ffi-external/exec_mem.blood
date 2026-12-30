@@ -483,6 +483,9 @@ pub const JNI_BUFFER_HANDLE_TAG: u64 = 0x60000000u64
 const OFF_FONTS_XML_PATH: u64 = 0x44000u64
 const OFF_FONTS_TTF_PATH: u64 = 0x44100u64
 const OFF_ANDROID_ROOT_PATH: u64 = 0x44200u64
+const OFF_SW_FB_POSTS: u64 = 0x44300u64
+const OFF_SW_FB: u64 = 0x80000u64
+const SW_FB_BYTES: u64 = 921600u64 // 360 * 640 * 4
 
 pub struct JniUpcallRecord {
     pub obj_or_cls: u64,
@@ -621,6 +624,9 @@ pub struct BionicShimSlab {
     pub stub_open_redir_fp: u64,
     pub stub_stat_redir_fp: u64,
     pub stub_getenv_redir_fp: u64,
+    pub stub_anw_lock_fp: u64,
+    pub stub_anw_unlock_fp: u64,
+    pub stub_call_viewport_fp: u64,
     pub stub_get_method_id_fp: u64,
     pub stub_new_string_utf_fp: u64,
     pub stub_get_string_utf_fp: u64,
@@ -694,7 +700,7 @@ pub fn bionic_resolve_host_symbol(slab: BionicShimSlab, name: str) -> u64 needs 
 }
 
 pub fn bionic_shim_slab_new() -> BionicShimSlab needs { PosixExec, WinExec, DarwinJit, CApiDynLib } fails { ExecMemError } {
-    let state = exec_region_alloc_rw(524288u64)?
+    let state = exec_region_alloc_rw(2097152u64)?
     exec_region_zero(state, 0u64, 262144u64)?
     exec_region_write_u64(state, OFF_ALOOPER_STRUCT, 1u64)?
     let fxml_b = std.bytes.of_str("/tmp/bloodsim_android_root/etc/fonts.xml")
@@ -817,6 +823,10 @@ pub fn bionic_shim_slab_new() -> BionicShimSlab needs { PosixExec, WinExec, Darw
     let off_open_redir: u64 = 0x3580u64
     let off_stat_redir: u64 = 0x35C0u64
     let off_getenv_redir: u64 = 0x3600u64
+    let off_anw_lock: u64 = 0x3680u64
+    let off_anw_unlock: u64 = 0x3700u64
+    let off_call_viewport: u64 = 0x3740u64
+    let off_new_str_u16: u64 = 0x3800u64
 
     let is_x64_sysv_guest = (std.os.target() is .Linux && std.os.host_cpu() is .X86_64)
         || (std.os.target() is .Windows && std.os.host_cpu() is .X86_64)
@@ -1990,6 +2000,99 @@ pub fn bionic_shim_slab_new() -> BionicShimSlab needs { PosixExec, WinExec, Darw
                 exec_region_write_bytes(code, off_getenv_redir, s_ge)?
             }
         }
+
+        // 14. Software ANativeWindow_lock(win=rdi, outBuf=rsi, dirty=rdx) -> 0 (success)
+        if std.os.target() is .Linux && std.os.host_cpu() is .X86_64 {
+            let s_lock: Vec<u8> = [0x48u8, 0x85u8, 0xF6u8] // test rsi, rsi
+            s_lock.push(0x75u8); s_lock.push(0x06u8) // jne +6
+            s_lock.push(0xB8u8); push_u32_le(mut s_lock, 0xFFFFFFFFu32) // mov eax, -1
+            s_lock.push(0xC3u8) // ret
+            s_lock.push(0xC7u8); s_lock.push(0x06u8); push_u32_le(mut s_lock, 360u32) // width = 360
+            s_lock.push(0xC7u8); s_lock.push(0x46u8); s_lock.push(0x04u8); push_u32_le(mut s_lock, 640u32) // height = 640
+            s_lock.push(0xC7u8); s_lock.push(0x46u8); s_lock.push(0x08u8); push_u32_le(mut s_lock, 360u32) // stride = 360
+            s_lock.push(0xC7u8); s_lock.push(0x46u8); s_lock.push(0x0Cu8); push_u32_le(mut s_lock, 1u32) // format = RGBA_8888 (1)
+            s_lock.push(0x48u8); s_lock.push(0xB8u8); push_u64_le(mut s_lock, sb + OFF_SW_FB)
+            s_lock.push(0x48u8); s_lock.push(0x89u8); s_lock.push(0x46u8); s_lock.push(0x10u8) // bits = sb + OFF_SW_FB
+            s_lock.push(0x31u8); s_lock.push(0xC0u8); s_lock.push(0xC3u8) // xor eax, eax; ret
+            exec_region_write_bytes(code, off_anw_lock, s_lock)?
+
+            // 15. Software ANativeWindow_unlockAndPost(win=rdi) -> atomic inc OFF_SW_FB_POSTS; return 0
+            let s_unl: Vec<u8> = [0x48u8, 0xB8u8]
+            push_u64_le(mut s_unl, sb + OFF_SW_FB_POSTS)
+            s_unl.push(0xF0u8); s_unl.push(0x48u8); s_unl.push(0xFFu8); s_unl.push(0x00u8)
+            s_unl.push(0x31u8); s_unl.push(0xC0u8); s_unl.push(0xC3u8)
+            exec_region_write_bytes(code, off_anw_unlock, s_unl)?
+
+            // 16. SysV trampoline for FlutterJNI.nativeSetViewportMetrics(env, obj, shell, dpr=1.0f, w, h, 0*16)
+            // Invoked as fn(target=rdi, env=rsi, obj=rdx, shell=rcx, w=r8, h=r9)
+            let s_vp: Vec<u8> = [0x41u8, 0x54u8] // push r12 (aligns rsp to 16)
+            s_vp.push(0x48u8); s_vp.push(0x81u8); s_vp.push(0xECu8); push_u32_le(mut s_vp, 128u32) // sub rsp, 128
+            // zero 16 qwords at [rsp..rsp+128]
+            s_vp.push(0x49u8); s_vp.push(0x89u8); s_vp.push(0xFCu8) // mov r12, rdi (target)
+            s_vp.push(0x49u8); s_vp.push(0x89u8); s_vp.push(0xF2u8) // mov r10, rsi (env)
+            s_vp.push(0x49u8); s_vp.push(0x89u8); s_vp.push(0xD3u8) // mov r11, rdx (obj)
+            s_vp.push(0x31u8); s_vp.push(0xC0u8) // xor eax, eax
+            let zq: u64 = 0u64
+            while zq < 16u64 {
+                s_vp.push(0x48u8); s_vp.push(0x89u8); s_vp.push(0x44u8); s_vp.push(0x24u8); s_vp.push((zq * 8u64).to_u8())
+                zq += 1u64
+            }
+            s_vp.push(0x4Cu8); s_vp.push(0x89u8); s_vp.push(0xD7u8) // mov rdi, r10 (env)
+            s_vp.push(0x4Cu8); s_vp.push(0x89u8); s_vp.push(0xDEu8) // mov rsi, r11 (obj)
+            s_vp.push(0x48u8); s_vp.push(0x89u8); s_vp.push(0xCAu8) // mov rdx, rcx (shell)
+            s_vp.push(0xB8u8); push_u32_le(mut s_vp, 0x3F800000u32) // mov eax, 1.0f
+            s_vp.push(0x66u8); s_vp.push(0x0Fu8); s_vp.push(0x6Eu8); s_vp.push(0xC0u8) // movd xmm0, eax
+            s_vp.push(0x44u8); s_vp.push(0x89u8); s_vp.push(0xC1u8) // mov ecx, r8d (w)
+            s_vp.push(0x45u8); s_vp.push(0x89u8); s_vp.push(0xC8u8) // mov r8d, r9d (h)
+            s_vp.push(0x45u8); s_vp.push(0x31u8); s_vp.push(0xC9u8) // xor r9d, r9d
+            s_vp.push(0x41u8); s_vp.push(0xFFu8); s_vp.push(0xD4u8) // call r12
+            s_vp.push(0x48u8); s_vp.push(0x81u8); s_vp.push(0xC4u8); push_u32_le(mut s_vp, 128u32) // add rsp, 128
+            s_vp.push(0x41u8); s_vp.push(0x5Cu8); s_vp.push(0xC3u8) // pop r12; ret
+            exec_region_write_bytes(code, off_call_viewport, s_vp)?
+
+            // 17. stub_jni_new_string_u16(env=rdi, chars=rsi, len=edx) -> jstring (0x40000000 | idx)
+            let s_ns16: Vec<u8> = [0x49u8, 0xB8u8]
+            push_u64_le(mut s_ns16, sb + OFF_JNI_STRING_CNT)
+            s_ns16.push(0x41u8); s_ns16.push(0xB9u8); push_u32_le(mut s_ns16, 1u32)
+            s_ns16.push(0xF0u8); s_ns16.push(0x4Du8); s_ns16.push(0x0Fu8); s_ns16.push(0xC1u8); s_ns16.push(0x08u8) // lock xadd [r8], r9 (r9=idx)
+            s_ns16.push(0x49u8); s_ns16.push(0x83u8); s_ns16.push(0xF9u8); s_ns16.push(MAX_JNI_STRINGS.to_u8())
+            let ns16_full = s_ns16.len() + 1u64
+            s_ns16.push(0x73u8); s_ns16.push(0x00u8)
+            s_ns16.push(0x4Cu8); s_ns16.push(0x89u8); s_ns16.push(0xC8u8) // mov rax, r9 (save idx)
+            s_ns16.push(0x49u8); s_ns16.push(0xC1u8); s_ns16.push(0xE1u8); s_ns16.push(0x08u8) // shl r9, 8
+            s_ns16.push(0x49u8); s_ns16.push(0xBAu8); push_u64_le(mut s_ns16, sb + OFF_JNI_STRINGS)
+            s_ns16.push(0x4Du8); s_ns16.push(0x01u8); s_ns16.push(0xCAu8) // add r10, r9 (dst)
+            s_ns16.push(0x48u8); s_ns16.push(0x85u8); s_ns16.push(0xF6u8) // test rsi, rsi
+            let ns16_nul = s_ns16.len() + 1u64
+            s_ns16.push(0x74u8); s_ns16.push(0x00u8)
+            s_ns16.push(0x85u8); s_ns16.push(0xD2u8) // test edx, edx
+            let ns16_zero = s_ns16.len() + 1u64
+            s_ns16.push(0x7Eu8); s_ns16.push(0x00u8)
+            s_ns16.push(0x83u8); s_ns16.push(0xFAu8); s_ns16.push(0xFFu8) // cmp edx, 255
+            s_ns16.push(0x7Eu8); s_ns16.push(0x05u8)
+            s_ns16.push(0xBAu8); push_u32_le(mut s_ns16, 255u32)
+            let ns16_lp = s_ns16.len()
+            s_ns16.push(0x0Fu8); s_ns16.push(0xB7u8); s_ns16.push(0x0Eu8) // movzx ecx, word [rsi]
+            s_ns16.push(0x81u8); s_ns16.push(0xF9u8); push_u32_le(mut s_ns16, 0x80u32)
+            s_ns16.push(0x72u8); s_ns16.push(0x05u8) // jb +5
+            s_ns16.push(0xB9u8); push_u32_le(mut s_ns16, 0x3Fu32) // '?'
+            s_ns16.push(0x41u8); s_ns16.push(0x88u8); s_ns16.push(0x0Au8) // mov [r10], cl
+            s_ns16.push(0x48u8); s_ns16.push(0x83u8); s_ns16.push(0xC6u8); s_ns16.push(0x02u8) // add rsi, 2
+            s_ns16.push(0x49u8); s_ns16.push(0xFFu8); s_ns16.push(0xC2u8) // inc r10
+            s_ns16.push(0xFFu8); s_ns16.push(0xCAu8) // dec edx
+            let ns16_back = (0i64 - (s_ns16.len() + 2u64 - ns16_lp).to_i64()).to_u64() & 0xFFu64
+            s_ns16.push(0x75u8); s_ns16.push(ns16_back.to_u8())
+            let ns16_done = s_ns16.len()
+            s_ns16[ns16_nul] = (ns16_done - (ns16_nul + 1u64)).to_u8()
+            s_ns16[ns16_zero] = (ns16_done - (ns16_zero + 1u64)).to_u8()
+            s_ns16.push(0x41u8); s_ns16.push(0xC6u8); s_ns16.push(0x02u8); s_ns16.push(0x00u8) // mov byte [r10], 0
+            s_ns16.push(0x48u8); s_ns16.push(0x0Du8); push_u32_le(mut s_ns16, JNI_STRING_HANDLE_TAG.to_u32())
+            s_ns16.push(0xC3u8)
+            let ns16_fail = s_ns16.len()
+            s_ns16[ns16_full] = (ns16_fail - (ns16_full + 1u64)).to_u8()
+            s_ns16.push(0x31u8); s_ns16.push(0xC0u8); s_ns16.push(0xC3u8)
+            exec_region_write_bytes(code, off_new_str_u16, s_ns16)?
+        }
     } else if std.os.host_cpu() is .Aarch64 && !(std.os.target() is .Windows) {
         // 1. stub_zero: mov x0, #0; ret
         let a_zero: Vec<u8> = Vec.new()
@@ -2328,6 +2431,11 @@ pub fn bionic_shim_slab_new() -> BionicShimSlab needs { PosixExec, WinExec, Darw
     exec_region_write_u64(state, OFF_JNIENV_VTABLE + 129u64 * 8u64, stub_jni_upcall_fp)?    // CallStaticIntMethod
     exec_region_write_u64(state, OFF_JNIENV_VTABLE + 141u64 * 8u64, stub_jni_upcall_fp)?    // CallStaticVoidMethod
     exec_region_write_u64(state, OFF_JNIENV_VTABLE + 144u64 * 8u64, stub_get_method_id_fp)? // GetStaticFieldID
+    if std.os.host_cpu() is .X86_64 && std.os.target() is .Linux {
+        exec_region_write_u64(state, OFF_JNIENV_VTABLE + 163u64 * 8u64, cb + off_new_str_u16)? // NewString (UTF-16)
+    } else {
+        exec_region_write_u64(state, OFF_JNIENV_VTABLE + 163u64 * 8u64, stub_new_string_utf_fp)? // NewString fallback
+    }
     exec_region_write_u64(state, OFF_JNIENV_VTABLE + 167u64 * 8u64, stub_new_string_utf_fp)?// NewStringUTF
     exec_region_write_u64(state, OFF_JNIENV_VTABLE + 169u64 * 8u64, stub_get_string_utf_fp)?// GetStringUTFChars
     exec_region_write_u64(state, OFF_JNIENV_VTABLE + 24u64 * 8u64, cb + off_is_same_obj)?     // IsSameObject
@@ -2388,6 +2496,9 @@ pub fn bionic_shim_slab_new() -> BionicShimSlab needs { PosixExec, WinExec, Darw
         stub_open_redir_fp: if std.os.host_cpu() is .X86_64 && std.os.target() is .Linux && lookup_host_sym_in_libs(host_libs, "open") != 0u64 { cb + off_open_redir } else { 0u64 },
         stub_stat_redir_fp: if std.os.host_cpu() is .X86_64 && std.os.target() is .Linux && lookup_host_sym_in_libs(host_libs, "stat") != 0u64 { cb + off_stat_redir } else { 0u64 },
         stub_getenv_redir_fp: if std.os.host_cpu() is .X86_64 && std.os.target() is .Linux && lookup_host_sym_in_libs(host_libs, "getenv") != 0u64 { cb + off_getenv_redir } else { 0u64 },
+        stub_anw_lock_fp: if std.os.host_cpu() is .X86_64 && std.os.target() is .Linux { cb + off_anw_lock } else { stub_ret_neg1_fp },
+        stub_anw_unlock_fp: if std.os.host_cpu() is .X86_64 && std.os.target() is .Linux { cb + off_anw_unlock } else { stub_zero_fp },
+        stub_call_viewport_fp: if std.os.host_cpu() is .X86_64 && std.os.target() is .Linux { cb + off_call_viewport } else { 0u64 },
         stub_get_method_id_fp: stub_get_method_id_fp,
         stub_new_string_utf_fp: stub_new_string_utf_fp,
         stub_get_string_utf_fp: stub_get_string_utf_fp,
@@ -2524,14 +2635,17 @@ pub fn shim_lookup_stub(slab: BionicShimSlab, sym: str) -> u64 {
         slab.stub_alooper_wake_fp
     } else if sym == "ALooper_pollOnce" || sym == "ALooper_pollAll" {
         slab.stub_alooper_poll_fp
-    } else if sym == "ANativeWindow_lock"
-        || sym == "AndroidBitmap_getInfo"
+    } else if sym == "ANativeWindow_lock" {
+        slab.stub_anw_lock_fp
+    } else if sym == "ANativeWindow_unlockAndPost" {
+        slab.stub_anw_unlock_fp
+    } else if sym == "AndroidBitmap_getInfo"
         || sym == "AndroidBitmap_lockPixels"
     {
         slab.stub_ret_neg1_fp
     } else if sym == "__cxa_atexit" || sym == "__cxa_finalize" || sym == "__register_atfork"
         || sym == "android_set_abort_message" || sym == "__stack_chk_fail" || sym == "getauxval"
-        || sym == "ANativeWindow_release" || sym == "ANativeWindow_unlockAndPost"
+        || sym == "ANativeWindow_release"
         || sym == "AAssetManager_open"
         || sym == "AAsset_close" || sym == "AAsset_read" || sym == "AAsset_getLength" || sym == "AAsset_getBuffer" || sym == "AAsset_isAllocated"
         || sym == "ALooper_acquire" || sym == "ALooper_release"
@@ -2753,4 +2867,52 @@ pub fn shim_read_jni_string_array(slab: BionicShimSlab, handle: u64) -> Vec<str>
         i += 1u64
     }
     out
+}
+
+pub fn shim_sw_fb_posts(slab: BionicShimSlab) -> u64 needs { PosixExec, WinExec } {
+    try { exec_region_read_u64(slab.state, OFF_SW_FB_POSTS)? } catch { _ => 0u64 }
+}
+
+pub fn shim_sw_fb_nonzero_samples(slab: BionicShimSlab) -> u64 needs { PosixExec, WinExec } {
+    let nz: u64 = 0u64
+    let i: u64 = 0u64
+    // Sample every 1024 bytes across the 360x640 RGBA8888 buffer (900 samples)
+    while i < SW_FB_BYTES {
+        let v = try { exec_region_read_u64(slab.state, OFF_SW_FB + i)? } catch { _ => 0u64 }
+        if v != 0u64 {
+            nz += 1u64
+        }
+        i += 1024u64
+    }
+    nz
+}
+
+pub fn exec_call_flutter_viewport_metrics(
+    slab: BionicShimSlab,
+    r: ExecRegion,
+    entry_off: u64,
+    env_ptr: u64,
+    cls_or_obj: u64,
+    shell_id: i64,
+    width: i64,
+    height: i64,
+) -> i64 needs { PosixExec, WinExec } fails { ExecMemError } {
+    if entry_off >= r.size { fail ExecMemError.OutOfBounds }
+    if slab.stub_call_viewport_fp == 0u64 { return 0i64 }
+    let target = (r.base + entry_off).to_i64()
+    if std.os.target() is .Windows {
+        0i64
+    } else {
+        PosixExec.call_i64_8(
+            slab.stub_call_viewport_fp,
+            target,
+            env_ptr.to_i64(),
+            cls_or_obj.to_i64(),
+            shell_id,
+            width,
+            height,
+            0i64,
+            0i64,
+        )
+    }
 }

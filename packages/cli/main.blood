@@ -789,6 +789,7 @@ fn load_apk_native_into_session(
                 )
                 let _ = elf_abi.elf_registry_call_jni_8(mut reg, "nativeSurfaceCreated", 1u64, shell_id, 4i64, 0i64, 0i64, 0i64, 0i64)
                 let _ = elf_abi.elf_registry_call_jni_8(mut reg, "nativeSurfaceChanged", 1u64, shell_id, 360i64, 640i64, 0i64, 0i64, 0i64)
+                let vp_ok = elf_abi.elf_registry_call_flutter_viewport(mut reg, shell_id, 360i64, 640i64)
                 let _ = elf_abi.elf_registry_call_jni_8(mut reg, "nativeScheduleFrame", 1u64, shell_id, 0i64, 0i64, 0i64, 0i64, 0i64)
                 let j_meths = ffi_external.shim_read_jni_methods(reg.shim)
                 let total_upcalls: u64 = 0u64
@@ -799,7 +800,7 @@ fn load_apk_native_into_session(
                 let sem_strings: u64 = 0u64
                 let cb_hits: u64 = 0u64
                 let round: u64 = 0u64
-                while round < 4u64 {
+                while round < 16u64 && !(first_frame_seen && sem_updates > 0u64) {
                     let pump_i: u64 = 0u64
                     while pump_i < 15u64 {
                         let pr = ffi_external.shim_poll_alooper(reg.shim, 10)
@@ -819,9 +820,11 @@ fn load_apk_native_into_session(
                             mj += 1u64
                         }
                         if mname == "asyncWaitForVsync" && u.arg0 != 0u64 {
+                            let ft_ns = vsync_dispatched.to_i64() * 16666667i64
+                            let target_ns = ft_ns + 16666667i64
                             let _ = elf_abi.elf_registry_call_jni_8(
                                 mut reg, "nativeOnVsync", 1u64,
-                                0i64, 16666667i64, u.arg0.to_i64(), 0i64, 0i64, 0i64,
+                                ft_ns, target_ns, u.arg0.to_i64(), 0i64, 0i64, 0i64,
                             )
                             vsync_dispatched += 1u64
                         } else if mname == "onFirstFrame" {
@@ -832,16 +835,28 @@ fn load_apk_native_into_session(
                             let sstrs = ffi_external.shim_read_jni_string_array(reg.shim, u.arg1)
                             sem_bytes += sbuf.len()
                             sem_strings += sstrs.len()
+                            if dump_jni {
+                                let si: u64 = 0u64
+                                while si < sstrs.len() {
+                                    let _ = std.sys.Stdio.eprintln("    [sem-str ${si}] ${sstrs[si]}")
+                                    si += 1u64
+                                }
+                            }
                         }
                         if dump_jni {
                             let _ = std.sys.Stdio.eprintln("  [live-upcall] ${mname} (mid=${u.method_id}) a0=${u.arg0} a1=${u.arg1} a2=${u.arg2}")
                         }
                         u_i += 1u64
                     }
+                    if round == 4u64 && !first_frame_seen {
+                        let _ = elf_abi.elf_registry_call_jni_8(mut reg, "nativeScheduleFrame", 1u64, shell_id, 0i64, 0i64, 0i64, 0i64, 0i64)
+                    }
                     round += 1u64
                 }
                 if dump_jni {
-                    let _ = std.sys.Stdio.eprintln("[flutter-boot] done: shell_id=${shell_id} cb_hits=${cb_hits} upcalls=${total_upcalls} vsyncs=${vsync_dispatched} first_frame=${first_frame_seen} sem_updates=${sem_updates} sem_bytes=${sem_bytes} sem_strings=${sem_strings}")
+                    let fb_posts = ffi_external.shim_sw_fb_posts(reg.shim)
+                    let fb_nz = ffi_external.shim_sw_fb_nonzero_samples(reg.shim)
+                    let _ = std.sys.Stdio.eprintln("[flutter-boot] done: shell_id=${shell_id} vp_ok=${vp_ok} cb_hits=${cb_hits} upcalls=${total_upcalls} vsyncs=${vsync_dispatched} first_frame=${first_frame_seen} fb_posts=${fb_posts} fb_nz=${fb_nz} sem_updates=${sem_updates} sem_bytes=${sem_bytes} sem_strings=${sem_strings}")
                 }
             }
             native_res = shell_id
