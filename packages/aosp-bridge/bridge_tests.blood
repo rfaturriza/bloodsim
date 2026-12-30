@@ -575,3 +575,39 @@ test "Bidirectional JNIEnv upcalls drive FlutterJNI and React Native UIManager b
         assert s.flutter_active && s.flutter_semantics_enabled
     }
 }
+
+test "React Native Metro bundle evaluator renders useState JSX tree and handles tap/text/rewind" {
+    provide { std.sys.MemFs() } {
+        let s = open_session("com.bloodsim.rn.metro", 1700000000000000000u64)?
+        defer { close_session(move s) }
+        let dl = std.text.from_utf8_lossy([36u8, 123u8])
+        let bundle = "__d(function(g,r,i,a,m,e,d){function App(){var _useState=r.useState(0),count=_useState[0],setCount=_useState[1];var _useState2=r.useState(\"\"),name=_useState2[0],setName=_useState2[1];var _useState3=r.useState(\"Hello, Guest!\"),greeting=_useState3[0],setGreeting=_useState3[1];return (0,a.jsxs)(c.SafeAreaView,{children:[(0,a.jsx)(c.Text,{testID:\"lbl_title\",children:\"Metro Test App\"}),(0,a.jsx)(c.TextInput,{testID:\"name_input\",placeholder:\"Enter name\",value:name,onChangeText:setName}),(0,a.jsx)(c.Pressable,{testID:\"btn_inc\",onPress:function(){setCount(function(x){return x+1;});},children:(0,a.jsx)(c.Text,{children:\"Increment\"})}),(0,a.jsx)(c.Pressable,{testID:\"btn_greet\",onPress:function(){setGreeting(`Hello, ${dl}name.trim()||'Guest'}!`);},children:(0,a.jsx)(c.Text,{children:\"Greet\"})}),(0,a.jsxs)(c.Text,{testID:\"lbl_count\",children:[\"Count: \",count]}),(0,a.jsx)(c.Text,{testID:\"lbl_greeting\",children:greeting})]});}});"
+        s.rn_bundle_text = bundle
+        let created = session_eval_rn_metro_bundle(mut s)
+        assert created == 6u64
+        assert s.views.len() == 6u64
+        assert s.views[0].text == "Metro Test App" && s.views[0].test_tag == "lbl_title"
+        assert s.views[1].role == "input" && s.views[1].test_tag == "name_input"
+        assert s.views[2].role == "button" && s.views[2].text == "Increment"
+        assert s.views[3].role == "button" && s.views[3].text == "Greet"
+        assert s.views[4].text == "Count: 0" && s.views[4].test_tag == "lbl_count"
+        assert s.views[5].text == "Hello, Guest!" && s.views[5].test_tag == "lbl_greeting"
+
+        let cp0 = session_checkpoint_create(mut s, "metro_init")?
+        let (ok1, _t1, _l1, _tp1, _r1, _b1) = session_dispatch_tap(mut s, Option.Some(s.views[2].node_id), 0, 0, Option.None)?
+        assert ok1
+        let (ok2, _t2, _l2, _tp2, _r2, _b2) = session_dispatch_tap(mut s, Option.Some(s.views[2].node_id), 0, 0, Option.None)?
+        assert ok2
+        assert s.views[4].text == "Count: 2"
+
+        let ok_txt = session_dispatch_text(mut s, Option.Some(s.views[1].node_id), "  Rizky  ", Option.None)?
+        assert ok_txt
+        let (ok3, _t3, _l3, _tp3, _r3, _b3) = session_dispatch_tap(mut s, Option.Some(s.views[3].node_id), 0, 0, Option.None)?
+        assert ok3
+        assert s.views[5].text == "Hello, Rizky!"
+
+        session_checkpoint_rewind(mut s, cp0)?
+        assert s.views[4].text == "Count: 0"
+        assert s.views[5].text == "Hello, Guest!"
+    }
+}
