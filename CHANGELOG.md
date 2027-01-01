@@ -3,6 +3,10 @@
 All notable changes to `bloodsim` are documented in this file.
 
 ## [Unreleased]
+- **BloodSim Studio Browser `.simrec` Flight Recorder, Export & Replay (`packages/gui-shell/web_preview.blood`, `packages/gui-shell/gui_tests.blood`)**:
+  - Added `GET /simrec/export` (downloads a complete `.simrec` ZIP bundle with `header.json`, `events.jsonl`, and active `keyframe.png`), `POST /simrec/clear`, and `POST /simrec/replay` (decodes base64 `.simrec` uploads via Pure-Blood `wp_base64_decode`, replays deterministically via `controller_replay_simrec`, syncs the display list, and publishes the updated live framebuffer).
+  - Exposed live `simrec_count` and `simrec_events` in `GET /state` and added a **Flight Recorder (`.simrec`)** card inside the Timeline Inspector tab plus a quick Export icon in the left action rail.
+  - Added unit test `bloodsim_studio_simrec_base64_export_replay_and_ui_controls` (58 workspace tests total).
 
 ## [0.5.0-alpha.1] - 2026-12-30 (Experimental)
 - **ARM64 macOS JNI Stubs (`packages/ffi-external/exec_mem.blood`)**: Implemented full ARM64 `FindClass`, `GetMethodID`, `NewStringUTF`, and `GetStringUTFChars` recording stubs so `ffi_external` and all 57/57 workspace tests pass natively on Apple Silicon (`macos-arm64`).
