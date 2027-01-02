@@ -3,6 +3,10 @@
 All notable changes to `bloodsim` are documented in this file.
 
 ## [Unreleased]
+- **Phase 8 Stable Release & Distribution (`packaging/*`, `scripts/render-package-manifests.py`, `docs/PRODUCTION-GUIDE.md`, `docs/COMPATIBILITY.md`, `.github/workflows/release.yml`)**:
+  - Added official package manager manifests for **Homebrew** (`packaging/homebrew/bloodsim.rb`), **Scoop** (`packaging/scoop/bloodsim.json`), and **Winget** (`packaging/winget/rfaturriza.bloodsim.yaml`), plus automated SHA-256 manifest renderer (`scripts/render-package-manifests.py`).
+  - Upgraded `.github/workflows/release.yml` with **SLSA build provenance attestations** (`actions/attest-build-provenance@v2`), first-class `macos-arm64` gating, clean stable release titles, and opt-in secret-gated macOS `codesign` & Windows `signtool` hooks.
+  - Added [docs/PRODUCTION-GUIDE.md](docs/PRODUCTION-GUIDE.md) (5-framework quickstarts, GitHub Actions/GitLab CI recipes, Claude Desktop/Cursor/Gemini CLI MCP setup, code signing) and [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md) (SemVer 2.0.0, frozen `v1` schemas, deprecation policy).
 - **Phase 7 Production Reliability, Security, Fuzzing & Contract Freeze (`packages/cli/main.blood`, `docs/schemas/*`, `scripts/fuzz-corpus-verify.py`, `scripts/perf-gate.py`, `.github/workflows/phase4-verify.yml`)**:
   - Added fail-closed `--timeout-ms` validation with structured JSON error diagnostics (`cli_timeout_ms_validation_fail_closed` test, **62 workspace tests total**).
   - Frozen Draft 2020-12 `v1` JSON Schemas in `docs/schemas/` (`mcp-tools-v1.schema.json`, `simrec-v1.schema.json`, `cli-json-v1.schema.json`).

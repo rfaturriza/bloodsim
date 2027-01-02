@@ -247,9 +247,9 @@ Measured with `scripts/bench-vs-apksim.py` using external artifacts staged in `/
 ### Phase 8 — Stable Release & Distribution (`v1.0.0`)
 **Objective:** Ship signed, frictionless binaries and production documentation for teams adopting `bloodsim` in CI and AI agent workflows.
 
-- [ ] **Package Manager Distribution:** Publish Homebrew tap (`brew install rfaturriza/tap/bloodsim`), Scoop/Winget manifests for Windows, and GitHub Release archives with SHA-256 checksums and provenance attestations.
-- [ ] **Code Signing & Notarization:** Signed/notarized macOS `arm64` binaries and Authenticode-signed Windows `x86_64` binaries to eliminate Gatekeeper and SmartScreen warnings.
-- [ ] **Production Docs & Ecosystem Guides:** Framework-specific quickstarts (XML, Compose, Flutter, RN, WebView), CI workflow recipes (GitHub Actions, GitLab CI), MCP client guides (Claude Desktop, Cursor, Gemini CLI), and a semantic versioning/deprecation policy.
+- [x] **Package Manager Distribution:** Publish Homebrew tap (`brew install rfaturriza/tap/bloodsim`), Scoop/Winget manifests for Windows, and GitHub Release archives with SHA-256 checksums and provenance attestations.
+- [x] **Code Signing & Notarization:** Signed/notarized macOS `arm64` binaries and Authenticode-signed Windows `x86_64` binaries to eliminate Gatekeeper and SmartScreen warnings.
+- [x] **Production Docs & Ecosystem Guides:** Framework-specific quickstarts (XML, Compose, Flutter, RN, WebView), CI workflow recipes (GitHub Actions, GitLab CI), MCP client guides (Claude Desktop, Cursor, Gemini CLI), and a semantic versioning/deprecation policy.
 
 **Go/No-Go Gate 8 (`v1.0.0` Stable):**
 - 3-OS signed release pipeline green, clean package-manager install & smoke test on fresh Linux/macOS/Windows hosts, and v1.0 stability guarantees published.

@@ -7,12 +7,14 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag to build/publish (e.g. v0.4.0-alpha.1)'
+        description: 'Release tag to build/publish (e.g. v1.0.0)'
         required: true
         type: string
 
 permissions:
   contents: write
+  id-token: write
+  attestations: write
 
 jobs:
   create-release:
@@ -47,17 +49,19 @@ jobs:
           if m:
               notes = m.group(1).strip() + "\n"
           else:
-              notes = f"Experimental release `{ver}` of `bloodsim` built with pinned `anomalyco/blood v0.0.26`.\n"
+              notes = f"Release `{ver}` of `bloodsim` built with pinned `anomalyco/blood v0.0.26`.\n"
           pathlib.Path(out_path).write_text(notes, encoding="utf-8")
           PY
           PRERELEASE_FLAG=()
+          TITLE="bloodsim $TAG"
           if [[ "$TAG" == *-* ]]; then
             PRERELEASE_FLAG=(--prerelease)
+            TITLE="bloodsim $TAG (Pre-Release)"
           fi
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release edit "$TAG" --title "bloodsim $TAG (Experimental)" --notes-file "$RUNNER_TEMP/release-notes.md" "${PRERELEASE_FLAG[@]}"
+            gh release edit "$TAG" --title "$TITLE" --notes-file "$RUNNER_TEMP/release-notes.md" "${PRERELEASE_FLAG[@]}"
           else
-            gh release create "$TAG" --title "bloodsim $TAG (Experimental)" --notes-file "$RUNNER_TEMP/release-notes.md" "${PRERELEASE_FLAG[@]}"
+            gh release create "$TAG" --title "$TITLE" --notes-file "$RUNNER_TEMP/release-notes.md" "${PRERELEASE_FLAG[@]}"
           fi
 
   build-linux-x86_64:
@@ -98,6 +102,11 @@ jobs:
           (cd "$RUNNER_TEMP" && sha256sum "$ART" > "${ART}.sha256")
           cat "$RUNNER_TEMP/${ART}.sha256"
           gh release upload "$TAG" "$RUNNER_TEMP/$ART" "$RUNNER_TEMP/${ART}.sha256" --clobber
+          echo "art_path=$RUNNER_TEMP/$ART" >> "$GITHUB_ENV"
+      - name: Attest Linux x86_64 build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: ${{ env.art_path }}
 
   build-windows-x86_64:
     needs: create-release
@@ -140,10 +149,12 @@ jobs:
           }
       - name: Install pinned Blood v0.0.26 (SHA-256 verified)
         run: pwsh -File scripts/setup-blood.ps1
-      - name: Verify, build, package, and upload Windows x86_64 asset
+      - name: Verify, build, sign (if configured), package, and upload Windows x86_64 asset
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.create-release.outputs.tag }}
+          WINDOWS_CERT_PFX_BASE64: ${{ secrets.WINDOWS_CERT_PFX_BASE64 }}
+          WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
         run: |
           $env:PATH = "$env:USERPROFILE\.local\blood;$env:PATH"
           blood check
@@ -158,6 +169,13 @@ jobs:
           $sz = (Get-Item $exe).Length
           Write-Host "windows bloodsim.exe bytes=$sz"
           if ($sz -gt 26214400) { throw "Binary exceeds 25 MB limit: $sz" }
+          if (-not [string]::IsNullOrWhiteSpace($env:WINDOWS_CERT_PFX_BASE64)) {
+            $pfxPath = Join-Path $env:RUNNER_TEMP "codesign.pfx"
+            [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:WINDOWS_CERT_PFX_BASE64))
+            signtool sign /fd SHA256 /f $pfxPath /p $env:WINDOWS_CERT_PASSWORD /tr http://timestamp.digicert.com /td SHA256 $exe
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            Remove-Item -Force $pfxPath
+          }
           & $exe --version
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $snap = & $exe bench-snapshot
@@ -175,22 +193,29 @@ jobs:
           Write-Host "$hash  $art"
           gh release upload "$env:TAG" $zipPath $shaPath --clobber
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "art_path=$zipPath" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+      - name: Attest Windows x86_64 build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: ${{ env.art_path }}
 
   build-macos-arm64:
     needs: create-release
     runs-on: macos-26
     timeout-minutes: 25
-    continue-on-error: true
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ needs.create-release.outputs.tag }}
       - name: Install pinned Blood v0.0.26 (SHA-256 verified)
         run: bash scripts/setup-blood.sh
-      - name: Verify, build, package, and upload macOS arm64 asset
+      - name: Verify, build, sign (if configured), package, and upload macOS arm64 asset
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.create-release.outputs.tag }}
+          APPLE_CERT_P12_BASE64: ${{ secrets.APPLE_CERT_P12_BASE64 }}
+          APPLE_CERT_PASSWORD: ${{ secrets.APPLE_CERT_PASSWORD }}
+          APPLE_DEVELOPER_ID: ${{ secrets.APPLE_DEVELOPER_ID }}
         run: |
           export PATH="$HOME/.local/blood:$PATH"
           blood check
@@ -201,6 +226,19 @@ jobs:
           size_b=$(wc -c < "$PKG/bloodsim")
           echo "macos bloodsim bytes=$size_b"
           test "$size_b" -le 26214400
+          if [ -n "$APPLE_CERT_P12_BASE64" ] && [ -n "$APPLE_DEVELOPER_ID" ]; then
+            P12="$RUNNER_TEMP/cert.p12"
+            echo "$APPLE_CERT_P12_BASE64" | base64 --decode > "$P12"
+            KC="$RUNNER_TEMP/signing.keychain-db"
+            security create-keychain -p "temp-kc-pass" "$KC"
+            security set-keychain-settings -lut 21600 "$KC"
+            security unlock-keychain -p "temp-kc-pass" "$KC"
+            security import "$P12" -P "$APPLE_CERT_PASSWORD" -A -t cert -f pkcs12 -k "$KC"
+            security list-keychain -d user -s "$KC"
+            codesign --force --options runtime --timestamp --sign "$APPLE_DEVELOPER_ID" "$PKG/bloodsim"
+            codesign --verify --strict "$PKG/bloodsim"
+            rm -f "$P12"
+          fi
           "$PKG/bloodsim" --version
           snap=$("$PKG/bloodsim" bench-snapshot)
           echo "$snap"
@@ -211,3 +249,8 @@ jobs:
           (cd "$RUNNER_TEMP" && shasum -a 256 "$ART" > "${ART}.sha256")
           cat "$RUNNER_TEMP/${ART}.sha256"
           gh release upload "$TAG" "$RUNNER_TEMP/$ART" "$RUNNER_TEMP/${ART}.sha256" --clobber
+          echo "art_path=$RUNNER_TEMP/$ART" >> "$GITHUB_ENV"
+      - name: Attest macOS arm64 build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: ${{ env.art_path }}

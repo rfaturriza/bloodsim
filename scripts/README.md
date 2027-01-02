@@ -22,5 +22,6 @@ This directory holds automation scripts for **Phase 0–5+** ([docs/PLAN.md](../
 | [`ui-trace-diff.py`](ui-trace-diff.py) | Phase 5+ | Ready | Differential `.simrec` UI trace replay harness: verifies 2-run deterministic BloodSim parity and optionally replays the identical trace on a live Android Emulator (`--emulator <serial>` via `adb` + `uiautomator dump`) to detect behavioral drift |
 | [`fuzz-corpus-verify.py`](fuzz-corpus-verify.py) | Phase 7+ | Ready | Generates malformed/adversarial ZIP, AXML, ARSC, DEX, HBC, ELF64, `.simrec`, and `--timeout-ms` inputs and verifies fail-closed exit (0 crashes, 0 hangs) + frozen `v1` JSON schemas |
 | [`perf-gate.py`](perf-gate.py) | Phase 7+ | Ready | Enforces cold-boot and `<1 ms` CoW rewind performance budgets plus a 200x parallel CoW soak test in CI |
+| [`render-package-manifests.py`](render-package-manifests.py) | Phase 8+ | Ready | Renders verified Homebrew (`bloodsim.rb`), Scoop (`bloodsim.json`), and Winget (`rfaturriza.bloodsim.yaml`) manifests with release SHA-256 checksums |
 
 All benchmark runs must interleave baseline and candidate executions to eliminate machine-load bias.
