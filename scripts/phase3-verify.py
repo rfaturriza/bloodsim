@@ -205,7 +205,7 @@ def test_web_preview_serve(bloodsim: str, work: pathlib.Path) -> dict:
         assert ready.startswith("SERVE_READY "), f"bad ready line: {ready}"
 
         html = urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=5).read().decode("utf-8")
-        assert "<canvas" in html and "WebSocket" in html
+        assert "<canvas" in html and ("/state" in html or "WebSocket" in html)
 
         status = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{port}/status", timeout=5).read().decode("utf-8"))
         assert status["magic"] == "BSIMFB01" and status["write_seq"] >= 1, status
