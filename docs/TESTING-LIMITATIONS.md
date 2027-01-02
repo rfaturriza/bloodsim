@@ -74,6 +74,8 @@ This document states clearly **what `bloodsim` tests today, where each test runs
 2. ~~**Multi-Screen & Complex Real-APK Validation**~~ — **Cleared**: 3/3 OS CI (`linux-x86_64`, `macos-arm64`, `windows-x86_64`) and local Apple Silicon verification pass on-the-fly real APKs covering 3-screen `CatalogActivity -> DetailActivity -> CheckoutActivity` (`Intent` extras + cross-screen CoW rewind + double `finish()`), `ConstraintLayout` + `CardView` + `RecyclerView` (`scrollToPosition`), Jetpack Compose `Column`/`Row`/`Card`/`LazyColumn`/`NavController`, plus real open-source Flutter 3.27+ (`Piwigo`) and React Native Hermes (`revtel/react-native-nfc-rewriter`) APK smoke checks (`scripts/oss-apk-smoke.py`).
 3. **Live Package Manager Verification**: Publish `rfaturriza/homebrew-tap` and `scoop-bucket` with real release SHA-256 checksums and smoke-test clean installs on fresh macOS, Linux, and Windows hosts.
 
+Post-`v1.0.0` engineering plans for closing remaining Tier 2 and Tier 3 boundaries via ADR-0005-compliant open-source reuse (CDP headless WebView, Flutter PlatformViews, full 2D Canvas/DrawScope, native `libhermes.so` JSI/Fabric, desktop `FileDrop`, and cross-ABI `.so` workers) are tracked in **[ROADMAP-TIER2-TIER3.md](ROADMAP-TIER2-TIER3.md)**.
+
 ---
 
 ## 5. Android System & Non-Goal Boundaries (Permanent By Design)

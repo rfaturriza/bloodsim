@@ -119,6 +119,7 @@ bloodsim test --app app-debug.apk --test-apk app-debug-androidTest.apk --paralle
 | [docs/PLAN.md](docs/PLAN.md) | 6–18 month Phase 0–4 WBS, task checklists, Go/No-Go benchmark gates, conformance harness |
 | [docs/RISK-REGISTER.md](docs/RISK-REGISTER.md) | Ranked technical, Blood pre-alpha/no-PR, ABI, and schedule risks with quantitative triggers & mitigations |
 | [docs/TESTING-LIMITATIONS.md](docs/TESTING-LIMITATIONS.md) | Exact test matrix (CI vs. local Linux), per-framework boundaries, platform gaps, and non-goals |
+| [docs/ROADMAP-TIER2-TIER3.md](docs/ROADMAP-TIER2-TIER3.md) | Post-`v1.0.0` Tier 2 & Tier 3 open-source reuse plan (CDP headless WebView, PlatformViews, 2D Canvas/DrawScope, `libhermes.so`, cross-ABI `.so`) |
 | [docs/PRODUCTION-GUIDE.md](docs/PRODUCTION-GUIDE.md) | Installation (Homebrew/Scoop/Winget), 5-framework quickstarts, GitHub Actions/GitLab CI recipes, MCP client configs, and code signing |
 | [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md) | SemVer 2.0.0 guarantees, frozen `v1` JSON schemas (`docs/schemas/`), deprecation window, and Tier-1 host platforms |
 | [docs/PHASE-0-REPORT.md](docs/PHASE-0-REPORT.md) | Verified Linux `x86_64` Phase 0 spike results, real Blood v0.0.26 benchmarks, and remaining cross-host gates |
