@@ -2893,7 +2893,9 @@ fn handle_native_call(
                     .Some(existing_ref) => return vm_core.Val.Ref(existing_ref),
                     .None => {
                         let vmcid = vm_core.vm_ensure_class_id(mut s.vm, target_desc, 0u8)
-                        let vmref = vm_core.alloc_object(mut s.vm.heap, vmcid, 16u64)
+                        let fcount = s.vm.classes[vmcid.to_u64()].instance_field_count
+                        let alloc_w = if fcount > 16u64 { fcount } else { 16u64 }
+                        let vmref = vm_core.alloc_object(mut s.vm.heap, vmcid, alloc_w)
                         let _ = session_invoke_nested(mut s, target_desc, "<init>", "V", [vm_core.Val.Ref(vmref)])?
                         session_viewmodel_store(mut s, target_desc, vmref)
                         return vm_core.Val.Ref(vmref)

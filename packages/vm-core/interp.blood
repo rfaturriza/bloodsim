@@ -47,6 +47,7 @@ pub struct MethodSlot {
     pub method_idx: u32,
     pub name: str,
     pub proto: str,
+    pub full_proto: str,
     pub access_flags: u32,
     pub is_virtual: bool,
     pub vtable_idx: u32,
@@ -600,7 +601,7 @@ fn rebuild_vtable_and_imt(mut vm: Vm, cid: u32) {
     while m < vm.classes[cidx].methods.len() {
         if vm.classes[cidx].methods[m].is_virtual {
             let mname = vm.classes[cidx].methods[m].name
-            let mproto = vm.classes[cidx].methods[m].proto
+            let mproto = vm.classes[cidx].methods[m].full_proto
             let packed = (cid << 16u32) | m.to_u32()
             let replaced = false
             let k: u64 = 0u64
@@ -608,7 +609,7 @@ fn rebuild_vtable_and_imt(mut vm: Vm, cid: u32) {
                 let entry = vtable[k]
                 let ecid = (entry >> 16u32).to_u64()
                 let emid = (entry & 0xFFFFu32).to_u64()
-                if vm.classes[ecid].methods[emid].name == mname && vm.classes[ecid].methods[emid].proto == mproto {
+                if vm.classes[ecid].methods[emid].name == mname && vm.classes[ecid].methods[emid].full_proto == mproto {
                     vtable[k] = packed
                     vm.classes[cidx].methods[m].vtable_idx = k.to_u32()
                     replaced = true
@@ -632,7 +633,7 @@ fn rebuild_vtable_and_imt(mut vm: Vm, cid: u32) {
         let ecid = (entry >> 16u32).to_u64()
         let emid = (entry & 0xFFFFu32).to_u64()
         let mname = vm.classes[ecid].methods[emid].name
-        let mproto = vm.classes[ecid].methods[emid].proto
+        let mproto = vm.classes[ecid].methods[emid].full_proto
         let slot = imt_slot_for(mname, mproto)
         if imt[slot] == NO_INDEX {
             imt[slot] = entry
@@ -725,6 +726,7 @@ fn vm_register_dex_classes(mut vm: Vm, dex: DexFile, loader_tier: u8) {
             let mid = dex.methods[dm.method_idx.to_u64()]
             let mname = dex_string(dex, mid.name_idx)
             let mproto = dex_method_proto_str(dex, mid.proto_idx)
+            let mfull_proto = dex_method_full_proto_str(dex, mid.proto_idx)
             if mname == "<clinit>" {
                 has_clinit = true
             }
@@ -733,6 +735,7 @@ fn vm_register_dex_classes(mut vm: Vm, dex: DexFile, loader_tier: u8) {
                 method_idx: dm.method_idx,
                 name: mname,
                 proto: mproto,
+                full_proto: mfull_proto,
                 access_flags: dm.access_flags,
                 is_virtual: false,
                 vtable_idx: NO_INDEX,
@@ -751,11 +754,13 @@ fn vm_register_dex_classes(mut vm: Vm, dex: DexFile, loader_tier: u8) {
             let mid = dex.methods[vmeth.method_idx.to_u64()]
             let mname = dex_string(dex, mid.name_idx)
             let mproto = dex_method_proto_str(dex, mid.proto_idx)
+            let mfull_proto = dex_method_full_proto_str(dex, mid.proto_idx)
             methods.push(MethodSlot {
                 dex_idx: dex_idx,
                 method_idx: vmeth.method_idx,
                 name: mname,
                 proto: mproto,
+                full_proto: mfull_proto,
                 access_flags: vmeth.access_flags,
                 is_virtual: true,
                 vtable_idx: NO_INDEX,
@@ -870,17 +875,36 @@ pub fn vm_load_apk(mut vm: Vm, apk: ApkArchive, loader_tier: u8) {
 }
 
 fn find_method_in_class(vm: Vm, cid: u32, name: str, proto: str) -> Option<(u32, u32)> {
+    let is_full = proto.len() > 0u64 && proto.byte(0u64) == 40u8
     let cur = cid
     let hops: u32 = 0u32
     while cur != NO_INDEX && cur.to_u64() < vm.classes.len() && hops < 64u32 {
         let cidx = cur.to_u64()
+        let bridge_fallback: Option<(u32, u32)> = Option.None
         let m: u64 = 0u64
         while m < vm.classes[cidx].methods.len() {
             let ms = vm.classes[cidx].methods[m]
-            if ms.name == name && (proto.len() == 0u64 || ms.proto == proto) {
-                return Option.Some((cur, m.to_u32()))
+            let proto_ok = if proto.len() == 0u64 {
+                true
+            } else if is_full {
+                ms.full_proto == proto
+            } else {
+                ms.proto == proto
+            }
+            if ms.name == name && proto_ok {
+                if !is_full && (ms.access_flags & ACC_BRIDGE) != 0u32 {
+                    if bridge_fallback is .None {
+                        bridge_fallback = Option.Some((cur, m.to_u32()))
+                    }
+                } else {
+                    return Option.Some((cur, m.to_u32()))
+                }
             }
             m += 1u64
+        }
+        match bridge_fallback {
+            .Some(b) => return Option.Some(b),
+            .None => {},
         }
         cur = vm.classes[cidx].super_id
         hops += 1u32
@@ -888,21 +912,21 @@ fn find_method_in_class(vm: Vm, cid: u32, name: str, proto: str) -> Option<(u32,
     Option.None
 }
 
-fn lookup_method_via_imt(vm: Vm, recv_cid: u32, name: str, proto: str) -> Option<(u32, u32)> {
+fn lookup_method_via_imt(vm: Vm, recv_cid: u32, name: str, full_proto: str) -> Option<(u32, u32)> {
     let cidx = recv_cid.to_u64()
     if cidx >= vm.classes.len() {
         return Option.None
     }
-    let slot = imt_slot_for(name, proto)
+    let slot = imt_slot_for(name, full_proto)
     let entry = vm.classes[cidx].imt[slot]
     if entry != NO_INDEX && entry != IMT_CONFLICT {
         let ecid = (entry >> 16u32).to_u64()
         let emid = (entry & 0xFFFFu32).to_u64()
-        if vm.classes[ecid].methods[emid].name == name && (proto.len() == 0u64 || vm.classes[ecid].methods[emid].proto == proto) {
+        if vm.classes[ecid].methods[emid].name == name && (full_proto.len() == 0u64 || vm.classes[ecid].methods[emid].full_proto == full_proto) {
             return Option.Some((ecid.to_u32(), emid.to_u32()))
         }
     }
-    find_method_in_class(vm, recv_cid, name, proto)
+    find_method_in_class(vm, recv_cid, name, full_proto)
 }
 
 fn find_field_slot(vm: Vm, cid: u32, fname: str, want_static: bool) -> Option<u64> {
@@ -1820,6 +1844,7 @@ pub fn vm_step(mut vm: Vm) -> StepOutcome fails { VmError } {
             let target_cname = dex_type_name(vm.dex_files[dex_idx], mid.class_idx)
             let target_mname = dex_string(vm.dex_files[dex_idx], mid.name_idx)
             let target_proto = dex_method_proto_str(vm.dex_files[dex_idx], mid.proto_idx)
+            let target_full_proto = dex_method_full_proto_str(vm.dex_files[dex_idx], mid.proto_idx)
 
             let clinit_pushed = false
             if base_op == 0x71u16 { // invoke-static triggers lazy <clinit>
@@ -1849,9 +1874,9 @@ pub fn vm_step(mut vm: Vm) -> StepOutcome fails { VmError } {
                                 .None => {
                                     vm.ic_misses += 1u64
                                     let r = if base_op == 0x72u16 {
-                                        lookup_method_via_imt(vm, recv_cid, target_mname, target_proto)
+                                        lookup_method_via_imt(vm, recv_cid, target_mname, target_full_proto)
                                     } else {
-                                        find_method_in_class(vm, recv_cid, target_mname, target_proto)
+                                        find_method_in_class(vm, recv_cid, target_mname, target_full_proto)
                                     }
                                     match r {
                                         .Some((tc, ts)) => update_call_ic(mut vm, cid, mslot, pc.to_u32(), recv_cid, tc, ts),
@@ -1868,7 +1893,7 @@ pub fn vm_step(mut vm: Vm) -> StepOutcome fails { VmError } {
                     }
                 } else {
                     match vm_find_class_id(vm, target_cname) {
-                        .Some(tcid) => find_method_in_class(vm, tcid, target_mname, target_proto),
+                        .Some(tcid) => find_method_in_class(vm, tcid, target_mname, target_full_proto),
                         .None => Option.None,
                     }
                 }

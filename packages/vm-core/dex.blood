@@ -106,6 +106,7 @@ pub struct DexFile {
 
 pub const NO_INDEX: u32 = 0xFFFFFFFFu32
 pub const ACC_STATIC: u32 = 0x0008u32
+pub const ACC_BRIDGE: u32 = 0x0040u32
 pub const ACC_NATIVE: u32 = 0x0100u32
 pub const ACC_ABSTRACT: u32 = 0x0400u32
 
@@ -618,4 +619,23 @@ pub fn dex_method_proto_str(dex: DexFile, proto_idx: u32) -> str {
         return ""
     }
     dex_string(dex, dex.protos[pid].shorty_idx)
+}
+
+pub fn dex_method_full_proto_str(dex: DexFile, proto_idx: u32) -> str {
+    let pid = proto_idx.to_u64()
+    if pid >= dex.protos.len() {
+        return ""
+    }
+    let p = dex.protos[pid]
+    let out = "(".clone()
+    let start = p.param_type_start.to_u64()
+    let end = start + p.param_type_len.to_u64()
+    let i = start
+    while i < end && i < dex.proto_params.len() {
+        out.push(dex_type_name(dex, dex.proto_params[i]))
+        i += 1u64
+    }
+    out.push(")")
+    out.push(dex_type_name(dex, p.return_type_idx))
+    out
 }
