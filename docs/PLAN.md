@@ -221,10 +221,10 @@ Measured with `scripts/bench-vs-apksim.py` using external artifacts staged in `/
 ### Phase 6 — Real-World App Hardening (`v0.7.0-beta.2`)
 **Objective:** Move from single-screen validation apps to multi-screen production Android flows across all 5 supported stacks.
 
-- [ ] **Android Views & Navigation:** Support multi-`Activity` navigation (`startActivity`/`finish` backstack), `FragmentManager` transactions, and `RecyclerView`/`ListView` adapter item scrolling and recycling.
-- [ ] **Jetpack Compose:** Support `LazyColumn` scroll/indexing, `Navigation-Compose` route transitions, and settled `AnimatedVisibility` states.
-- [ ] **React Native Hermes Bytecode VM (`hbc_vm.blood`):** Expand opcode coverage (`NewObject`, `GetByVal`/`PutByVal`, comparisons, `Array.prototype.map`/`filter`, exception unwinding) for multi-screen RN release APKs.
-- [ ] **Flutter Multi-Version Semantics:** Maintain `SemanticsNode.updateWith` wire compatibility across Flutter 3.24.x–3.29.x and add a deterministic `MethodChannel` mock hook registry.
+- [x] **Android Views & Navigation:** Support multi-`Activity` navigation (`startActivity`/`finish` backstack), `FragmentManager` transactions, and `RecyclerView`/`ListView` adapter item scrolling and recycling.
+- [x] **Jetpack Compose:** Support `LazyColumn` scroll/indexing, `Navigation-Compose` route transitions, and settled `AnimatedVisibility` states.
+- [x] **React Native Hermes Bytecode VM (`hbc_vm.blood`):** Expand opcode coverage (`NewObject`, `GetByVal`/`PutByVal`, comparisons, `Array.prototype.map`/`filter`, exception unwinding) for multi-screen RN release APKs.
+- [x] **Flutter Multi-Version Semantics:** Maintain `SemanticsNode.updateWith` wire compatibility across Flutter 3.24.x–3.29.x and add a deterministic `MethodChannel` mock hook registry.
 
 **Go/No-Go Gate 6 (`v0.7.0-beta.2`):**
 - Multi-screen real-APK validation suite (navigation, scrollable lists, forms, modal dialogs) passes across XML, Compose, Flutter, React Native, and WebView.

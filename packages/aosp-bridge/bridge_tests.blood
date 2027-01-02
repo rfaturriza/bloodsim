@@ -800,3 +800,140 @@ test "webview_onclick_and_js_bridge_action" {
     assert act2.bridge_arg == "Rizky"
     assert act2.target_dom_id == "greeting_text"
 }
+
+
+test "phase6_multi_activity_intent_fragment_and_recycler_scroll_with_cow_rewind" {
+    provide { std.sys.MemFs() } {
+        let s = open_session("com.bloodsim.phase6.nav", 1700000000000000000u64)?
+        defer { close_session(move s) }
+
+        // MainActivity initial view
+        let _ = session_add_compose_node_in_window(mut s, 1u32, "text", "Home Screen", "home_title", 16, 40, 344, 80, false)
+        assert s.views.len() == 1u64
+
+        // Create Intent with String + Int extras and start DetailActivity
+        let iref = session_create_intent(mut s, ".DetailActivity", "android.intent.action.VIEW")
+        session_intent_put_str(mut s, iref, "user", "Rizky")
+        session_intent_put_int(mut s, iref, "item_id", 42)
+        session_start_activity_intent(mut s, iref)
+        assert session_active_activity(s) == ".DetailActivity"
+        assert s.activities.len() == 2u64
+        assert session_intent_get_str(s, s.phase6.active_intent_ref, "user") == "Rizky"
+        assert session_intent_get_int(s, s.phase6.active_intent_ref, "item_id", -1) == 42
+        assert s.views.len() == 0u64
+
+        // FragmentManager replace + backstack pop
+        session_fragment_replace(mut s, 100u32, "overview_frag", false)
+        session_fragment_replace(mut s, 100u32, "reviews_frag", true)
+        assert session_active_fragment(s, 100u32) == "reviews_frag"
+        assert session_fragment_pop_backstack(mut s)
+        assert session_active_fragment(s, 100u32) == "overview_frag"
+
+        // Virtualized RecyclerView 12 items, viewport 4 rows + CoW checkpoint/rewind
+        let items: Vec<str> = [
+            "Item 0", "Item 1", "Item 2", "Item 3",
+            "Item 4", "Item 5", "Item 6", "Item 7",
+            "Item 8", "Item 9", "Item 10", "Item 11",
+        ]
+        session_bind_virtual_list(mut s, "feed_rv", "views", items, 4u32)
+        assert s.views.len() == 4u64
+        assert s.views[0].text == "Item 0" && s.views[3].text == "Item 3"
+
+        let off1 = session_scroll_virtual_list(mut s, "feed_rv", 5)
+        assert off1 == 5u32
+        assert s.views[0].text == "Item 5" && s.views[3].text == "Item 8"
+
+        let cp = session_checkpoint_create(mut s, "mid_scroll")?
+        let off2 = session_scroll_virtual_list(mut s, "feed_rv", 99)
+        assert off2 == 8u32
+        assert s.views[0].text == "Item 8" && s.views[3].text == "Item 11"
+
+        session_checkpoint_rewind(mut s, cp)?
+        assert s.views.len() == 4u64
+        assert s.views[0].text == "Item 5" && s.views[3].text == "Item 8"
+
+        // Finish DetailActivity -> restores MainActivity + its original Home Screen view
+        assert session_finish_current_activity(mut s)
+        assert session_active_activity(s) == ".MainActivity"
+        assert s.views.len() == 1u64
+        assert s.views[0].text == "Home Screen"
+    }
+}
+
+
+test "phase6_compose_nav_animated_visibility_and_flutter_v327_method_channel" {
+    provide { std.sys.MemFs() } {
+        let s = open_session("com.bloodsim.phase6.compose_flutter", 1700000000000000000u64)?
+        defer { close_session(move s) }
+
+        // Compose Navigation-Compose route stack
+        session_compose_nav_init(mut s, "home")
+        session_compose_navigate(mut s, "cart")
+        session_compose_navigate(mut s, "checkout")
+        assert session_compose_current_route(s) == "checkout"
+        assert session_compose_pop_backstack(mut s)
+        assert session_compose_current_route(s) == "cart"
+
+        // Compose AnimatedVisibility settled state (no stale ghosts)
+        let _ = session_compose_animated_visibility(mut s, true, "promo_banner", "20% OFF")
+        assert s.views.len() == 1u64 && s.views[0].text == "20% OFF"
+        let _ = session_compose_animated_visibility(mut s, false, "promo_banner", "20% OFF")
+        assert s.views.len() == 0u64
+
+        // Flutter 3.27+ (engine_minor=28) 96-byte SemanticsNode wire packet
+        let pkt: Vec<u8> = Vec.new()
+        push_i32_le_test(mut pkt, 12)          // [0] sem_id
+        push_i32_le_test(mut pkt, 0x000000C8)  // [4] flags (isButton)
+        push_i32_le_test(mut pkt, 0)           // [8] flags2
+        push_i32_le_test(mut pkt, 1)           // [12] actions (TAP)
+        let m: u64 = 0u64
+        while m < 10u64 { push_i32_le_test(mut pkt, 0); m += 1u64 } // [16..55] metrics
+        push_i32_le_test(mut pkt, 0)           // [56] ident_idx -> "btn_checkout"
+        push_i32_le_test(mut pkt, 1)           // [60] tooltip_idx -> "Complete purchase"
+        push_i32_le_test(mut pkt, 2)           // [64] label_idx -> "Pay Now"
+        push_i32_le_test(mut pkt, -1)          // [68] value_idx
+        push_i32_le_test(mut pkt, -1)          // [72] hint_idx
+        push_i32_le_test(mut pkt, 0)           // [76] l=0
+        push_i32_le_test(mut pkt, 0)           // [80] t=0
+        push_i32_le_test(mut pkt, 0x43A40000)  // [84] r=328.0
+        push_i32_le_test(mut pkt, 0x42400000)  // [88] b=48.0
+        push_i32_le_test(mut pkt, 0)           // [92] child_count=0
+
+        let added = session_apply_flutter_wire_semantics_versioned(
+            mut s,
+            pkt,
+            ["btn_checkout", "Complete purchase", "Pay Now"],
+            28u32,
+        )
+        assert added == 1u64
+        assert s.views.len() == 1u64
+        assert s.views[0].source == "flutter"
+        assert s.views[0].role == "button"
+        assert s.views[0].text == "Pay Now"
+        assert s.views[0].test_tag == "btn_checkout"
+        assert s.views[0].content_desc == "Complete purchase"
+        assert s.views[0].right == 328 && s.views[0].bottom == 48
+
+        // Deterministic Flutter MethodChannel mock registry + CoW rewind
+        session_register_method_channel_mock(mut s, "app/payments", "charge", "{\"ok\":true,\"tx\":\"tx_99\"}")
+        let cp = session_checkpoint_create(mut s, "before_charge")?
+        let (ok1, r1) = session_invoke_method_channel(mut s, "app/payments", "charge", "{\"amount\":100}")
+        assert ok1 && r1 == "{\"ok\":true,\"tx\":\"tx_99\"}"
+        let (ok2, r2) = session_invoke_method_channel(mut s, "app/payments", "unknown", "{}")
+        assert !ok2 && r2.contains("MissingPluginException")
+        assert s.phase6.flutter_method_calls.len() == 2u64
+        session_checkpoint_rewind(mut s, cp)?
+        assert s.phase6.flutter_method_calls.len() == 0u64
+    }
+}
+
+
+test "phase6_hbc_vm_string_and_equality_builtins" {
+    assert hbc_str_lower("BloodSim HBC v96") == "bloodsim hbc v96"
+    assert hbc_str_upper("BloodSim hbc") == "BLOODSIM HBC"
+    assert hbc_val_strict_eq(HbcVal.Int(42i64), HbcVal.Int(42i64))
+    assert !hbc_val_strict_eq(HbcVal.Int(42i64), HbcVal.Str("42"))
+    assert hbc_val_strict_eq(HbcVal.Str("ok"), HbcVal.Str("ok"))
+    assert hbc_val_to_i64(HbcVal.Bool(true)) == 1i64
+    assert hbc_val_to_i64(HbcVal.Int(99i64)) == 99i64
+}
