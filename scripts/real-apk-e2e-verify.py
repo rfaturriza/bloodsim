@@ -744,6 +744,409 @@ def verify_multiscreen_shop(bloodsim, shop_apk):
         proc.wait(timeout=5)
 
 
+
+# ---------- Complex XML (ConstraintLayout + CardView + RecyclerView) ----------
+
+FEED_MANIFEST_XML = """<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="com.bloodsim.feed">
+    <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="35" />
+    <application android:label="BloodSim Complex XML Feed">
+        <activity android:name=".FeedActivity" android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>
+"""
+
+FEED_LAYOUT_XML = """<?xml version="1.0" encoding="utf-8"?>
+<androidx.constraintlayout.widget.ConstraintLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent">
+    <androidx.cardview.widget.CardView
+        android:id="@+id/header_card"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content">
+        <TextView
+            android:id="@+id/lbl_feed_title"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="ConstraintLayout + RecyclerView Feed" />
+    </androidx.cardview.widget.CardView>
+    <Button
+        android:id="@+id/btn_scroll_8"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:text="Scroll to #8" />
+    <androidx.recyclerview.widget.RecyclerView
+        android:id="@+id/rv_feed"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent" />
+</androidx.constraintlayout.widget.ConstraintLayout>
+"""
+
+RV_STUB_JAVA = """package androidx.recyclerview.widget;
+import android.content.Context;
+import android.view.View;
+public class RecyclerView extends View {
+    public RecyclerView(Context c) { super(c); }
+    public static class LayoutManager {}
+    public static abstract class Adapter {
+        public abstract int getItemCount();
+        public abstract String getItemLabel(int position);
+    }
+    public void setLayoutManager(LayoutManager lm) {}
+    public void setAdapter(Adapter a) {}
+    public void scrollToPosition(int pos) {}
+}
+"""
+
+LM_STUB_JAVA = """package androidx.recyclerview.widget;
+import android.content.Context;
+public class LinearLayoutManager extends RecyclerView.LayoutManager {
+    public LinearLayoutManager(Context c) {}
+}
+"""
+
+FEED_ACTIVITY_JAVA = """package com.bloodsim.feed;
+
+import android.app.Activity;
+import android.os.Bundle;
+import android.view.View;
+import android.widget.Button;
+import androidx.recyclerview.widget.LinearLayoutManager;
+import androidx.recyclerview.widget.RecyclerView;
+
+public class FeedActivity extends Activity {
+    private static class FeedAdapter extends RecyclerView.Adapter {
+        @Override
+        public int getItemCount() {
+            return 15;
+        }
+        @Override
+        public String getItemLabel(int position) {
+            return "Article #" + position;
+        }
+    }
+
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        setContentView(R.layout.activity_feed);
+
+        final RecyclerView rv = (RecyclerView) findViewById(R.id.rv_feed);
+        rv.setLayoutManager(new LinearLayoutManager(this));
+        rv.setAdapter(new FeedAdapter());
+
+        Button btnScroll = (Button) findViewById(R.id.btn_scroll_8);
+        btnScroll.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                rv.scrollToPosition(8);
+            }
+        });
+    }
+}
+"""
+
+# ---------- Complex Jetpack Compose (LazyColumn + Row + Column + Card + NavController) ----------
+
+COMPOSE_MANIFEST_XML = """<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="com.bloodsim.composeapp">
+    <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="35" />
+    <application android:label="BloodSim Compose LazyColumn">
+        <activity android:name=".ComposeMainActivity" android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>
+"""
+
+COMPOSE_STUBS = {
+    "kotlin/jvm/functions/Function0.java": "package kotlin.jvm.functions; public interface Function0 { Object invoke(); }",
+    "kotlin/jvm/functions/Function1.java": "package kotlin.jvm.functions; public interface Function1 { Object invoke(Object a); }",
+    "kotlin/jvm/functions/Function2.java": "package kotlin.jvm.functions; public interface Function2 { Object invoke(Object a, Object b); }",
+    "kotlin/jvm/functions/Function3.java": "package kotlin.jvm.functions; public interface Function3 { Object invoke(Object a, Object b, Object c); }",
+    "kotlin/jvm/functions/Function4.java": "package kotlin.jvm.functions; public interface Function4 { Object invoke(Object a, Object b, Object c, Object d); }",
+    "androidx/compose/runtime/Composer.java": "package androidx.compose.runtime; public interface Composer {}",
+    "androidx/compose/ui/Modifier.java": "package androidx.compose.ui; public interface Modifier { Modifier Companion = new Modifier() {}; }",
+    "androidx/compose/ui/platform/TestTagKt.java": "package androidx.compose.ui.platform; import androidx.compose.ui.Modifier; public class TestTagKt { public static Modifier testTag(Modifier m, String tag) { return m; } }",
+    "androidx/activity/compose/ComponentActivityKt.java": "package androidx.activity.compose; import android.app.Activity; import kotlin.jvm.functions.Function2; public class ComponentActivityKt { public static void setContent(Activity a, Object parent, Function2 content) {} }",
+    "androidx/compose/foundation/layout/ColumnKt.java": "package androidx.compose.foundation.layout; import kotlin.jvm.functions.Function3; public class ColumnKt { public static void Column(Object m, Function3 content, Object c, int ch) {} }",
+    "androidx/compose/foundation/layout/RowKt.java": "package androidx.compose.foundation.layout; import kotlin.jvm.functions.Function3; public class RowKt { public static void Row(Object m, Function3 content, Object c, int ch) {} }",
+    "androidx/compose/material3/CardKt.java": "package androidx.compose.material3; import kotlin.jvm.functions.Function3; public class CardKt { public static void Card(Object m, Function3 content, Object c, int ch) {} }",
+    "androidx/compose/material3/TextKt.java": "package androidx.compose.material3; import androidx.compose.ui.Modifier; public class TextKt { public static void Text(String text, Modifier m, Object c, int ch) {} }",
+    "androidx/compose/material3/ButtonKt.java": "package androidx.compose.material3; import androidx.compose.ui.Modifier; import kotlin.jvm.functions.Function0; import kotlin.jvm.functions.Function3; public class ButtonKt { public static void Button(Function0 onClick, Modifier m, boolean en, Object sh, Object col, Object el, Object bo, Object cp, Object is, Function3 content, Object c, int ch) {} }",
+    "androidx/compose/foundation/lazy/LazyListScope.java": "package androidx.compose.foundation.lazy; import kotlin.jvm.functions.Function3; import kotlin.jvm.functions.Function4; public interface LazyListScope { void item(Object key, Object ct, Function3 content); void items(int count, Object key, Object ct, Function4 itemContent); }",
+    "androidx/compose/foundation/lazy/LazyDslKt.java": "package androidx.compose.foundation.lazy; import kotlin.jvm.functions.Function1; public class LazyDslKt { public static void LazyColumn(Object m, Object st, Object cp, boolean rev, Object va, Object ha, Object fb, boolean usr, Function1 content, Object c, int ch, int def) {} }",
+    "androidx/navigation/NavController.java": "package androidx.navigation; public class NavController { public void navigate(String route) {} public boolean popBackStack() { return true; } public String getCurrentRoute() { return \"\"; } }",
+}
+
+COMPOSE_MAIN_JAVA = """package com.bloodsim.composeapp;
+
+import android.app.Activity;
+import android.os.Bundle;
+import androidx.activity.compose.ComponentActivityKt;
+import androidx.compose.foundation.layout.ColumnKt;
+import androidx.compose.foundation.layout.RowKt;
+import androidx.compose.foundation.lazy.LazyDslKt;
+import androidx.compose.foundation.lazy.LazyListScope;
+import androidx.compose.material3.ButtonKt;
+import androidx.compose.material3.CardKt;
+import androidx.compose.material3.TextKt;
+import androidx.compose.ui.Modifier;
+import androidx.compose.ui.platform.TestTagKt;
+import androidx.navigation.NavController;
+import kotlin.jvm.functions.Function0;
+import kotlin.jvm.functions.Function1;
+import kotlin.jvm.functions.Function2;
+import kotlin.jvm.functions.Function3;
+import kotlin.jvm.functions.Function4;
+
+public class ComposeMainActivity extends Activity {
+    private NavController nav = new NavController();
+
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        nav.navigate("home");
+
+        ComponentActivityKt.setContent(this, null, new Function2() {
+            @Override
+            public Object invoke(Object composer, Object changed) {
+                ColumnKt.Column(Modifier.Companion, new Function3() {
+                    @Override
+                    public Object invoke(Object colScope, Object c1, Object ch1) {
+                        RowKt.Row(Modifier.Companion, new Function3() {
+                            @Override
+                            public Object invoke(Object rowScope, Object c2, Object ch2) {
+                                TextKt.Text("Route: " + nav.getCurrentRoute(), TestTagKt.testTag(Modifier.Companion, "lbl_route"), c2, 0);
+                                ButtonKt.Button(new Function0() {
+                                    @Override
+                                    public Object invoke() {
+                                        if ("home".equals(nav.getCurrentRoute())) {
+                                            nav.navigate("settings");
+                                        } else {
+                                            nav.popBackStack();
+                                        }
+                                        return null;
+                                    }
+                                }, TestTagKt.testTag(Modifier.Companion, "btn_toggle_route"), true, null, null, null, null, null, null, new Function3() {
+                                    @Override
+                                    public Object invoke(Object bs, Object c3, Object ch3) {
+                                        TextKt.Text("Toggle Route", Modifier.Companion, c3, 0);
+                                        return null;
+                                    }
+                                }, c2, 0);
+                                return null;
+                            }
+                        }, c1, 0);
+
+                        CardKt.Card(Modifier.Companion, new Function3() {
+                            @Override
+                            public Object invoke(Object cardScope, Object c4, Object ch4) {
+                                LazyDslKt.LazyColumn(Modifier.Companion, null, null, false, null, null, null, true, new Function1() {
+                                    @Override
+                                    public Object invoke(Object scopeObj) {
+                                        LazyListScope scope = (LazyListScope) scopeObj;
+                                        scope.item(null, null, new Function3() {
+                                            @Override
+                                            public Object invoke(Object is, Object c5, Object ch5) {
+                                                TextKt.Text("Lazy Header", TestTagKt.testTag(Modifier.Companion, "lazy_header"), c5, 0);
+                                                return null;
+                                            }
+                                        });
+                                        scope.items(6, null, null, new Function4() {
+                                            @Override
+                                            public Object invoke(Object is, Object idxObj, Object c6, Object ch6) {
+                                                int idx = ((Integer) idxObj).intValue();
+                                                TextKt.Text("Row #" + idx, TestTagKt.testTag(Modifier.Companion, "lazy_row_" + idx), c6, 0);
+                                                return null;
+                                            }
+                                        });
+                                        return null;
+                                    }
+                                }, c4, 0, 0);
+                                return null;
+                            }
+                        }, c1, 0);
+                        return null;
+                    }
+                }, composer, 0);
+                return null;
+            }
+        });
+    }
+}
+"""
+
+
+def build_complex_xml_feed_apk(work_dir, aapt2, d8, android_jar):
+    res_dir = os.path.join(work_dir, "res", "layout")
+    src_root = os.path.join(work_dir, "src")
+    gen_dir = os.path.join(work_dir, "gen")
+    cls_dir = os.path.join(work_dir, "classes")
+    dex_dir = os.path.join(work_dir, "dex")
+    for d in (res_dir, os.path.join(src_root, "com", "bloodsim", "feed"), os.path.join(src_root, "androidx", "recyclerview", "widget"), gen_dir, cls_dir, dex_dir):
+        os.makedirs(d, exist_ok=True)
+
+    manifest_path = os.path.join(work_dir, "AndroidManifest.xml")
+    with open(manifest_path, "w", encoding="utf-8") as f:
+        f.write(FEED_MANIFEST_XML)
+    with open(os.path.join(res_dir, "activity_feed.xml"), "w", encoding="utf-8") as f:
+        f.write(FEED_LAYOUT_XML)
+
+    rv_j = os.path.join(src_root, "androidx", "recyclerview", "widget", "RecyclerView.java")
+    lm_j = os.path.join(src_root, "androidx", "recyclerview", "widget", "LinearLayoutManager.java")
+    act_j = os.path.join(src_root, "com", "bloodsim", "feed", "FeedActivity.java")
+    for pth, content in ((rv_j, RV_STUB_JAVA), (lm_j, LM_STUB_JAVA), (act_j, FEED_ACTIVITY_JAVA)):
+        with open(pth, "w", encoding="utf-8") as f:
+            f.write(content)
+
+    flat_zip = os.path.join(work_dir, "res.zip")
+    base_apk = os.path.join(work_dir, "complex-xml-feed.apk")
+    subprocess.run([aapt2, "compile", "--dir", os.path.join(work_dir, "res"), "-o", flat_zip], check=True)
+    subprocess.run([
+        aapt2, "link", "-I", android_jar, "--manifest", manifest_path,
+        "--java", gen_dir, "-o", base_apk, flat_zip,
+    ], check=True)
+
+    r_java = os.path.join(gen_dir, "com", "bloodsim", "feed", "R.java")
+    subprocess.run([
+        "javac", "-source", "1.8", "-target", "1.8",
+        "-classpath", android_jar, "-d", cls_dir, r_java, rv_j, lm_j, act_j,
+    ], check=True)
+
+    # Exclude stub androidx classes from DEX so RecyclerView/LinearLayoutManager dispatch to BloodSim native bridge
+    class_files = [
+        cf for cf in glob.glob(os.path.join(cls_dir, "**", "*.class"), recursive=True)
+        if os.sep + "androidx" + os.sep not in cf
+    ]
+    subprocess.run([d8, "--lib", android_jar, "--output", dex_dir] + class_files, check=True)
+    with zipfile.ZipFile(base_apk, "a") as zf:
+        zf.write(os.path.join(dex_dir, "classes.dex"), "classes.dex")
+    return base_apk
+
+
+def build_complex_compose_apk(work_dir, aapt2, d8, android_jar):
+    src_root = os.path.join(work_dir, "src")
+    cls_dir = os.path.join(work_dir, "classes")
+    dex_dir = os.path.join(work_dir, "dex")
+    for d in (os.path.join(src_root, "com", "bloodsim", "composeapp"), cls_dir, dex_dir):
+        os.makedirs(d, exist_ok=True)
+
+    manifest_path = os.path.join(work_dir, "AndroidManifest.xml")
+    with open(manifest_path, "w", encoding="utf-8") as f:
+        f.write(COMPOSE_MANIFEST_XML)
+
+    stub_files = []
+    for rel, content in COMPOSE_STUBS.items():
+        fp = os.path.join(src_root, rel)
+        os.makedirs(os.path.dirname(fp), exist_ok=True)
+        with open(fp, "w", encoding="utf-8") as f:
+            f.write(content)
+        stub_files.append(fp)
+
+    act_j = os.path.join(src_root, "com", "bloodsim", "composeapp", "ComposeMainActivity.java")
+    with open(act_j, "w", encoding="utf-8") as f:
+        f.write(COMPOSE_MAIN_JAVA)
+
+    base_apk = os.path.join(work_dir, "complex-compose.apk")
+    subprocess.run([aapt2, "link", "-I", android_jar, "--manifest", manifest_path, "-o", base_apk], check=True)
+    subprocess.run([
+        "javac", "-source", "1.8", "-target", "1.8",
+        "-classpath", android_jar, "-d", cls_dir,
+    ] + stub_files + [act_j], check=True)
+
+    # Keep only app classes in DEX so Compose/NavController calls route to BloodSim's Compose bridge
+    class_files = [
+        cf for cf in glob.glob(os.path.join(cls_dir, "**", "*.class"), recursive=True)
+        if os.sep + "com" + os.sep + "bloodsim" + os.sep in cf
+    ]
+    subprocess.run([d8, "--lib", android_jar, "--output", dex_dir] + class_files, check=True)
+    with zipfile.ZipFile(base_apk, "a") as zf:
+        zf.write(os.path.join(dex_dir, "classes.dex"), "classes.dex")
+    return base_apk
+
+
+def verify_complex_xml_feed(bloodsim, feed_apk):
+    proc = subprocess.Popen(
+        [bloodsim, "run", feed_apk, "--headless", "--mcp"],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    try:
+        proc.stdin.write(json.dumps({
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "feed-e2e", "version": "1.0"}},
+        }) + "\n")
+        proc.stdin.flush()
+        proc.stdout.readline()
+
+        t0 = mcp_call(proc, 2, "ui_tree")
+        texts0 = [n["text"] for n in t0["nodes"]]
+        assert "ConstraintLayout + RecyclerView Feed" in texts0, texts0
+        assert "Article #0" in texts0 and "Article #4" in texts0, texts0
+        assert "Article #8" not in texts0, texts0
+
+        cp0 = mcp_call(proc, 3, "checkpoint_create", {"label": "rv_top"})["checkpoint_id"]
+        assert mcp_call(proc, 4, "tap", {"node_id": "btn_scroll_8"})["hit"] is True
+        t1 = mcp_call(proc, 5, "ui_tree")
+        texts1 = [n["text"] for n in t1["nodes"]]
+        assert "Article #8" in texts1 and "Article #12" in texts1, texts1
+        assert "Article #0" not in texts1, texts1
+
+        mcp_call(proc, 6, "checkpoint_rewind", {"checkpoint_id": cp0})
+        t2 = mcp_call(proc, 7, "ui_tree")
+        texts2 = [n["text"] for n in t2["nodes"]]
+        assert "Article #0" in texts2 and "Article #8" not in texts2, texts2
+    finally:
+        proc.stdin.close()
+        proc.wait(timeout=5)
+
+
+def verify_complex_compose(bloodsim, compose_apk):
+    proc = subprocess.Popen(
+        [bloodsim, "run", compose_apk, "--headless", "--mcp"],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    try:
+        proc.stdin.write(json.dumps({
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "compose-e2e", "version": "1.0"}},
+        }) + "\n")
+        proc.stdin.flush()
+        proc.stdout.readline()
+
+        t0 = mcp_call(proc, 2, "ui_tree")
+        by_tag0 = {n["test_tag"]: n["text"] for n in t0["nodes"] if n["test_tag"]}
+        assert by_tag0.get("lbl_route") == "Route: home", by_tag0
+        assert by_tag0.get("lazy_header") == "Lazy Header", by_tag0
+        assert by_tag0.get("lazy_row_0") == "Row #0", by_tag0
+        assert by_tag0.get("lazy_row_5") == "Row #5", by_tag0
+
+        # Tap Compose Button inside Row -> NavController.navigate("settings") + recomposition
+        assert mcp_call(proc, 3, "tap", {"node_id": "btn_toggle_route"})["hit"] is True
+        t1 = mcp_call(proc, 4, "ui_tree")
+        by_tag1 = {n["test_tag"]: n["text"] for n in t1["nodes"] if n["test_tag"]}
+        assert by_tag1.get("lbl_route") == "Route: settings", by_tag1
+
+        # Tap again -> NavController.popBackStack() -> back to "home"
+        assert mcp_call(proc, 5, "tap", {"node_id": "btn_toggle_route"})["hit"] is True
+        t2 = mcp_call(proc, 6, "ui_tree")
+        by_tag2 = {n["test_tag"]: n["text"] for n in t2["nodes"] if n["test_tag"]}
+        assert by_tag2.get("lbl_route") == "Route: home", by_tag2
+    finally:
+        proc.stdin.close()
+        proc.wait(timeout=5)
+
+
 def main():
     parser = argparse.ArgumentParser(description="Verify real Android XML APKs (single + 3-screen multi-Activity) E2E in bloodsim")
     parser.add_argument("--bloodsim", default="/tmp/bloodsim", help="Path to bloodsim binary")
@@ -816,6 +1219,14 @@ def main():
         # Complex 3-screen E-Commerce Multi-Activity E2E
         verify_multiscreen_shop(args.bloodsim, shop_apk)
 
+        # Complex XML (ConstraintLayout + CardView + RecyclerView + scrollToPosition + CoW rewind)
+        feed_apk = build_complex_xml_feed_apk(os.path.join(tmp, "feed"), aapt2, d8, android_jar)
+        verify_complex_xml_feed(args.bloodsim, feed_apk)
+
+        # Complex Jetpack Compose (Column + Row + Card + LazyColumn/items + NavController)
+        compose_apk = build_complex_compose_apk(os.path.join(tmp, "compose"), aapt2, d8, android_jar)
+        verify_complex_compose(args.bloodsim, compose_apk)
+
         # Verify fail-closed bloodsim test
         p_ok = subprocess.run([args.bloodsim, "test", xml_apk], capture_output=True, text=True)
         assert p_ok.returncode == 0 and "PASS test: passed=1/1 failed=0" in p_ok.stdout, (p_ok.returncode, p_ok.stdout, p_ok.stderr)
@@ -826,7 +1237,7 @@ def main():
         p_fail = subprocess.run([args.bloodsim, "test", empty_apk], capture_output=True, text=True)
         assert p_fail.returncode != 0 and "FAIL test: passed=0/1 failed=1" in p_fail.stdout, (p_fail.returncode, p_fail.stdout, p_fail.stderr)
 
-    print("PASS real-apk-e2e-verify: single_xml=OK multiscreen_3act_shop=OK (Intent+Extras+CheckBox+Promo+CrossScreenRewind+DoubleFinish) empty_apk=FAIL_CLOSED")
+    print("PASS real-apk-e2e-verify: single_xml=OK multiscreen_3act_shop=OK constraint_rv_feed=OK compose_lazycol_row_nav=OK empty_apk=FAIL_CLOSED")
     return 0
 
 

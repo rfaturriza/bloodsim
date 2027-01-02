@@ -275,6 +275,18 @@ fn classify_widget_role(simple_name: str) -> (bool, str, bool, i32) {
     {
         return (true, "text", false, -1)
     }
+    if simple_name == "RecyclerView"
+        || simple_name == "ListView"
+        || simple_name == "GridView"
+    {
+        return (true, "list", true, -1)
+    }
+    if simple_name == "WebView" {
+        return (true, "webview", true, -1)
+    }
+    if simple_name == "ImageView" || simple_name == "AppCompatImageView" {
+        return (true, "image", false, -1)
+    }
     (false, "", false, -1)
 }
 

@@ -25,3 +25,4 @@ This directory holds automation scripts for **Phase 0–5+** ([docs/PLAN.md](../
 | [`render-package-manifests.py`](render-package-manifests.py) | Phase 8+ | Ready | Renders verified Homebrew (`bloodsim.rb`), Scoop (`bloodsim.json`), and Winget (`rfaturriza.bloodsim.yaml`) manifests with release SHA-256 checksums |
 
 All benchmark runs must interleave baseline and candidate executions to eliminate machine-load bias.
+- `oss-apk-smoke.py`: Downloads pinned open-source AndroidX, Flutter 3.24+/3.27+, and React Native Hermes APKs to temp storage (ADR-0006 compliant) and verifies `bloodsim compat` + native ABI symbol checks.

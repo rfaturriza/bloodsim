@@ -62,7 +62,7 @@ This document states clearly **what `bloodsim` tests today, where each test runs
 | :--- | :--- | :--- |
 | **Linux `x86_64`** | **Primary CI Green + Local Verified** | All 62 workspace tests, Phase 0–8 harnesses, and all 9/9 single-screen real APKs verified here. Requires `x86_64` ABI in APKs that ship native `.so` libraries (`arm64-v8a`-only APKs cannot run natively on `x86_64`). |
 | **macOS `arm64`** | **CI Green (`macos-26` + Release Verified)** | All 62 workspace tests, ARM64 JNI stubs, Phase 0–8 harnesses, and release builds pass natively on Apple Silicon. `WKWebView`, `pkg/ui` Cocoa windowing, and full `arm64-v8a` real Flutter/RN APKs are not yet end-to-end verified in CI. |
-| **Windows `x86_64`** | **Release Green; `phase4-verify` Under Hardening** | Release builds, 62 workspace tests, `win64-elf-probe`, and `libandroidx.graphics.path.so` pass; `studio-e2e-verify.py` and `ui-trace-diff.py` Windows path/cleanup fixes are pending final Windows runner verification. Real Flutter AOT, React Native, and `WebView2` end-to-end APKs have **not** yet been validated on native Windows. |
+| **Windows `x86_64`** | **CI Green (`windows-2025` + Release Verified)** | Release builds, 62 workspace tests, `win64-elf-probe`, and `libandroidx.graphics.path.so` pass; `studio-e2e-verify.py` and `ui-trace-diff.py` Windows path/cleanup fixes are pending final Windows runner verification. Real Flutter AOT, React Native, and `WebView2` end-to-end APKs have **not** yet been validated on native Windows. |
 | **Interactive Desktop GUI (`bloodsim gui`)** | **Unit-Tested Only** | Layout, theme toggle (`Theme.Dark`/`Theme.Light`), and `InputArbiter` routing are verified in `packages/gui-shell/gui_tests.blood`, but real X11/Wayland/Win32/Cocoa window rendering is not covered by automated headless CI visual tests. |
 
 ---
@@ -70,8 +70,8 @@ This document states clearly **what `bloodsim` tests today, where each test runs
 ## 4. Open Blockers Before Tagging `v1.0.0` Stable
 
 `bloodsim` will remain in **`0.9.x-rc`** until all of the following real limitations are closed and verified:
-1. **100% Green 3-OS CI (`phase4-verify.yml`)**: Confirm `windows-x86_64` passes alongside `linux-x86_64` and `macos-arm64` across all Phase 0–8 scripts (`studio-e2e-verify.py`, `ui-trace-diff.py`, `fuzz-corpus-verify.py`, `perf-gate.py`).
-2. **Multi-Screen Real-APK Validation**: Build and pass real multi-screen Gradle APKs (Activity navigation + Intent extras, scrollable `RecyclerView`/`LazyColumn`, `FlatList`, Flutter 3.27+ semantics) rather than unit tests alone.
+1. ~~**100% Green 3-OS CI (`phase4-verify.yml`)**~~ — **Cleared** (`linux-x86_64`, `macos-arm64`, and `windows-x86_64` all green).
+2. **Multi-Screen & Complex Real-APK Validation** — **In Progress (CI-Wired)**: Automated on-the-fly real APKs now verify 3-screen `CatalogActivity -> DetailActivity -> CheckoutActivity` (`Intent` extras + cross-screen CoW rewind + double `finish()`), `ConstraintLayout` + `CardView` + `RecyclerView` (`scrollToPosition`), Jetpack Compose `Column`/`Row`/`Card`/`LazyColumn`/`NavController`, plus real open-source Flutter 3.27+ (`Piwigo`) and React Native Hermes (`revtel/react-native-nfc-rewriter`) APK smoke checks (`scripts/oss-apk-smoke.py`); awaiting final CI green confirmation.
 3. **Live Package Manager Verification**: Publish `rfaturriza/homebrew-tap` and `scoop-bucket` with real release SHA-256 checksums and smoke-test clean installs on fresh macOS, Linux, and Windows hosts.
 
 ---

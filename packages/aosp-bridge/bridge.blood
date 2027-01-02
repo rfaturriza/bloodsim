@@ -226,6 +226,10 @@ pub fn open_session(package_name: str, initial_wall_ns: u64) -> SimSession needs
     vm_core.vm_register_builtin_super(mut vm, "Landroid/widget/ToggleButton;", "Landroid/widget/CompoundButton;")
     vm_core.vm_register_builtin_super(mut vm, "Landroid/widget/ImageView;", "Landroid/view/View;")
     vm_core.vm_register_builtin_super(mut vm, "Landroid/widget/ImageButton;", "Landroid/widget/ImageView;")
+    vm_core.vm_register_builtin_super(mut vm, "Landroidx/recyclerview/widget/RecyclerView;", "Landroid/view/View;")
+    vm_core.vm_register_builtin_super(mut vm, "Landroid/widget/ListView;", "Landroid/view/View;")
+    vm_core.vm_register_builtin_super(mut vm, "Landroidx/constraintlayout/widget/ConstraintLayout;", "Landroid/view/View;")
+    vm_core.vm_register_builtin_super(mut vm, "Landroidx/cardview/widget/CardView;", "Landroid/view/View;")
     vm_core.vm_register_builtin_super(mut vm, "Ljava/lang/Integer;", "Ljava/lang/Number;")
     vm_core.vm_register_builtin_interface(mut vm, "Ljava/lang/String;", "Ljava/lang/CharSequence;")
     vm_core.vm_register_builtin_interface(mut vm, "Ljava/lang/StringBuilder;", "Ljava/lang/CharSequence;")
@@ -2079,6 +2083,91 @@ fn handle_native_call(
             }
             return vm_core.Val.Int(0)
         }
+        if method_name == "setLayoutManager" {
+            return vm_core.Val.Int(0)
+        }
+        if method_name == "setAdapter" && args.len() >= 2u64 {
+            let adapter_ref = vm_core.val_as_ref(args[1])
+            let list_tag = match lookup_u32_pair(s.view_obj_to_node, vref) {
+                .Some(nid) => {
+                    let t = "list_${nid}"
+                    let vi: u64 = 0u64
+                    while vi < s.views.len() {
+                        if s.views[vi].node_id == nid && s.views[vi].test_tag.len() > 0u64 {
+                            t = s.views[vi].test_tag.clone()
+                            break
+                        }
+                        vi += 1u64
+                    }
+                    t
+                },
+                .None => "recycler_view",
+            }
+            let items: Vec<str> = Vec.new()
+            if adapter_ref != vm_core.NULL_REF {
+                let acid = vm_core.obj_class_id(s.vm.heap, adapter_ref).to_u64()
+                if acid < s.vm.classes.len() {
+                    let acls = s.vm.classes[acid].name.clone()
+                    let cnt: i32 = 0
+                    match session_invoke_nested_val(mut s, acls, "getItemCount", "I", [vm_core.Val.Ref(adapter_ref)])? {
+                        .Some(v) => { cnt = vm_core.val_as_int(v) },
+                        .None => {
+                            match session_invoke_nested_val(mut s, acls, "getCount", "I", [vm_core.Val.Ref(adapter_ref)])? {
+                                .Some(v2) => { cnt = vm_core.val_as_int(v2) },
+                                .None => {},
+                            }
+                        },
+                    }
+                    let cap = if cnt > 50 { 50 } else if cnt < 0 { 0 } else { cnt }
+                    let ii: i32 = 0
+                    while ii < cap {
+                        let lbl = "Item ${ii}"
+                        match session_invoke_nested_val(mut s, acls, "getItemLabel", "LI", [vm_core.Val.Ref(adapter_ref), vm_core.Val.Int(ii)])? {
+                            .Some(lv) => {
+                                let ls = format_val_for_str(s, lv)
+                                if ls.len() > 0u64 { lbl = ls }
+                            },
+                            .None => {
+                                match session_invoke_nested_val(mut s, acls, "getItem", "LI", [vm_core.Val.Ref(adapter_ref), vm_core.Val.Int(ii)])? {
+                                    .Some(lv2) => {
+                                        let ls2 = format_val_for_str(s, lv2)
+                                        if ls2.len() > 0u64 { lbl = ls2 }
+                                    },
+                                    .None => {},
+                                }
+                            },
+                        }
+                        items.push(lbl)
+                        ii += 1
+                    }
+                }
+            }
+            if items.len() > 0u64 {
+                session_bind_virtual_list(mut s, list_tag, "view", items, 5u32)
+            }
+            return vm_core.Val.Int(0)
+        }
+        if (method_name == "scrollToPosition" || method_name == "smoothScrollToPosition" || method_name == "setSelection") && args.len() >= 2u64 {
+            let pos = vm_core.val_as_int(args[1])
+            let off: u32 = if pos < 0 { 0u32 } else { pos.to_u32() }
+            let list_tag = match lookup_u32_pair(s.view_obj_to_node, vref) {
+                .Some(nid) => {
+                    let t = "list_${nid}"
+                    let vi: u64 = 0u64
+                    while vi < s.views.len() {
+                        if s.views[vi].node_id == nid && s.views[vi].test_tag.len() > 0u64 {
+                            t = s.views[vi].test_tag.clone()
+                            break
+                        }
+                        vi += 1u64
+                    }
+                    t
+                },
+                .None => "recycler_view",
+            }
+            let _ = session_scroll_virtual_list(mut s, list_tag, off.to_i32())
+            return vm_core.Val.Int(0)
+        }
         if method_name == "isEnabled" {
             match lookup_u32_pair(s.view_obj_to_node, vref) {
                 .Some(nid) => {
@@ -2669,6 +2758,92 @@ fn handle_native_call(
             return vm_core.Val.Int(0)
         }
     }
+    if class_name == "Landroidx/compose/foundation/lazy/LazyDslKt;" {
+        if method_name == "LazyColumn" || method_name == "LazyRow" {
+            ensure_compose_singletons(mut s)
+            let scope_cid = vm_core.vm_ensure_class_id(mut s.vm, "Landroidx/compose/foundation/lazy/LazyListScope;", 0u8)
+            let scope_ref = vm_core.alloc_object(mut s.vm.heap, scope_cid, 1u64)
+            // Find the content Function1<LazyListScope, Unit> argument (typically args[8] or last Ref before composer)
+            let content_ref = vm_core.NULL_REF
+            if args.len() >= 9u64 {
+                content_ref = vm_core.val_as_ref(args[8])
+            }
+            if content_ref == vm_core.NULL_REF {
+                let ci = args.len()
+                while ci > 0u64 {
+                    ci -= 1u64
+                    match args[ci] {
+                        .Ref(r) => {
+                            if r != vm_core.NULL_REF && r != s.compose_composer_ref {
+                                content_ref = r
+                                break
+                            }
+                        },
+                        _ => {},
+                    }
+                }
+            }
+            if content_ref != vm_core.NULL_REF {
+                session_invoke_compose_fn1(mut s, content_ref, scope_ref)?
+            }
+            return vm_core.Val.Int(0)
+        }
+    }
+    if class_name == "Landroidx/compose/foundation/lazy/LazyListScope;" {
+        if method_name == "item" && args.len() >= 2u64 {
+            ensure_compose_singletons(mut s)
+            let content_ref = vm_core.val_as_ref(args[args.len() - 1u64])
+            if content_ref != vm_core.NULL_REF {
+                session_invoke_compose_fn3(mut s, content_ref, vm_core.NULL_REF, s.compose_composer_ref, 0)?
+            }
+            return vm_core.Val.Int(0)
+        }
+        if method_name == "items" && args.len() >= 3u64 {
+            ensure_compose_singletons(mut s)
+            let count = vm_core.val_as_int(args[1])
+            let cap = if count > 20 { 20 } else if count < 0 { 0 } else { count }
+            let item_fn = vm_core.val_as_ref(args[args.len() - 1u64])
+            if item_fn != vm_core.NULL_REF {
+                let ii: i32 = 0
+                while ii < cap {
+                    session_invoke_compose_fn4(mut s, item_fn, vm_core.NULL_REF, ii, s.compose_composer_ref, 0)?
+                    ii += 1
+                }
+            }
+            return vm_core.Val.Int(0)
+        }
+    }
+    if (class_name == "Landroidx/compose/foundation/layout/ColumnKt;" && method_name == "Column")
+        || (class_name == "Landroidx/compose/foundation/layout/RowKt;" && method_name == "Row")
+        || (class_name == "Landroidx/compose/foundation/layout/BoxKt;" && method_name == "Box")
+        || (class_name == "Landroidx/compose/material3/CardKt;" && method_name == "Card")
+        || (class_name == "Landroidx/compose/material3/SurfaceKt;" && method_name == "Surface")
+        || (class_name == "Landroidx/compose/material3/ScaffoldKt;" && method_name == "Scaffold")
+    {
+        ensure_compose_singletons(mut s)
+        let content_ref = vm_core.NULL_REF
+        let ci = args.len()
+        while ci > 0u64 {
+            ci -= 1u64
+            match args[ci] {
+                .Ref(r) => {
+                    if r != vm_core.NULL_REF && r != s.compose_composer_ref {
+                        content_ref = r
+                        break
+                    }
+                },
+                _ => {},
+            }
+        }
+        if content_ref != vm_core.NULL_REF {
+            if class_name == "Landroidx/compose/material3/SurfaceKt;" {
+                session_invoke_compose_fn2(mut s, content_ref, s.compose_composer_ref, 0)?
+            } else {
+                session_invoke_compose_fn3(mut s, content_ref, vm_core.NULL_REF, s.compose_composer_ref, 0)?
+            }
+        }
+        return vm_core.Val.Int(0)
+    }
     if class_name == "Landroidx/compose/runtime/ComposablesKt;"
         || class_name == "Landroidx/compose/foundation/layout/ColumnKt;"
         || class_name == "Landroidx/compose/foundation/layout/RowKt;"
@@ -2899,6 +3074,77 @@ fn session_invoke_compose_fn1(mut s: SimSession, fn_ref: u32, arg_ref: u32) need
     }
 }
 
+fn session_invoke_nested_val(
+    mut s: SimSession,
+    class_name: str,
+    method_name: str,
+    proto: str,
+    args: [vm_core.Val],
+) -> Option<vm_core.Val> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let saved_depth = s.vm.frames.len()
+    let prepared = try {
+        vm_core.vm_prepare_call(mut s.vm, class_name, method_name, proto, args)?
+        true
+    } catch {
+        vm_core.VmError.MethodNotFound(_) => false,
+        vm_core.VmError.ClassNotFound(_) => false,
+        _ => false,
+    }
+    if !prepared {
+        return Option.None
+    }
+    let out_val = vm_core.Val.Int(0)
+    let done = false
+    while !done && s.vm.frames.len() > saved_depth {
+        let st = try {
+            vm_core.vm_step(mut s.vm)?
+        } catch {
+            _ => {
+                while s.vm.frames.len() > saved_depth {
+                    try { let _ = s.vm.frames.pop()? } catch { std.NotFound => break }
+                }
+                return Option.None
+            },
+        }
+        match st {
+            .Returned(v) => {
+                out_val = v
+                if s.vm.frames.len() <= saved_depth {
+                    done = true
+                }
+            },
+            .Thrown(_) => {
+                while s.vm.frames.len() > saved_depth {
+                    try { let _ = s.vm.frames.pop()? } catch { std.NotFound => break }
+                }
+                return Option.None
+            },
+            .NativeCall { class_name: cn, method_name: mn, proto: p, args: nargs } => {
+                let nret = try {
+                    handle_native_call(mut s, cn, mn, p, nargs)?
+                } catch {
+                    _ => vm_core.Val.Int(0),
+                }
+                vm_core.vm_resume_native(mut s.vm, nret)
+            },
+        }
+    }
+    Option.Some(out_val)
+}
+
+fn session_invoke_compose_fn4(mut s: SimSession, fn_ref: u32, scope_ref: u32, idx: i32, composer_ref: u32, changed: i32) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if fn_ref == vm_core.NULL_REF { return }
+    let lcid = vm_core.obj_class_id(s.vm.heap, fn_ref).to_u64()
+    if lcid >= s.vm.classes.len() { return }
+    let lcls = s.vm.classes[lcid].name.clone()
+    let ok = session_invoke_nested(mut s, lcls, "invoke", "VLILI", [vm_core.Val.Ref(fn_ref), vm_core.Val.Ref(scope_ref), vm_core.Val.Int(idx), vm_core.Val.Ref(composer_ref), vm_core.Val.Int(changed)])?
+    if !ok {
+        let b_idx = alloc_boxed_int(mut s, idx)
+        let b_chg = alloc_boxed_int(mut s, changed)
+        let _ = session_invoke_nested(mut s, lcls, "invoke", "LLLLL", [vm_core.Val.Ref(fn_ref), vm_core.Val.Ref(scope_ref), vm_core.Val.Ref(b_idx), vm_core.Val.Ref(composer_ref), vm_core.Val.Ref(b_chg)])?
+    }
+}
+
 pub fn session_recompose(mut s: SimSession) needs { std.sys.Fs } fails { bsqlite.Error } {
     if s.compose_root_lambda == 0u32 { return }
     let kept: Vec<ViewNode> = Vec.new()
@@ -2939,6 +3185,10 @@ fn is_android_widget_class(cn: str) -> bool {
         || cn == "Landroidx/appcompat/widget/AppCompatButton;"
         || cn == "Landroidx/appcompat/widget/AppCompatTextView;"
         || cn == "Landroidx/appcompat/widget/AppCompatEditText;"
+        || cn == "Landroidx/recyclerview/widget/RecyclerView;"
+        || cn == "Landroid/widget/ListView;"
+        || cn == "Landroidx/constraintlayout/widget/ConstraintLayout;"
+        || cn == "Landroidx/cardview/widget/CardView;"
         || cn == "Landroidx/appcompat/widget/AppCompatCheckBox;"
         || cn == "Landroidx/appcompat/widget/SwitchCompat;"
 }

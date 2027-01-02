@@ -64,6 +64,7 @@ jobs:
           python3 scripts/fuzz-corpus-verify.py --bloodsim /tmp/bloodsim
           python3 scripts/perf-gate.py --bloodsim /tmp/bloodsim
           python3 scripts/real-apk-e2e-verify.py --bloodsim /tmp/bloodsim --require-sdk
+          python3 scripts/oss-apk-smoke.py --bloodsim /tmp/bloodsim --only flutter,rn
           python3 scripts/bench.py --bloodsim /tmp/bloodsim --runs 1
 
   macos-arm64:
