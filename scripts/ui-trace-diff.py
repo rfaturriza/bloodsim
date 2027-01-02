@@ -113,6 +113,12 @@ def run_bloodsim_replay(bloodsim: str, simrec_path: str, apk: str) -> tuple[int,
     return int(m_ev.group(1)), int(m_dig.group(1))
 
 
+MCP_META = {
+    "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+    "io.modelcontextprotocol/clientCapabilities": {},
+}
+
+
 def capture_demo_simrec(bloodsim: str, out_path: str, apk: str) -> tuple[bytes, dict]:
     """Drive a deterministic MCP session (tap + ui_tree + recording_export) and return (.simrec bytes, ui_tree)."""
     cmd = [bloodsim, "run"]
@@ -122,20 +128,24 @@ def capture_demo_simrec(bloodsim: str, out_path: str, apk: str) -> tuple[bytes, 
         cmd.append("--demo")
     cmd.extend(["--headless", "--mcp"])
 
+    posix_out = out_path.replace("\\", "/")
     reqs = [
-        {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
-        {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "tap", "arguments": {"x": 180, "y": 220}}},
-        {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "ui_tree", "arguments": {}}},
-        {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "recording_export", "arguments": {"path": out_path}}},
+        {"jsonrpc": "2.0", "id": 1, "method": "server/discover", "params": {"_meta": MCP_META}},
+        {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "tap", "arguments": {"x": 180, "y": 220}, "_meta": MCP_META}},
+        {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "ui_tree", "arguments": {}, "_meta": MCP_META}},
+        {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "recording_export", "arguments": {"path": posix_out}, "_meta": MCP_META}},
     ]
-    stdin_data = "".join(json.dumps(r) + "\n" for r in reqs)
+    stdin_data = "".join(json.dumps(r, separators=(",", ":")) + "\n" for r in reqs)
     res = subprocess.run(cmd, input=stdin_data, capture_output=True, text=True, check=True)
     ui_tree = {}
+    export_ok = False
     for line in res.stdout.splitlines():
         line = line.strip()
         if not line.startswith("{"):
             continue
         msg = json.loads(line)
+        if "error" in msg:
+            raise RuntimeError(f"MCP error on id={msg.get('id')}: {msg['error']}")
         if msg.get("id") == 3:
             content = msg.get("result", {}).get("content", [])
             if content and isinstance(content[0], dict) and content[0].get("text"):
@@ -143,6 +153,10 @@ def capture_demo_simrec(bloodsim: str, out_path: str, apk: str) -> tuple[bytes, 
                     ui_tree = json.loads(content[0]["text"])
                 except json.JSONDecodeError:
                     pass
+        elif msg.get("id") == 4 and "result" in msg:
+            export_ok = True
+    if not export_ok or not os.path.isfile(out_path):
+        raise RuntimeError(f"recording_export did not produce {out_path}; stdout={res.stdout!r} stderr={res.stderr!r}")
     with open(out_path, "rb") as f:
         return f.read(), ui_tree
 
