@@ -210,3 +210,24 @@ test "phase1_cdp_websocket_framing_and_json_rpc" {
     assert cdp_extract_ws_path_from_url("http://invalid") == ""
     assert cdp_json_escape("a\"b\\c") == "a\\\"b\\\\c"
 }
+
+test "cdp_sidecar_auto_discovery_candidates_and_memfs_probe" {
+    let lin = cdp_sidecar_candidates_for_os("linux", 9222u16)
+    assert lin.len() == 3u64 && lin[0].name == "google-chrome" && lin[2].name == "lightpanda"
+    let mac = cdp_sidecar_candidates_for_os("macos", 9222u16)
+    assert mac.len() == 2u64 && mac[0].name == "google-chrome"
+    let win = cdp_sidecar_candidates_for_os("windows", 9222u16)
+    assert win.len() == 2u64 && win[0].name == "msedge"
+
+    provide { std.sys.MemFs() } {
+        assert cdp_discover_sidecar("linux", 9222u16) is .None
+        std.sys.Fs.write("/usr/local/bin/lightpanda", std.bytes.of_str("#!/bin/sh\n"))?
+        match cdp_discover_sidecar("linux", 9222u16) {
+            .Some(c) => {
+                assert c.name == "lightpanda"
+                assert c.binary == "/usr/local/bin/lightpanda"
+            },
+            .None => assert false,
+        }
+    }
+}

@@ -480,3 +480,70 @@ pub fn cdp_sync_webview_session(mut s: aosp_bridge.SimSession, host: str, port: 
     s.webview.revision += 1u64
     true
 }
+
+pub struct CdpSidecarCandidate {
+    pub name: str,
+    pub binary: str,
+    pub argv: Vec<str>,
+}
+
+pub fn cdp_sidecar_candidates_for_os(host_os: str, port: u16) -> Vec<CdpSidecarCandidate> {
+    let p_s = "${port}"
+    let out: Vec<CdpSidecarCandidate> = Vec.new()
+    if host_os == "macos" {
+        out.push(CdpSidecarCandidate {
+            name: "google-chrome",
+            binary: "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+            argv: ["--headless=new", "--disable-gpu", "--remote-debugging-port=${p_s}"],
+        })
+        out.push(CdpSidecarCandidate {
+            name: "lightpanda",
+            binary: "/opt/homebrew/bin/lightpanda",
+            argv: ["serve", "--host", "127.0.0.1", "--port", p_s.clone()],
+        })
+    } else if host_os == "windows" {
+        out.push(CdpSidecarCandidate {
+            name: "msedge",
+            binary: r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+            argv: ["--headless=new", "--disable-gpu", "--remote-debugging-port=${p_s}"],
+        })
+        out.push(CdpSidecarCandidate {
+            name: "google-chrome",
+            binary: r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+            argv: ["--headless=new", "--disable-gpu", "--remote-debugging-port=${p_s}"],
+        })
+    } else {
+        out.push(CdpSidecarCandidate {
+            name: "google-chrome",
+            binary: "/usr/bin/google-chrome",
+            argv: ["--headless=new", "--no-sandbox", "--disable-gpu", "--remote-debugging-port=${p_s}"],
+        })
+        out.push(CdpSidecarCandidate {
+            name: "chromium",
+            binary: "/usr/bin/chromium",
+            argv: ["--headless=new", "--no-sandbox", "--disable-gpu", "--remote-debugging-port=${p_s}"],
+        })
+        out.push(CdpSidecarCandidate {
+            name: "lightpanda",
+            binary: "/usr/local/bin/lightpanda",
+            argv: ["serve", "--host", "127.0.0.1", "--port", p_s.clone()],
+        })
+    }
+    out
+}
+
+pub fn cdp_discover_sidecar(host_os: str, port: u16) -> Option<CdpSidecarCandidate> needs { std.sys.Fs } {
+    let cands = cdp_sidecar_candidates_for_os(host_os, port)
+    let i: u64 = 0u64
+    while i < cands.len() {
+        if (try { std.sys.Fs.exists(cands[i].binary)? } catch { _ => false }) {
+            return Option.Some(CdpSidecarCandidate {
+                name: cands[i].name.clone(),
+                binary: cands[i].binary.clone(),
+                argv: cands[i].argv.clone(),
+            })
+        }
+        i += 1u64
+    }
+    Option.None
+}

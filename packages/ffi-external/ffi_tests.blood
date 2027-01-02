@@ -307,3 +307,14 @@ test "phase4_unicorn_dlopen_probe_fails_closed_on_missing_path" {
         }
     }
 }
+
+test "opt_in_vulkan_swiftshader_probe_defaults_off_and_fails_closed" {
+    provide { std.Unsafe } {
+        provide { CApiDynLib } {
+            let off = vk_probe_software_driver("none", "")
+            assert !off.available && off.driver == "none"
+            let missing = vk_probe_software_driver("swiftshader", "/nonexistent/libvk_swiftshader.so")
+            assert !missing.available && missing.driver == "swiftshader"
+        }
+    }
+}

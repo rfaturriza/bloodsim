@@ -226,3 +226,20 @@ test "bloodsim_studio_simrec_base64_export_replay_and_ui_controls" {
     assert evs[0].tool == "tap"
     assert evs[1].tool == "type_text"
 }
+
+test "desktop_shell_load_apk_normalizes_file_uri_and_rejects_non_apk" {
+    assert normalize_apk_drop_path("  'file:///tmp/app-release.apk'  ") == "/tmp/app-release.apk"
+    assert normalize_apk_drop_path("/Users/dev/Demo.APK") == "/Users/dev/Demo.APK"
+    assert normalize_apk_drop_path("/tmp/readme.txt") == ""
+    assert normalize_apk_drop_path("") == ""
+
+    let st = new_desktop_shell_state(19881u16, "live.shm")
+    let _ = desktop_on_offline(mut st, ShellMsg.LoadApk { path: "file:///tmp/sample.apk" }, ui.Cmds.new<ShellMsg>())
+    assert st.loaded_apk_path == "/tmp/sample.apk"
+    assert st.dispatched_cmds.len() == 1u64
+    assert st.dispatched_cmds[0u64] == "LOAD_APK /tmp/sample.apk"
+
+    let _ = desktop_on_offline(mut st, ShellMsg.LoadApk { path: "/tmp/not_an_apk.zip" }, ui.Cmds.new<ShellMsg>())
+    assert st.dispatched_cmds.len() == 1u64
+    assert st.status_toast.contains("Invalid APK path")
+}

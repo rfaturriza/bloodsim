@@ -27,6 +27,7 @@ pub enum ShellMsg {
     CreateCheckpoint,
     RewindCheckpoint { id: u32 },
     ExportSimrec,
+    LoadApk { path: str },
     DetachAndQuit,
 }
 
@@ -47,6 +48,7 @@ pub struct DesktopShellState {
     pub dragging: bool,
     pub last_overlay_json: str,
     pub status_toast: str,
+    pub loaded_apk_path: str,
     pub dispatched_cmds: Vec<str>,
     pub pending_cmds: Vec<str>,
 }
@@ -80,6 +82,7 @@ pub fn new_desktop_shell_state(port: u16, shm_path: str) -> DesktopShellState {
         dragging: false,
         last_overlay_json: "{}",
         status_toast: "Ready",
+        loaded_apk_path: "",
         dispatched_cmds: Vec.new(),
         pending_cmds: Vec.new(),
     }
@@ -166,6 +169,36 @@ fn pop_last_utf8_char(s: str) -> str {
         i += 1u64
     }
     std.text.from_utf8_lossy(out)
+}
+
+
+pub fn normalize_apk_drop_path(raw: str) -> str {
+    let start: u64 = 0u64
+    let end: u64 = raw.len()
+    while start < end && (raw.byte(start) == 32u8 || raw.byte(start) == 9u8 || raw.byte(start) == 10u8 || raw.byte(start) == 13u8 || raw.byte(start) == 34u8 || raw.byte(start) == 39u8) {
+        start += 1u64
+    }
+    while end > start && (raw.byte(end - 1u64) == 32u8 || raw.byte(end - 1u64) == 9u8 || raw.byte(end - 1u64) == 10u8 || raw.byte(end - 1u64) == 13u8 || raw.byte(end - 1u64) == 34u8 || raw.byte(end - 1u64) == 39u8) {
+        end -= 1u64
+    }
+    if end <= start { return "" }
+    let trimmed = raw[start..end].clone()
+    let stripped = if trimmed.starts_with("file://") {
+        trimmed[7u64..trimmed.len()].clone()
+    } else {
+        trimmed
+    }
+    if stripped.len() < 5u64 { return "" }
+    let n = stripped.len()
+    let b0 = stripped.byte(n - 4u64)
+    let b1 = stripped.byte(n - 3u64)
+    let b2 = stripped.byte(n - 2u64)
+    let b3 = stripped.byte(n - 1u64)
+    let is_apk = b0 == 46u8
+        && (b1 == 97u8 || b1 == 65u8)
+        && (b2 == 112u8 || b2 == 80u8)
+        && (b3 == 107u8 || b3 == 75u8)
+    if is_apk { stripped } else { "" }
 }
 
 pub fn desktop_on_mut(mut s: DesktopShellState, move msg: ShellMsg, mut cmds: ui.Cmds<ShellMsg>) {
@@ -273,6 +306,15 @@ pub fn desktop_on_mut(mut s: DesktopShellState, move msg: ShellMsg, mut cmds: ui
         },
         .ExportSimrec => {
             record_cmd(mut s, "EXPORT_SIMREC")
+        },
+        .LoadApk { path: raw_path } => {
+            let clean = normalize_apk_drop_path(raw_path)
+            if clean.len() > 0u64 {
+                s.loaded_apk_path = clean.clone()
+                record_cmd(mut s, "LOAD_APK ${clean}")
+            } else {
+                s.status_toast = "Invalid APK path (expected .apk)"
+            }
         },
         .DetachAndQuit => {
             s.should_quit = true

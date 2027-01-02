@@ -457,3 +457,76 @@ pub fn gles_render_offscreen(
     }
     Option.None
 }
+
+pub struct VulkanDriverProbe {
+    pub available: bool,
+    pub driver: str,
+    pub library_path: str,
+    pub has_create_instance: bool,
+    pub has_enumerate_devices: bool,
+}
+
+// Opt-in Vulkan software ICD probe (`BLOODSIM_VK_DRIVER=swiftshader|lavapipe`).
+// Keeps software rasterization default when driver_mode is empty or "none".
+pub fn vk_probe_software_driver(driver_mode: str, custom_path: str) -> VulkanDriverProbe needs { std.Unsafe, CApiDynLib } {
+    if driver_mode.len() == 0u64 || driver_mode == "none" {
+        return VulkanDriverProbe {
+            available: false,
+            driver: "none",
+            library_path: "",
+            has_create_instance: false,
+            has_enumerate_devices: false,
+        }
+    }
+    let candidates: Vec<str> = if custom_path.len() > 0u64 {
+        [custom_path.clone()]
+    } else if driver_mode == "swiftshader" {
+        if std.os.target() is .Windows {
+            ["vk_swiftshader.dll", "libvk_swiftshader.dll"]
+        } else if std.os.target() is .MacOs {
+            ["libvk_swiftshader.dylib", "/opt/homebrew/lib/libvk_swiftshader.dylib"]
+        } else {
+            ["libvk_swiftshader.so", "/usr/lib/x86_64-linux-gnu/libvk_swiftshader.so"]
+        }
+    } else if driver_mode == "lavapipe" {
+        if std.os.target() is .Linux {
+            ["libvulkan_lvp.so", "/usr/lib/x86_64-linux-gnu/libvulkan_lvp.so", "libvulkan.so.1"]
+        } else {
+            ["libvulkan.so.1"]
+        }
+    } else {
+        if std.os.target() is .Windows {
+            ["vulkan-1.dll", "vk_swiftshader.dll"]
+        } else if std.os.target() is .MacOs {
+            ["libMoltenVK.dylib", "libvk_swiftshader.dylib"]
+        } else {
+            ["libvulkan.so.1", "libvk_swiftshader.so"]
+        }
+    }
+
+    let i: u64 = 0u64
+    while i < candidates.len() {
+        let p = candidates[i].clone()
+        let h = dyn_open_path(p)
+        if h != 0u64 {
+            let has_ci = dyn_sym(h, c"vkCreateInstance") != 0u64
+            let has_ed = dyn_sym(h, c"vkEnumeratePhysicalDevices") != 0u64
+            dyn_close(h)
+            return VulkanDriverProbe {
+                available: has_ci && has_ed,
+                driver: driver_mode.clone(),
+                library_path: p,
+                has_create_instance: has_ci,
+                has_enumerate_devices: has_ed,
+            }
+        }
+        i += 1u64
+    }
+    VulkanDriverProbe {
+        available: false,
+        driver: driver_mode.clone(),
+        library_path: "",
+        has_create_instance: false,
+        has_enumerate_devices: false,
+    }
+}
