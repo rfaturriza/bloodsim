@@ -3082,6 +3082,9 @@ fn session_invoke_nested_val(
     args: [vm_core.Val],
 ) -> Option<vm_core.Val> needs { std.sys.Fs } fails { bsqlite.Error } {
     let saved_depth = s.vm.frames.len()
+    let saved_has_pending = s.vm.has_pending_result
+    let saved_pending = s.vm.pending_result
+    s.vm.has_pending_result = false
     let prepared = try {
         vm_core.vm_prepare_call(mut s.vm, class_name, method_name, proto, args)?
         true
@@ -3091,6 +3094,8 @@ fn session_invoke_nested_val(
         _ => false,
     }
     if !prepared {
+        s.vm.has_pending_result = saved_has_pending
+        s.vm.pending_result = saved_pending
         return Option.None
     }
     let out_val = vm_core.Val.Int(0)
@@ -3129,6 +3134,8 @@ fn session_invoke_nested_val(
             },
         }
     }
+    s.vm.has_pending_result = saved_has_pending
+    s.vm.pending_result = saved_pending
     Option.Some(out_val)
 }
 
@@ -3227,6 +3234,12 @@ fn session_find_or_alloc_view_obj(mut s: SimSession, res_id: u32) -> u32 {
                         "Landroid/widget/CheckBox;"
                     } else if role == "text" {
                         "Landroid/widget/TextView;"
+                    } else if role == "list" {
+                        "Landroidx/recyclerview/widget/RecyclerView;"
+                    } else if role == "webview" {
+                        "Landroid/webkit/WebView;"
+                    } else if role == "image" {
+                        "Landroid/widget/ImageView;"
                     } else {
                         "Landroid/view/View;"
                     }
