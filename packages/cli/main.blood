@@ -1801,6 +1801,35 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random
         let avail_s = if ep.available { "true" } else { "false" }
         std.sys.Stdio.write_out("{\"available\":${avail_s},\"host\":\"${mcp_adb.cdp_json_escape(ep.host)}\",\"port\":${ep.port},\"ws_path\":\"${mcp_adb.cdp_json_escape(ep.ws_path)}\",\"browser_version\":\"${mcp_adb.cdp_json_escape(ep.browser_version)}\",\"error\":\"${mcp_adb.cdp_json_escape(ep.error)}\"}\n")?
         if ep.available { 0u8 } else { 1u8 }
+    } else if cmd == "cross-abi-probe" {
+        let guest_abi = find_flag_value("--guest-abi")
+        let apk_path = find_flag_value("--apk")
+        let unicorn_path = find_flag_value("--unicorn")
+        let host_abi = elf_abi.host_expected_android_abi()
+        let host_os = if std.os.target() is .MacOs {
+            "macos"
+        } else if std.os.target() is .Windows {
+            "windows"
+        } else {
+            "linux"
+        }
+        let abis: Vec<str> = if guest_abi.len() > 0u64 {
+            [guest_abi]
+        } else if host_abi == "x86_64" {
+            ["arm64-v8a"]
+        } else {
+            ["x86_64"]
+        }
+        let plan = elf_abi.plan_cross_abi_worker(host_abi, host_os, abis, "bloodsim", apk_path, "probe", 360u32, 640u32)
+        let u_avail = provide { std.Unsafe } {
+            provide { ffi_external.CApiDynLib } {
+                let u = ffi_external.unicorn_probe(unicorn_path)
+                u.available
+            }
+        }
+        let u_s = if u_avail { "true" } else { "false" }
+        std.sys.Stdio.write_out("{\"plan\":${elf_abi.cross_abi_plan_json(plan)},\"unicorn_available\":${u_s}}\n")?
+        if plan.supported || u_avail { 0u8 } else { 1u8 }
     } else if cmd == "bench-snapshot" {
         run_bench_snapshot()?
     } else if cmd == "bench-tier2" {
@@ -2086,7 +2115,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random
             0u8
         }
     } else {
-        std.sys.Stdio.write_out("usage: bloodsim [--version | setup | render-probe | gles-probe [--egl <p> --gles <p> --gpu auto|hardware|swiftshader --verify-pixels] | webview-probe [--webview <p>] | cdp-probe [--host 127.0.0.1 --port 9222] | win64-elf-probe | compat <apk> [--json] | elf-verify <apk> | bench-snapshot | bench-tier2 [--cache-dir <d>] | test <apk|--demo> [--parallel auto|N] [--repeat K] [--har <h>] | adb <apk|--demo> --port <p> | serve <apk|--demo> --port <p> | conformance | info <apk> | exec-dex | run <apk|--demo> [--mcp|--window] | serve-live | attach | replay]\n")?
+        std.sys.Stdio.write_out("usage: bloodsim [--version | setup | render-probe | gles-probe [--egl <p> --gles <p> --gpu auto|hardware|swiftshader --verify-pixels] | webview-probe [--webview <p>] | cdp-probe [--host 127.0.0.1 --port 9222] | cross-abi-probe [--guest-abi <abi> --apk <p> --unicorn <p>] | win64-elf-probe | compat <apk> [--json] | elf-verify <apk> | bench-snapshot | bench-tier2 [--cache-dir <d>] | test <apk|--demo> [--parallel auto|N] [--repeat K] [--har <h>] | adb <apk|--demo> --port <p> | serve <apk|--demo> --port <p> | conformance | info <apk> | exec-dex | run <apk|--demo> [--mcp|--window] | serve-live | attach | replay]\n")?
         2u8
     }
 }

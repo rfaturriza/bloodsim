@@ -233,3 +233,32 @@ test "Phase 3 libhermes.so ICU, POSIX, and JSI C-API shims are supported" {
     assert is_supported_bionic_symbol("JSValueMakeFromJSONString")
     assert is_supported_bionic_symbol("JSValueCreateJSONString")
 }
+
+test "phase4_cross_abi_worker_planner_and_input_wire_protocol" {
+    let p_native = plan_cross_abi_worker("x86_64", "linux", ["x86_64", "arm64-v8a"], "bloodsim", "app.apk", "s1", 360u32, 640u32)
+    assert !p_native.needs_translation && p_native.supported && p_native.translator == "none"
+
+    let p_qemu = plan_cross_abi_worker("x86_64", "linux", ["arm64-v8a"], "bloodsim", "app.apk", "s2", 360u32, 640u32)
+    assert p_qemu.needs_translation && p_qemu.supported && p_qemu.translator == "qemu-aarch64-static"
+    assert p_qemu.shm_name == "/bloodsim_xabi_s2"
+    assert p_qemu.worker_argv.len() >= 10u64 && p_qemu.worker_argv[0] == "qemu-aarch64-static"
+    assert cross_abi_plan_json(p_qemu).contains("\"translator\":\"qemu-aarch64-static\"")
+
+    let p_ros = plan_cross_abi_worker("arm64-v8a", "macos", ["x86_64"], "bloodsim", "app.apk", "s3", 360u32, 640u32)
+    assert p_ros.needs_translation && p_ros.supported && p_ros.translator == "rosetta2"
+    assert p_ros.worker_argv[0] == "arch" && p_ros.worker_argv[1] == "-x86_64"
+
+    let p_box = plan_cross_abi_worker("arm64-v8a", "linux", ["x86_64"], "bloodsim", "app.apk", "s4", 360u32, 640u32)
+    assert p_box.needs_translation && p_box.supported && p_box.translator == "box64"
+
+    assert select_x86_64_on_arm64_translator("linux", false, true, true) == "FEXInterpreter"
+    assert select_x86_64_on_arm64_translator("linux", false, false, true) == "qemu-x86_64-static"
+    assert cross_abi_shm_name("windows", "w1") == "Local\\bloodsim_xabi_w1"
+
+    let ev = CrossAbiInputEvent { kind: XABI_EVT_TAP, x: 180, y: 320, aux: 7 }
+    let wire = encode_cross_abi_input(ev)
+    assert wire.len() == 16u64
+    let dec = decode_cross_abi_input(wire)
+    assert dec is .Some(CrossAbiInputEvent { kind: 1u32, x: 180, y: 320, aux: 7 })
+    assert decode_cross_abi_input([1u8, 2u8]) is .None
+}

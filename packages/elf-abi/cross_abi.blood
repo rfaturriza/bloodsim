@@ -1,0 +1,276 @@
+// Pure-Blood Cross-ABI .so Worker Planner & Input Wire Protocol (`packages/elf-abi`).
+// Follows ADR-0005 (zero std.Unsafe, zero FFI): plans guest-ABI worker invocation under
+// qemu-aarch64-static, box64, FEX, or Rosetta 2 streaming BSIMFB01 frames via shm_ring.blood.
+namespace elf_abi
+
+pub const XABI_EVT_TAP: u32 = 1u32
+pub const XABI_EVT_SWIPE: u32 = 2u32
+pub const XABI_EVT_KEY: u32 = 3u32
+pub const XABI_EVT_BACK: u32 = 4u32
+pub const XABI_EVT_SHUTDOWN: u32 = 99u32
+
+pub struct CrossAbiPlan {
+    pub host_abi: str,
+    pub host_os: str,
+    pub guest_abi: str,
+    pub needs_translation: bool,
+    pub supported: bool,
+    pub translator: str,
+    pub shm_name: str,
+    pub worker_argv: Vec<str>,
+    pub reason: str,
+}
+
+@derive(Eq, Show, Copy)
+pub struct CrossAbiInputEvent {
+    pub kind: u32,
+    pub x: i32,
+    pub y: i32,
+    pub aux: i32,
+}
+
+pub fn select_x86_64_on_arm64_translator(
+    host_os: str,
+    has_box64: bool,
+    has_fex: bool,
+    has_qemu: bool,
+) -> str {
+    if host_os == "macos" {
+        "rosetta2"
+    } else if host_os == "linux" {
+        if has_box64 {
+            "box64"
+        } else if has_fex {
+            "FEXInterpreter"
+        } else if has_qemu {
+            "qemu-x86_64-static"
+        } else {
+            "unsupported"
+        }
+    } else {
+        "unsupported"
+    }
+}
+
+pub fn cross_abi_shm_name(host_os: str, session_id: str) -> str {
+    let sid = if session_id.len() > 0u64 { session_id.clone() } else { "default" }
+    if host_os == "windows" {
+        "Local\\bloodsim_xabi_${sid}"
+    } else {
+        "/bloodsim_xabi_${sid}"
+    }
+}
+
+pub fn plan_cross_abi_worker(
+    host_abi: str,
+    host_os: str,
+    apk_abis: [str],
+    bloodsim_bin: str,
+    apk_path: str,
+    session_id: str,
+    width: u32,
+    height: u32,
+) -> CrossAbiPlan {
+    let shm_name = cross_abi_shm_name(host_os, session_id)
+    if apk_abis.len() == 0u64 {
+        return CrossAbiPlan {
+            host_abi: host_abi.clone(),
+            host_os: host_os.clone(),
+            guest_abi: host_abi.clone(),
+            needs_translation: false,
+            supported: true,
+            translator: "none",
+            shm_name: shm_name,
+            worker_argv: Vec.new(),
+            reason: "APK contains no native .so libraries; native host execution applies",
+        }
+    }
+
+    let has_host = false
+    let has_arm64 = false
+    let has_x86_64 = false
+    let i: u64 = 0u64
+    while i < apk_abis.len() {
+        let a = apk_abis[i].clone()
+        if a == host_abi { has_host = true }
+        if a == "arm64-v8a" { has_arm64 = true }
+        if a == "x86_64" { has_x86_64 = true }
+        i += 1u64
+    }
+
+    if has_host {
+        return CrossAbiPlan {
+            host_abi: host_abi.clone(),
+            host_os: host_os.clone(),
+            guest_abi: host_abi.clone(),
+            needs_translation: false,
+            supported: true,
+            translator: "none",
+            shm_name: shm_name,
+            worker_argv: Vec.new(),
+            reason: "APK includes matching host ABI",
+        }
+    }
+
+    let bin = if bloodsim_bin.len() > 0u64 { bloodsim_bin.clone() } else { "bloodsim" }
+    let apk = if apk_path.len() > 0u64 { apk_path.clone() } else { "app.apk" }
+    let w_s = "${width}"
+    let h_s = "${height}"
+
+    // Case 1: arm64-v8a guest on x86_64 host
+    if host_abi == "x86_64" && has_arm64 {
+        if host_os == "linux" {
+            let argv: Vec<str> = [
+                "qemu-aarch64-static",
+                bin,
+                "serve-live",
+                "--apk",
+                apk,
+                "--guest-abi",
+                "arm64-v8a",
+                "--shm",
+                shm_name.clone(),
+                "--width",
+                w_s,
+                "--height",
+                h_s,
+            ]
+            return CrossAbiPlan {
+                host_abi: host_abi.clone(),
+                host_os: host_os.clone(),
+                guest_abi: "arm64-v8a",
+                needs_translation: true,
+                supported: true,
+                translator: "qemu-aarch64-static",
+                shm_name: shm_name,
+                worker_argv: argv,
+                reason: "Spawn arm64-v8a guest worker under qemu-aarch64-static over BSIMFB01 shm_ring",
+            }
+        }
+        return CrossAbiPlan {
+            host_abi: host_abi.clone(),
+            host_os: host_os.clone(),
+            guest_abi: "arm64-v8a",
+            needs_translation: true,
+            supported: false,
+            translator: "unsupported",
+            shm_name: shm_name,
+            worker_argv: Vec.new(),
+            reason: "arm64-v8a user-mode translation on non-Linux x86_64 requires Linux qemu-aarch64-static or optional libunicorn",
+        }
+    }
+
+    // Case 2: x86_64 guest on arm64-v8a host
+    if host_abi == "arm64-v8a" && has_x86_64 {
+        if host_os == "macos" {
+            let argv: Vec<str> = [
+                "arch",
+                "-x86_64",
+                bin,
+                "serve-live",
+                "--apk",
+                apk,
+                "--guest-abi",
+                "x86_64",
+                "--shm",
+                shm_name.clone(),
+                "--width",
+                w_s,
+                "--height",
+                h_s,
+            ]
+            return CrossAbiPlan {
+                host_abi: host_abi.clone(),
+                host_os: host_os.clone(),
+                guest_abi: "x86_64",
+                needs_translation: true,
+                supported: true,
+                translator: "rosetta2",
+                shm_name: shm_name,
+                worker_argv: argv,
+                reason: "Spawn x86_64 guest worker under macOS Rosetta 2 over BSIMFB01 shm_ring",
+            }
+        }
+        if host_os == "linux" {
+            let argv: Vec<str> = [
+                "box64",
+                bin,
+                "serve-live",
+                "--apk",
+                apk,
+                "--guest-abi",
+                "x86_64",
+                "--shm",
+                shm_name.clone(),
+                "--width",
+                w_s,
+                "--height",
+                h_s,
+            ]
+            return CrossAbiPlan {
+                host_abi: host_abi.clone(),
+                host_os: host_os.clone(),
+                guest_abi: "x86_64",
+                needs_translation: true,
+                supported: true,
+                translator: "box64",
+                shm_name: shm_name,
+                worker_argv: argv,
+                reason: "Spawn x86_64 guest worker under box64 (or FEX/qemu-x86_64-static) over BSIMFB01 shm_ring",
+            }
+        }
+    }
+
+    CrossAbiPlan {
+        host_abi: host_abi.clone(),
+        host_os: host_os.clone(),
+        guest_abi: apk_abis[0].clone(),
+        needs_translation: true,
+        supported: false,
+        translator: "unsupported",
+        shm_name: shm_name,
+        worker_argv: Vec.new(),
+        reason: "No supported user-mode translator for guest ABI on this host OS",
+    }
+}
+
+pub fn cross_abi_plan_json(p: CrossAbiPlan) -> str {
+    let needs_s = if p.needs_translation { "true" } else { "false" }
+    let sup_s = if p.supported { "true" } else { "false" }
+    "{\"host_abi\":\"${p.host_abi}\",\"host_os\":\"${p.host_os}\",\"guest_abi\":\"${p.guest_abi}\",\"needs_translation\":${needs_s},\"supported\":${sup_s},\"translator\":\"${p.translator}\",\"shm_name\":\"${p.shm_name}\",\"argv_len\":${p.worker_argv.len()}}"
+}
+
+fn push_u32_le_xabi(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xFFu32).to_u8())
+    out.push(((v >> 8u32) & 0xFFu32).to_u8())
+    out.push(((v >> 16u32) & 0xFFu32).to_u8())
+    out.push(((v >> 24u32) & 0xFFu32).to_u8())
+}
+
+fn rd_u32_le_xabi(buf: [u8], off: u64) -> u32 {
+    buf[off].to_u32()
+        | (buf[off + 1u64].to_u32() << 8u32)
+        | (buf[off + 2u64].to_u32() << 16u32)
+        | (buf[off + 3u64].to_u32() << 24u32)
+}
+
+pub fn encode_cross_abi_input(ev: CrossAbiInputEvent) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(16u64)
+    push_u32_le_xabi(mut out, ev.kind)
+    push_u32_le_xabi(mut out, ev.x.to_u32())
+    push_u32_le_xabi(mut out, ev.y.to_u32())
+    push_u32_le_xabi(mut out, ev.aux.to_u32())
+    out
+}
+
+pub fn decode_cross_abi_input(buf: [u8]) -> Option<CrossAbiInputEvent> {
+    if buf.len() < 16u64 {
+        return Option.None
+    }
+    Option.Some(CrossAbiInputEvent {
+        kind: rd_u32_le_xabi(buf, 0u64),
+        x: rd_u32_le_xabi(buf, 4u64).to_i32(),
+        y: rd_u32_le_xabi(buf, 8u64).to_i32(),
+        aux: rd_u32_le_xabi(buf, 12u64).to_i32(),
+    })
+}

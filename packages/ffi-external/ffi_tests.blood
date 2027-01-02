@@ -297,3 +297,13 @@ test "Stateful ALooper kernel epoll/eventfd wake and bidirectional JNIEnv record
         }
     }
 }
+
+test "phase4_unicorn_dlopen_probe_fails_closed_on_missing_path" {
+    provide { std.Unsafe } {
+        provide { CApiDynLib } {
+            let r = unicorn_probe("/nonexistent/libunicorn.so.2")
+            assert !r.available
+            assert !r.has_uc_open && !r.has_uc_emu_start
+        }
+    }
+}

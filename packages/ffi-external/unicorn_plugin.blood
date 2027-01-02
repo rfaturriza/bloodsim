@@ -1,0 +1,93 @@
+// Optional runtime dlopen / LoadLibraryA probe for libunicorn (`packages/ffi-external`).
+// Strictly dynamic runtime loading only (never statically linked) per GPL-2.0 isolation
+// and ADR-0005 Pure Blood policy. Fails closed when libunicorn is absent on the host.
+namespace ffi_external
+
+pub struct UnicornProbeResult {
+    pub available: bool,
+    pub library_path: str,
+    pub has_uc_open: bool,
+    pub has_uc_close: bool,
+    pub has_uc_mem_map: bool,
+    pub has_uc_reg_read: bool,
+    pub has_uc_emu_start: bool,
+}
+
+fn unicorn_open_lib(path: str) -> u64 needs { std.Unsafe, CApiDynLib } {
+    if path.len() == 0u64 {
+        return 0u64
+    }
+    let cpath = to_c_path(path)
+    let h = if std.os.target() is .Windows {
+        CApiDynLib.load_library_a(cpath)
+    } else {
+        CApiDynLib.dlopen(cpath, RTLD_LAZY)
+    }
+    keep_bytes(cpath)
+    h
+}
+
+fn unicorn_sym(handle: u64, sym: std.ffi.CStr) -> u64 needs { std.Unsafe, CApiDynLib } {
+    if std.os.target() is .Windows {
+        CApiDynLib.get_proc_address(handle, sym)
+    } else {
+        CApiDynLib.dlsym(handle, sym)
+    }
+}
+
+fn unicorn_close_lib(handle: u64) needs { std.Unsafe, CApiDynLib } {
+    if handle != 0u64 {
+        if std.os.target() is .Windows {
+            let _ = CApiDynLib.free_library(handle)
+        } else {
+            let _ = CApiDynLib.dlclose(handle)
+        }
+    }
+}
+
+pub fn unicorn_probe(custom_path: str) -> UnicornProbeResult needs { std.Unsafe, CApiDynLib } {
+    let candidates: Vec<str> = if custom_path.len() > 0u64 {
+        [custom_path.clone()]
+    } else if std.os.target() is .Windows {
+        ["unicorn.dll", "libunicorn.dll"]
+    } else if std.os.target() is .MacOs {
+        ["libunicorn.2.dylib", "libunicorn.dylib", "/opt/homebrew/lib/libunicorn.dylib"]
+    } else {
+        ["libunicorn.so.2", "libunicorn.so"]
+    }
+
+    let i: u64 = 0u64
+    while i < candidates.len() {
+        let p = candidates[i].clone()
+        let h = unicorn_open_lib(p)
+        if h != 0u64 {
+            let has_open = unicorn_sym(h, c"uc_open") != 0u64
+            let has_close = unicorn_sym(h, c"uc_close") != 0u64
+            let has_map = unicorn_sym(h, c"uc_mem_map") != 0u64
+            let has_reg = unicorn_sym(h, c"uc_reg_read") != 0u64
+            let has_emu = unicorn_sym(h, c"uc_emu_start") != 0u64
+            unicorn_close_lib(h)
+            let ok = has_open && has_close && has_map && has_reg && has_emu
+            return UnicornProbeResult {
+                available: ok,
+                library_path: p,
+                has_uc_open: has_open,
+                has_uc_close: has_close,
+                has_uc_mem_map: has_map,
+                has_uc_reg_read: has_reg,
+                has_uc_emu_start: has_emu,
+            }
+        }
+        i += 1u64
+    }
+
+    UnicornProbeResult {
+        available: false,
+        library_path: "",
+        has_uc_open: false,
+        has_uc_close: false,
+        has_uc_mem_map: false,
+        has_uc_reg_read: false,
+        has_uc_emu_start: false,
+    }
+}
