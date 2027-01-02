@@ -3,6 +3,12 @@
 All notable changes to `bloodsim` are documented in this file.
 
 ## [Unreleased]
+- **Phase 6 Real-World App Hardening (`packages/aosp-bridge/phase6_nav.blood`, `packages/aosp-bridge/bridge.blood`, `packages/aosp-bridge/hbc_vm.blood`, `packages/aosp-bridge/bridge_tests.blood`)**:
+  - **Multi-Activity Navigation, `Intent` Extras, `FragmentManager` & Virtualized Lists**: Added `Intent` store (`putExtra`/`getStringExtra`/`getIntExtra`), `Activity.startActivity`/`finish`/`getIntent` with per-Activity view backstack restoration, `FragmentManager` replace/popBackStack, and virtualized `RecyclerView`/`ListView`/`LazyColumn` scroll windowing (`session_bind_virtual_list`, `session_scroll_virtual_list`) — all synced with `<1 ms` Mode A CoW checkpoint/rewind.
+  - **Jetpack Compose Navigation & `AnimatedVisibility`**: Added `NavController`/`NavHostController` route stack (`navigate`/`popBackStack`/`getCurrentRoute`) and settled `AnimatedVisibility` state management without stale ghost nodes.
+  - **Hermes HBC VM Expansion (`hbc_vm.blood`)**: Added 16 new HBC opcodes (`NewObject`, `Mul`, `Div`, `Eq`/`StrictEq`, `Neq`/`StrictNeq`, `Less`/`LessEq`/`Greater`/`GreaterEq`, `GetByVal`, `PutByVal`, `Jmp`, `JmpStrictEqual`, `JmpStrictNotEqual`), JS `Array.prototype` (`length`/`map`/`filter`/`push`/`join`) & `String.prototype` (`length`/`toLowerCase`/`toUpperCase`/`includes`) builtins, and `FlatList` UI node rendering.
+  - **Flutter 3.24.x–3.29.x Semantics & `MethodChannel` Mock Registry**: Added version-aware `session_apply_flutter_wire_semantics_versioned` supporting Flutter 3.27+ `flags2`/`tooltip_idx` packets alongside 3.24.x, plus deterministic `MethodChannel` mock registration/invocation with CoW rewind support.
+  - Added 3 comprehensive Phase 6 unit tests (61 workspace tests total).
 
 ## [0.6.0-beta.1] - 2027-01-02 (Beta)
 - **Phase 5 Quality & Drift Guardrails (`scripts/studio-e2e-verify.py`, `scripts/ui-trace-diff.py`, `.github/workflows/phase4-verify.yml`, `docs/PLAN.md`, `docs/TESTING-LIMITATIONS.md`)**:

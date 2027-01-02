@@ -407,11 +407,69 @@ fn hbc_decode_slp(m: HbcModule, buf_off: u64, count: u64) -> Vec<HbcVal> {
     out
 }
 
+fn hbc_str_lower(s: str) -> str {
+    let out: Vec<u8> = Vec.new()
+    let i: u64 = 0u64
+    while i < s.len() {
+        let ch = s.byte(i)
+        if ch >= 65u8 && ch <= 90u8 { out.push(ch + 32u8) } else { out.push(ch) }
+        i += 1u64
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+fn hbc_str_upper(s: str) -> str {
+    let out: Vec<u8> = Vec.new()
+    let i: u64 = 0u64
+    while i < s.len() {
+        let ch = s.byte(i)
+        if ch >= 97u8 && ch <= 122u8 { out.push(ch - 32u8) } else { out.push(ch) }
+        i += 1u64
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+fn hbc_val_strict_eq(a: HbcVal, b: HbcVal) -> bool {
+    match a {
+        .Undefined => match b { .Undefined => true, _ => false },
+        .Null => match b { .Null => true, _ => false },
+        .Bool(x) => match b { .Bool(y) => x == y, _ => false },
+        .Int(x) => match b { .Int(y) => x == y, _ => false },
+        .Str(x) => match b { .Str(y) => x == y, _ => false },
+        .Obj(x) => match b { .Obj(y) => x == y, _ => false },
+        .Arr(x) => match b { .Arr(y) => x == y, _ => false },
+        _ => false,
+    }
+}
+
+fn hbc_val_to_i64(v: HbcVal) -> i64 {
+    match v {
+        .Int(n) => n,
+        .Bool(b) => if b { 1i64 } else { 0i64 },
+        _ => 0i64,
+    }
+}
+
 fn hbc_get_prop(vm: HbcVm, obj: HbcVal, prop: str) -> HbcVal {
     match obj {
         .Obj(oid) => hbc_obj_get(vm, oid, prop),
-        .Str(_) => {
+        .Arr(aid) => {
+            if prop == "length" {
+                let n = if aid.to_u64() < vm.arrs.len() { vm.arrs[aid.to_u64()].len().to_i64() } else { 0i64 }
+                return HbcVal.Int(n)
+            }
+            if prop == "map" { return HbcVal.HostFn("arr_map", aid.to_i32()) }
+            if prop == "filter" { return HbcVal.HostFn("arr_filter", aid.to_i32()) }
+            if prop == "push" { return HbcVal.HostFn("arr_push", aid.to_i32()) }
+            if prop == "join" { return HbcVal.HostFn("arr_join", aid.to_i32()) }
+            HbcVal.Undefined
+        },
+        .Str(sv) => {
+            if prop == "length" { return HbcVal.Int(sv.len().to_i64()) }
             if prop == "trim" { return HbcVal.HostFn("str_trim", 0) }
+            if prop == "toLowerCase" { return HbcVal.HostFn("str_lower", 0) }
+            if prop == "toUpperCase" { return HbcVal.HostFn("str_upper", 0) }
+            if prop == "includes" { return HbcVal.HostFn("str_includes", 0) }
             if prop == "concat" { return HbcVal.HostFn("concat", 0) }
             HbcVal.Undefined
         },
@@ -427,7 +485,7 @@ fn hbc_get_prop(vm: HbcVm, obj: HbcVal, prop: str) -> HbcVal {
             }
             if prop == "SafeAreaView" || prop == "View" || prop == "ScrollView" ||
                prop == "Text" || prop == "TextInput" || prop == "Pressable" ||
-               prop == "TouchableOpacity" || prop == "Button" || prop == "Image" {
+               prop == "TouchableOpacity" || prop == "Button" || prop == "Image" || prop == "FlatList" {
                 return HbcVal.Str(prop.clone())
             }
             HbcVal.HostModule
@@ -498,6 +556,83 @@ fn hbc_call(mut vm: HbcVm, callee: HbcVal, this_val: HbcVal, args: Vec<HbcVal>, 
             }
             if name == "str_trim" {
                 return HbcVal.Str(hbc_str_trim(hbc_val_to_str(this_val)))
+            }
+            if name == "str_lower" {
+                return HbcVal.Str(hbc_str_lower(hbc_val_to_str(this_val)))
+            }
+            if name == "str_upper" {
+                return HbcVal.Str(hbc_str_upper(hbc_val_to_str(this_val)))
+            }
+            if name == "str_includes" {
+                let hay = hbc_val_to_str(this_val)
+                let sub = if args.len() > 0u64 { hbc_val_to_str(args[0u64]) } else { "" }
+                return HbcVal.Bool(hay.contains(sub))
+            }
+            if name == "arr_push" {
+                let aid = slot_idx.to_u64()
+                if aid < vm.arrs.len() {
+                    let ai: u64 = 0u64
+                    while ai < args.len() {
+                        vm.arrs[aid].push(hbc_val_clone(args[ai]))
+                        ai += 1u64
+                    }
+                    return HbcVal.Int(vm.arrs[aid].len().to_i64())
+                }
+                return HbcVal.Int(0i64)
+            }
+            if name == "arr_join" {
+                let aid = slot_idx.to_u64()
+                let sep = if args.len() > 0u64 { hbc_val_to_str(args[0u64]) } else { "," }
+                let out = ""
+                if aid < vm.arrs.len() {
+                    let ai: u64 = 0u64
+                    while ai < vm.arrs[aid].len() {
+                        if ai > 0u64 { out = "${out}${sep}" }
+                        out = "${out}${hbc_val_to_str(vm.arrs[aid][ai])}"
+                        ai += 1u64
+                    }
+                }
+                return HbcVal.Str(out)
+            }
+            if name == "arr_map" {
+                let aid = slot_idx.to_u64()
+                let out_id = hbc_new_arr(mut vm, 0u64)
+                if aid < vm.arrs.len() && args.len() > 0u64 {
+                    let cb = hbc_val_clone(args[0u64])
+                    let n = vm.arrs[aid].len()
+                    let ai: u64 = 0u64
+                    while ai < n {
+                        let item = hbc_val_clone(vm.arrs[aid][ai])
+                        let cargs: Vec<HbcVal> = Vec.new()
+                        cargs.push(item)
+                        cargs.push(HbcVal.Int(ai.to_i64()))
+                        let mapped = hbc_call(mut vm, hbc_val_clone(cb), HbcVal.Undefined, cargs, depth + 1u32)
+                        vm.arrs[out_id.to_u64()].push(mapped)
+                        ai += 1u64
+                    }
+                }
+                return HbcVal.Arr(out_id)
+            }
+            if name == "arr_filter" {
+                let aid = slot_idx.to_u64()
+                let out_id = hbc_new_arr(mut vm, 0u64)
+                if aid < vm.arrs.len() && args.len() > 0u64 {
+                    let cb = hbc_val_clone(args[0u64])
+                    let n = vm.arrs[aid].len()
+                    let ai: u64 = 0u64
+                    while ai < n {
+                        let item = hbc_val_clone(vm.arrs[aid][ai])
+                        let cargs: Vec<HbcVal> = Vec.new()
+                        cargs.push(hbc_val_clone(item))
+                        cargs.push(HbcVal.Int(ai.to_i64()))
+                        let keep = hbc_call(mut vm, hbc_val_clone(cb), HbcVal.Undefined, cargs, depth + 1u32)
+                        if hbc_val_truthy(keep) {
+                            vm.arrs[out_id.to_u64()].push(item)
+                        }
+                        ai += 1u64
+                    }
+                }
+                return HbcVal.Arr(out_id)
             }
             if name == "concat" {
                 let res = hbc_val_to_str(this_val)
@@ -893,6 +1028,129 @@ fn hbc_exec_func(mut vm: HbcVm, fid: u32, parent_env: u32, args: Vec<HbcVal>, de
             } else {
                 pc += 3u64
             }
+        } else if op == 0x04u8 {
+            // NewObject rDst
+            let dst = vm.m.raw[base + pc + 1u64].to_u64()
+            regs[dst] = HbcVal.Obj(hbc_new_obj(mut vm))
+            pc += 2u64
+        } else if op == 0x10u8 {
+            // Mul rDst, rL, rR
+            let dst = vm.m.raw[base + pc + 1u64].to_u64()
+            let l = vm.m.raw[base + pc + 2u64].to_u64()
+            let r = vm.m.raw[base + pc + 3u64].to_u64()
+            regs[dst] = HbcVal.Int(hbc_val_to_i64(regs[l]) * hbc_val_to_i64(regs[r]))
+            pc += 4u64
+        } else if op == 0x12u8 {
+            // Div rDst, rL, rR
+            let dst = vm.m.raw[base + pc + 1u64].to_u64()
+            let l = vm.m.raw[base + pc + 2u64].to_u64()
+            let r = vm.m.raw[base + pc + 3u64].to_u64()
+            let rv = hbc_val_to_i64(regs[r])
+            regs[dst] = HbcVal.Int(if rv != 0i64 { hbc_val_to_i64(regs[l]) / rv } else { 0i64 })
+            pc += 4u64
+        } else if op == 0x1Bu8 || op == 0x1Cu8 {
+            // Eq / StrictEq rDst, rL, rR
+            let dst = vm.m.raw[base + pc + 1u64].to_u64()
+            let l = vm.m.raw[base + pc + 2u64].to_u64()
+            let r = vm.m.raw[base + pc + 3u64].to_u64()
+            regs[dst] = HbcVal.Bool(hbc_val_strict_eq(regs[l], regs[r]))
+            pc += 4u64
+        } else if op == 0x1Du8 || op == 0x1Eu8 {
+            // Neq / StrictNeq rDst, rL, rR
+            let dst = vm.m.raw[base + pc + 1u64].to_u64()
+            let l = vm.m.raw[base + pc + 2u64].to_u64()
+            let r = vm.m.raw[base + pc + 3u64].to_u64()
+            regs[dst] = HbcVal.Bool(!hbc_val_strict_eq(regs[l], regs[r]))
+            pc += 4u64
+        } else if op == 0x1Fu8 {
+            // Less rDst, rL, rR
+            let dst = vm.m.raw[base + pc + 1u64].to_u64()
+            let l = vm.m.raw[base + pc + 2u64].to_u64()
+            let r = vm.m.raw[base + pc + 3u64].to_u64()
+            regs[dst] = HbcVal.Bool(hbc_val_to_i64(regs[l]) < hbc_val_to_i64(regs[r]))
+            pc += 4u64
+        } else if op == 0x20u8 {
+            // LessEq rDst, rL, rR
+            let dst = vm.m.raw[base + pc + 1u64].to_u64()
+            let l = vm.m.raw[base + pc + 2u64].to_u64()
+            let r = vm.m.raw[base + pc + 3u64].to_u64()
+            regs[dst] = HbcVal.Bool(hbc_val_to_i64(regs[l]) <= hbc_val_to_i64(regs[r]))
+            pc += 4u64
+        } else if op == 0x21u8 {
+            // Greater rDst, rL, rR
+            let dst = vm.m.raw[base + pc + 1u64].to_u64()
+            let l = vm.m.raw[base + pc + 2u64].to_u64()
+            let r = vm.m.raw[base + pc + 3u64].to_u64()
+            regs[dst] = HbcVal.Bool(hbc_val_to_i64(regs[l]) > hbc_val_to_i64(regs[r]))
+            pc += 4u64
+        } else if op == 0x22u8 {
+            // GreaterEq rDst, rL, rR
+            let dst = vm.m.raw[base + pc + 1u64].to_u64()
+            let l = vm.m.raw[base + pc + 2u64].to_u64()
+            let r = vm.m.raw[base + pc + 3u64].to_u64()
+            regs[dst] = HbcVal.Bool(hbc_val_to_i64(regs[l]) >= hbc_val_to_i64(regs[r]))
+            pc += 4u64
+        } else if op == 0x2Bu8 {
+            // GetByVal rDst, rObj, rKey
+            let dst = vm.m.raw[base + pc + 1u64].to_u64()
+            let obj_r = vm.m.raw[base + pc + 2u64].to_u64()
+            let key_r = vm.m.raw[base + pc + 3u64].to_u64()
+            let res = match regs[obj_r] {
+                .Arr(aid) => {
+                    let idx = hbc_val_to_i64(regs[key_r])
+                    if idx >= 0i64 && aid.to_u64() < vm.arrs.len() && idx.to_u64() < vm.arrs[aid.to_u64()].len() {
+                        hbc_val_clone(vm.arrs[aid.to_u64()][idx.to_u64()])
+                    } else {
+                        HbcVal.Undefined
+                    }
+                },
+                .Obj(oid) => hbc_obj_get(vm, oid, hbc_val_to_str(regs[key_r])),
+                _ => HbcVal.Undefined,
+            }
+            regs[dst] = res
+            pc += 4u64
+        } else if op == 0x34u8 {
+            // PutByVal rObj, rKey, rVal
+            let obj_r = vm.m.raw[base + pc + 1u64].to_u64()
+            let key_r = vm.m.raw[base + pc + 2u64].to_u64()
+            let val_r = vm.m.raw[base + pc + 3u64].to_u64()
+            match regs[obj_r] {
+                .Arr(aid) => {
+                    let idx = hbc_val_to_i64(regs[key_r])
+                    if idx >= 0i64 {
+                        hbc_arr_set(mut vm, aid, idx.to_u64(), hbc_val_clone(regs[val_r]))
+                    }
+                },
+                .Obj(oid) => {
+                    hbc_obj_set(mut vm, oid, hbc_val_to_str(regs[key_r]), hbc_val_clone(regs[val_r]))
+                },
+                _ => {},
+            }
+            pc += 4u64
+        } else if op == 0x8Eu8 {
+            // Jmp rel(i8)
+            let rel = hbc_i8(vm.m.raw[base + pc + 1u64])
+            pc = (pc.to_i64() + rel).to_u64()
+        } else if op == 0x96u8 {
+            // JmpStrictEqual rel(i8), rL, rR
+            let rel = hbc_i8(vm.m.raw[base + pc + 1u64])
+            let l = vm.m.raw[base + pc + 2u64].to_u64()
+            let r = vm.m.raw[base + pc + 3u64].to_u64()
+            if hbc_val_strict_eq(regs[l], regs[r]) {
+                pc = (pc.to_i64() + rel).to_u64()
+            } else {
+                pc += 4u64
+            }
+        } else if op == 0x98u8 {
+            // JmpStrictNotEqual rel(i8), rL, rR
+            let rel = hbc_i8(vm.m.raw[base + pc + 1u64])
+            let l = vm.m.raw[base + pc + 2u64].to_u64()
+            let r = vm.m.raw[base + pc + 3u64].to_u64()
+            if !hbc_val_strict_eq(regs[l], regs[r]) {
+                pc = (pc.to_i64() + rel).to_u64()
+            } else {
+                pc += 4u64
+            }
         } else {
             break
         }
@@ -957,6 +1215,24 @@ fn hbc_emit_views(
                 let txt = hbc_extract_text(vm, hbc_obj_get(vm, oid, "children"))
                 let _ = session_add_compose_node_in_window(mut s, wid, "text", txt, tid, 16, y, 344, y + 36, false)
                 return y + 44
+            }
+            if tag == "FlatList" {
+                match hbc_obj_get(vm, oid, "data") {
+                    .Arr(aid) => {
+                        if aid.to_u64() < vm.arrs.len() {
+                            let fi: u64 = 0u64
+                            while fi < vm.arrs[aid.to_u64()].len() {
+                                let label = hbc_extract_text(vm, vm.arrs[aid.to_u64()][fi])
+                                let item_tag = if tid.len() > 0u64 { "${tid}_item_${fi}" } else { "flatlist_item_${fi}" }
+                                let _ = session_add_compose_node_in_window(mut s, wid, "list_item", label, item_tag, 16, y, 344, y + 44, true)
+                                y += 52
+                                fi += 1u64
+                            }
+                        }
+                    },
+                    _ => {},
+                }
+                return y
             }
             if tag == "TextInput" {
                 let val_s = hbc_val_to_str(hbc_obj_get(vm, oid, "value"))

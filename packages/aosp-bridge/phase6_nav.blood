@@ -1,0 +1,776 @@
+// Phase 6 Real-World App Hardening:
+// - Multi-Activity navigation (`Intent` extras + `startActivity`/`finish` view backstack)
+// - `FragmentManager` replace/add/popBackStack
+// - Virtualized `RecyclerView` / `ListView` & Compose `LazyColumn` scroll windowing
+// - Jetpack Compose `NavController` route stack & settled `AnimatedVisibility`
+// - Flutter 3.24.x–3.29.x multi-version `SemanticsNode` wire decoder & `MethodChannel` mock registry
+namespace aosp_bridge
+
+pub struct IntentRecord {
+    pub intent_ref: u32,
+    pub target_class: str,
+    pub action: str,
+    pub str_extras: Vec<(str, str)>,
+    pub int_extras: Vec<(str, i32)>,
+}
+
+pub struct SavedActivityFrame {
+    pub activity_name: str,
+    pub intent_ref: u32,
+    pub views: Vec<ViewNode>,
+}
+
+pub struct FragmentRecord {
+    pub container_id: u32,
+    pub tag: str,
+    pub active: bool,
+}
+
+pub struct VirtualListState {
+    pub list_tag: str,
+    pub source: str,
+    pub items: Vec<str>,
+    pub scroll_offset: u32,
+    pub viewport_rows: u32,
+}
+
+pub struct MethodChannelMock {
+    pub channel: str,
+    pub method: str,
+    pub response_json: str,
+}
+
+pub struct MethodChannelCall {
+    pub channel: str,
+    pub method: str,
+    pub args_json: str,
+    pub handled: bool,
+}
+
+pub struct Phase6State {
+    pub intents: Vec<IntentRecord>,
+    pub next_intent_ref: u32,
+    pub active_intent_ref: u32,
+    pub activity_view_stack: Vec<SavedActivityFrame>,
+    pub fragments: Vec<FragmentRecord>,
+    pub fragment_backstack: Vec<(u32, str)>,
+    pub virtual_lists: Vec<VirtualListState>,
+    pub compose_nav_stack: Vec<str>,
+    pub flutter_engine_minor: u32,
+    pub flutter_method_mocks: Vec<MethodChannelMock>,
+    pub flutter_method_calls: Vec<MethodChannelCall>,
+}
+
+pub fn new_phase6_state() -> Phase6State {
+    Phase6State {
+        intents: Vec.new(),
+        next_intent_ref: 9000u32,
+        active_intent_ref: 0u32,
+        activity_view_stack: Vec.new(),
+        fragments: Vec.new(),
+        fragment_backstack: Vec.new(),
+        virtual_lists: Vec.new(),
+        compose_nav_stack: Vec.new(),
+        flutter_engine_minor: 24u32,
+        flutter_method_mocks: Vec.new(),
+        flutter_method_calls: Vec.new(),
+    }
+}
+
+fn clone_str_pairs(src: [((str, str))]) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = Vec.new()
+    let i: u64 = 0u64
+    while i < src.len() {
+        out.push((src[i].0.clone(), src[i].1.clone()))
+        i += 1u64
+    }
+    out
+}
+
+fn clone_str_i32_pairs(src: [((str, i32))]) -> Vec<(str, i32)> {
+    let out: Vec<(str, i32)> = Vec.new()
+    let i: u64 = 0u64
+    while i < src.len() {
+        out.push((src[i].0.clone(), src[i].1))
+        i += 1u64
+    }
+    out
+}
+
+fn clone_u32_str_pairs(src: [((u32, str))]) -> Vec<(u32, str)> {
+    let out: Vec<(u32, str)> = Vec.new()
+    let i: u64 = 0u64
+    while i < src.len() {
+        out.push((src[i].0, src[i].1.clone()))
+        i += 1u64
+    }
+    out
+}
+
+fn clone_str_vec(src: [str]) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let i: u64 = 0u64
+    while i < src.len() {
+        out.push(src[i].clone())
+        i += 1u64
+    }
+    out
+}
+
+pub fn clone_phase6_state(p: Phase6State) -> Phase6State {
+    let intents: Vec<IntentRecord> = Vec.new()
+    let i: u64 = 0u64
+    while i < p.intents.len() {
+        let it = p.intents[i]
+        intents.push(IntentRecord {
+            intent_ref: it.intent_ref,
+            target_class: it.target_class.clone(),
+            action: it.action.clone(),
+            str_extras: clone_str_pairs(it.str_extras),
+            int_extras: clone_str_i32_pairs(it.int_extras),
+        })
+        i += 1u64
+    }
+    let astack: Vec<SavedActivityFrame> = Vec.new()
+    let ai: u64 = 0u64
+    while ai < p.activity_view_stack.len() {
+        let fr = p.activity_view_stack[ai]
+        astack.push(SavedActivityFrame {
+            activity_name: fr.activity_name.clone(),
+            intent_ref: fr.intent_ref,
+            views: clone_views(fr.views),
+        })
+        ai += 1u64
+    }
+    let frags: Vec<FragmentRecord> = Vec.new()
+    let fi: u64 = 0u64
+    while fi < p.fragments.len() {
+        let f = p.fragments[fi]
+        frags.push(FragmentRecord {
+            container_id: f.container_id,
+            tag: f.tag.clone(),
+            active: f.active,
+        })
+        fi += 1u64
+    }
+    let vlists: Vec<VirtualListState> = Vec.new()
+    let vi: u64 = 0u64
+    while vi < p.virtual_lists.len() {
+        let vl = p.virtual_lists[vi]
+        vlists.push(VirtualListState {
+            list_tag: vl.list_tag.clone(),
+            source: vl.source.clone(),
+            items: clone_str_vec(vl.items),
+            scroll_offset: vl.scroll_offset,
+            viewport_rows: vl.viewport_rows,
+        })
+        vi += 1u64
+    }
+    let mocks: Vec<MethodChannelMock> = Vec.new()
+    let mi: u64 = 0u64
+    while mi < p.flutter_method_mocks.len() {
+        let m = p.flutter_method_mocks[mi]
+        mocks.push(MethodChannelMock {
+            channel: m.channel.clone(),
+            method: m.method.clone(),
+            response_json: m.response_json.clone(),
+        })
+        mi += 1u64
+    }
+    let calls: Vec<MethodChannelCall> = Vec.new()
+    let ci: u64 = 0u64
+    while ci < p.flutter_method_calls.len() {
+        let c = p.flutter_method_calls[ci]
+        calls.push(MethodChannelCall {
+            channel: c.channel.clone(),
+            method: c.method.clone(),
+            args_json: c.args_json.clone(),
+            handled: c.handled,
+        })
+        ci += 1u64
+    }
+    Phase6State {
+        intents: intents,
+        next_intent_ref: p.next_intent_ref,
+        active_intent_ref: p.active_intent_ref,
+        activity_view_stack: astack,
+        fragments: frags,
+        fragment_backstack: clone_u32_str_pairs(p.fragment_backstack),
+        virtual_lists: vlists,
+        compose_nav_stack: clone_str_vec(p.compose_nav_stack),
+        flutter_engine_minor: p.flutter_engine_minor,
+        flutter_method_mocks: mocks,
+        flutter_method_calls: calls,
+    }
+}
+
+// ---------- 1. Multi-Activity Navigation & Intent Extras ----------
+
+fn p6_clone_view(v: ViewNode) -> ViewNode {
+    ViewNode {
+        node_id: v.node_id,
+        window_id: v.window_id,
+        source: v.source.clone(),
+        role: v.role.clone(),
+        text: v.text.clone(),
+        content_desc: v.content_desc.clone(),
+        test_tag: v.test_tag.clone(),
+        left: v.left,
+        top: v.top,
+        right: v.right,
+        bottom: v.bottom,
+        enabled: v.enabled,
+        clickable: v.clickable,
+        focused: v.focused,
+        checked: v.checked,
+    }
+}
+
+pub fn session_create_intent(mut s: SimSession, target_class: str, action: str) -> u32 {
+    let ref_id = s.phase6.next_intent_ref
+    s.phase6.next_intent_ref += 1u32
+    s.phase6.intents.push(IntentRecord {
+        intent_ref: ref_id,
+        target_class: target_class.clone(),
+        action: action.clone(),
+        str_extras: Vec.new(),
+        int_extras: Vec.new(),
+    })
+    ref_id
+}
+
+pub fn session_intent_put_str(mut s: SimSession, intent_ref: u32, key: str, val: str) {
+    let i: u64 = 0u64
+    while i < s.phase6.intents.len() {
+        if s.phase6.intents[i].intent_ref == intent_ref {
+            let j: u64 = 0u64
+            while j < s.phase6.intents[i].str_extras.len() {
+                if s.phase6.intents[i].str_extras[j].0 == key {
+                    s.phase6.intents[i].str_extras[j] = (key.clone(), val.clone())
+                    return
+                }
+                j += 1u64
+            }
+            s.phase6.intents[i].str_extras.push((key.clone(), val.clone()))
+            return
+        }
+        i += 1u64
+    }
+}
+
+pub fn session_intent_put_int(mut s: SimSession, intent_ref: u32, key: str, val: i32) {
+    let i: u64 = 0u64
+    while i < s.phase6.intents.len() {
+        if s.phase6.intents[i].intent_ref == intent_ref {
+            let j: u64 = 0u64
+            while j < s.phase6.intents[i].int_extras.len() {
+                if s.phase6.intents[i].int_extras[j].0 == key {
+                    s.phase6.intents[i].int_extras[j] = (key.clone(), val)
+                    return
+                }
+                j += 1u64
+            }
+            s.phase6.intents[i].int_extras.push((key.clone(), val))
+            return
+        }
+        i += 1u64
+    }
+}
+
+pub fn session_intent_get_str(s: SimSession, intent_ref: u32, key: str) -> str {
+    let i: u64 = 0u64
+    while i < s.phase6.intents.len() {
+        if s.phase6.intents[i].intent_ref == intent_ref {
+            let j: u64 = 0u64
+            while j < s.phase6.intents[i].str_extras.len() {
+                if s.phase6.intents[i].str_extras[j].0 == key {
+                    return s.phase6.intents[i].str_extras[j].1.clone()
+                }
+                j += 1u64
+            }
+            return ""
+        }
+        i += 1u64
+    }
+    ""
+}
+
+pub fn session_intent_get_int(s: SimSession, intent_ref: u32, key: str, default_v: i32) -> i32 {
+    let i: u64 = 0u64
+    while i < s.phase6.intents.len() {
+        if s.phase6.intents[i].intent_ref == intent_ref {
+            let j: u64 = 0u64
+            while j < s.phase6.intents[i].int_extras.len() {
+                if s.phase6.intents[i].int_extras[j].0 == key {
+                    return s.phase6.intents[i].int_extras[j].1
+                }
+                j += 1u64
+            }
+            return default_v
+        }
+        i += 1u64
+    }
+    default_v
+}
+
+fn intent_target_class(s: SimSession, intent_ref: u32) -> str {
+    let i: u64 = 0u64
+    while i < s.phase6.intents.len() {
+        if s.phase6.intents[i].intent_ref == intent_ref {
+            return s.phase6.intents[i].target_class.clone()
+        }
+        i += 1u64
+    }
+    ".UnknownActivity"
+}
+
+pub fn session_start_activity_intent(mut s: SimSession, intent_ref: u32) {
+    let cur_name = session_active_activity(s)
+    s.phase6.activity_view_stack.push(SavedActivityFrame {
+        activity_name: cur_name,
+        intent_ref: s.phase6.active_intent_ref,
+        views: clone_views(s.views),
+    })
+    if s.activities.len() > 0u64 {
+        let top = s.activities.len() - 1u64
+        s.activities[top].state = "STOPPED"
+    }
+    let target = intent_target_class(s, intent_ref)
+    s.activities.push(ActivityRecord {
+        name: target,
+        state: "RESUMED",
+        window_id: top_window_id(s.windows),
+    })
+    s.phase6.active_intent_ref = intent_ref
+    s.views = Vec.new()
+    s.ui_revision += 1u64
+}
+
+pub fn session_finish_current_activity(mut s: SimSession) -> bool {
+    if s.activities.len() <= 1u64 {
+        return false
+    }
+    try { let _ = s.activities.pop()? } catch { std.NotFound => {} }
+    let top = s.activities.len() - 1u64
+    s.activities[top].state = "RESUMED"
+    if s.phase6.activity_view_stack.len() > 0u64 {
+        match try { Option<SavedActivityFrame>.Some(s.phase6.activity_view_stack.pop()?) } catch { std.NotFound => Option<SavedActivityFrame>.None } {
+            .Some(prev) => {
+                s.views = prev.views
+                s.phase6.active_intent_ref = prev.intent_ref
+            },
+            .None => {},
+        }
+    }
+    s.ui_revision += 1u64
+    true
+}
+
+// ---------- 2. FragmentManager Backstack ----------
+
+pub fn session_fragment_replace(mut s: SimSession, container_id: u32, tag: str, add_to_backstack: bool) {
+    let prev_tag = session_active_fragment(s, container_id)
+    if add_to_backstack && prev_tag.len() > 0u64 {
+        s.phase6.fragment_backstack.push((container_id, prev_tag))
+    }
+    let i: u64 = 0u64
+    while i < s.phase6.fragments.len() {
+        if s.phase6.fragments[i].container_id == container_id {
+            s.phase6.fragments[i].active = false
+        }
+        i += 1u64
+    }
+    s.phase6.fragments.push(FragmentRecord {
+        container_id: container_id,
+        tag: tag.clone(),
+        active: true,
+    })
+    s.ui_revision += 1u64
+}
+
+pub fn session_fragment_pop_backstack(mut s: SimSession) -> bool {
+    if s.phase6.fragment_backstack.len() == 0u64 {
+        return false
+    }
+    match try { Option<(u32, str)>.Some(s.phase6.fragment_backstack.pop()?) } catch { std.NotFound => Option<(u32, str)>.None } {
+        .Some((cid, prev_tag)) => {
+            session_fragment_replace(mut s, cid, prev_tag, false)
+            true
+        },
+        .None => false,
+    }
+}
+
+pub fn session_active_fragment(s: SimSession, container_id: u32) -> str {
+    let i = s.phase6.fragments.len()
+    while i > 0u64 {
+        let idx = i - 1u64
+        if s.phase6.fragments[idx].container_id == container_id && s.phase6.fragments[idx].active {
+            return s.phase6.fragments[idx].tag.clone()
+        }
+        i -= 1u64
+    }
+    ""
+}
+
+// ---------- 3. Virtualized RecyclerView / ListView / Compose LazyColumn ----------
+
+fn materialize_virtual_list_views(mut s: SimSession, vl_idx: u64) {
+    if vl_idx >= s.phase6.virtual_lists.len() { return }
+    let list_tag = s.phase6.virtual_lists[vl_idx].list_tag.clone()
+    let source = s.phase6.virtual_lists[vl_idx].source.clone()
+    let offset = s.phase6.virtual_lists[vl_idx].scroll_offset
+    let rows = s.phase6.virtual_lists[vl_idx].viewport_rows
+    let total = s.phase6.virtual_lists[vl_idx].items.len()
+    let prefix = "${list_tag}_item_"
+
+    // Remove previously materialized rows for this virtual list
+    let kept: Vec<ViewNode> = Vec.new()
+    let i: u64 = 0u64
+    while i < s.views.len() {
+        let is_mine = s.views[i].test_tag.len() >= prefix.len() && s.views[i].test_tag.starts_with(prefix)
+        if !is_mine {
+            kept.push(p6_clone_view(s.views[i]))
+        }
+        i += 1u64
+    }
+    s.views = kept
+
+    let wid = top_window_id(s.windows)
+    let start = offset.to_u64()
+    let end = start + rows.to_u64()
+    if end > total { end = total }
+    let row_h = 56
+    let cur = start
+    let slot = 0
+    while cur < end {
+        let label = s.phase6.virtual_lists[vl_idx].items[cur].clone()
+        let top_y = 96 + slot * row_h
+        let nid = s.next_node_id
+        s.next_node_id += 1u32
+        s.views.push(ViewNode {
+            node_id: nid,
+            window_id: wid,
+            source: source.clone(),
+            role: "list_item",
+            text: label,
+            content_desc: "",
+            test_tag: "${prefix}${cur}",
+            left: 16,
+            top: top_y,
+            right: 344,
+            bottom: top_y + 48,
+            enabled: true,
+            clickable: true,
+            focused: false,
+            checked: -1,
+        })
+        cur += 1u64
+        slot += 1
+    }
+    s.ui_revision += 1u64
+}
+
+pub fn session_bind_virtual_list(
+    mut s: SimSession,
+    list_tag: str,
+    source: str,
+    items: Vec<str>,
+    viewport_rows: u32,
+) {
+    let rows = if viewport_rows == 0u32 { 5u32 } else { viewport_rows }
+    let i: u64 = 0u64
+    while i < s.phase6.virtual_lists.len() {
+        if s.phase6.virtual_lists[i].list_tag == list_tag {
+            s.phase6.virtual_lists[i].items = clone_str_vec(items)
+            s.phase6.virtual_lists[i].source = source.clone()
+            s.phase6.virtual_lists[i].viewport_rows = rows
+            s.phase6.virtual_lists[i].scroll_offset = 0u32
+            materialize_virtual_list_views(mut s, i)
+            return
+        }
+        i += 1u64
+    }
+    let idx = s.phase6.virtual_lists.len()
+    s.phase6.virtual_lists.push(VirtualListState {
+        list_tag: list_tag.clone(),
+        source: source.clone(),
+        items: clone_str_vec(items),
+        scroll_offset: 0u32,
+        viewport_rows: rows,
+    })
+    materialize_virtual_list_views(mut s, idx)
+}
+
+pub fn session_scroll_virtual_list(mut s: SimSession, list_tag: str, delta_rows: i32) -> u32 {
+    let i: u64 = 0u64
+    while i < s.phase6.virtual_lists.len() {
+        if s.phase6.virtual_lists[i].list_tag == list_tag {
+            let total = s.phase6.virtual_lists[i].items.len().to_i64()
+            let vp = s.phase6.virtual_lists[i].viewport_rows.to_i64()
+            let max_off = if total > vp { total - vp } else { 0i64 }
+            let next = s.phase6.virtual_lists[i].scroll_offset.to_i64() + delta_rows.to_i64()
+            if next < 0i64 { next = 0i64 }
+            if next > max_off { next = max_off }
+            s.phase6.virtual_lists[i].scroll_offset = next.to_u32()
+            materialize_virtual_list_views(mut s, i)
+            return s.phase6.virtual_lists[i].scroll_offset
+        }
+        i += 1u64
+    }
+    0u32
+}
+
+// ---------- 4. Jetpack Compose Navigation-Compose & AnimatedVisibility ----------
+
+pub fn session_compose_nav_init(mut s: SimSession, start_route: str) {
+    s.phase6.compose_nav_stack = [start_route.clone()]
+    s.ui_revision += 1u64
+}
+
+pub fn session_compose_navigate(mut s: SimSession, route: str) {
+    s.phase6.compose_nav_stack.push(route.clone())
+    s.ui_revision += 1u64
+}
+
+pub fn session_compose_pop_backstack(mut s: SimSession) -> bool {
+    if s.phase6.compose_nav_stack.len() <= 1u64 {
+        return false
+    }
+    try { let _ = s.phase6.compose_nav_stack.pop()? } catch { std.NotFound => {} }
+    s.ui_revision += 1u64
+    true
+}
+
+pub fn session_compose_current_route(s: SimSession) -> str {
+    if s.phase6.compose_nav_stack.len() == 0u64 {
+        return ""
+    }
+    s.phase6.compose_nav_stack[s.phase6.compose_nav_stack.len() - 1u64].clone()
+}
+
+pub fn session_compose_animated_visibility(mut s: SimSession, visible: bool, tag: str, text: str) -> bool {
+    // Remove existing node with matching tag first so settled state has zero stale ghosts
+    let kept: Vec<ViewNode> = Vec.new()
+    let i: u64 = 0u64
+    while i < s.views.len() {
+        if s.views[i].test_tag != tag {
+            kept.push(p6_clone_view(s.views[i]))
+        }
+        i += 1u64
+    }
+    s.views = kept
+    if visible {
+        let wid = top_window_id(s.windows)
+        let _ = session_add_compose_node_in_window(mut s, wid, "text", text, tag, 16, 160, 344, 200, false)
+    } else {
+        s.ui_revision += 1u64
+    }
+    visible
+}
+
+// ---------- 5. Flutter Multi-Version Semantics (3.24.x–3.29.x) & MethodChannel Mocks ----------
+
+pub fn session_register_method_channel_mock(
+    mut s: SimSession,
+    channel: str,
+    method: str,
+    response_json: str,
+) {
+    let i: u64 = 0u64
+    while i < s.phase6.flutter_method_mocks.len() {
+        if s.phase6.flutter_method_mocks[i].channel == channel && s.phase6.flutter_method_mocks[i].method == method {
+            s.phase6.flutter_method_mocks[i].response_json = response_json.clone()
+            return
+        }
+        i += 1u64
+    }
+    s.phase6.flutter_method_mocks.push(MethodChannelMock {
+        channel: channel.clone(),
+        method: method.clone(),
+        response_json: response_json.clone(),
+    })
+}
+
+pub fn session_invoke_method_channel(
+    mut s: SimSession,
+    channel: str,
+    method: str,
+    args_json: str,
+) -> (bool, str) {
+    let i: u64 = 0u64
+    while i < s.phase6.flutter_method_mocks.len() {
+        if s.phase6.flutter_method_mocks[i].channel == channel && s.phase6.flutter_method_mocks[i].method == method {
+            let resp = s.phase6.flutter_method_mocks[i].response_json.clone()
+            s.phase6.flutter_method_calls.push(MethodChannelCall {
+                channel: channel.clone(),
+                method: method.clone(),
+                args_json: args_json.clone(),
+                handled: true,
+            })
+            return (true, resp)
+        }
+        i += 1u64
+    }
+    s.phase6.flutter_method_calls.push(MethodChannelCall {
+        channel: channel.clone(),
+        method: method.clone(),
+        args_json: args_json.clone(),
+        handled: false,
+    })
+    (false, "{\"error\":\"MissingPluginException\"}")
+}
+
+// Version-aware Flutter 3.24.x..3.29.x SemanticsNode.updateWith wire decoder.
+// - engine_minor <= 26 (Flutter 3.24.x): 56-byte header (ident_idx at +52, label at +56, value at +64, hint at +80)
+// - engine_minor >= 27 (Flutter 3.27.x..3.29.x): 64-byte header (flags2 at +8, ident_idx at +56, tooltip_idx at +60, label at +64)
+pub fn session_apply_flutter_wire_semantics_versioned(
+    mut s: SimSession,
+    buf: [u8],
+    strings: [str],
+    engine_minor: u32,
+) -> u64 {
+    s.phase6.flutter_engine_minor = engine_minor
+    if engine_minor <= 26u32 {
+        return session_apply_flutter_wire_semantics_packet(mut s, buf, strings)
+    }
+    s.flutter_active = true
+    let wid = top_window_id(s.windows)
+    let off: u64 = 0u64
+    let added: u64 = 0u64
+    // Flutter 3.27+ compact record layout:
+    // [0] sem_id, [4] flags, [8] flags2, [12] actions, [16..55] metrics(10 x i32),
+    // [56] ident_idx, [60] tooltip_idx, [64] label_idx, [68] value_idx, [72] hint_idx,
+    // [76..91] rect (l,t,r,b f32), [92] child_count, [96..] child_ids
+    while off + 96u64 <= buf.len() {
+        let sem_id = fl_read_i32_le(buf, off)
+        let flags = fl_read_i32_le(buf, off + 4u64)
+        let actions = fl_read_i32_le(buf, off + 12u64)
+        let ident_idx = fl_read_i32_le(buf, off + 56u64)
+        let tooltip_idx = fl_read_i32_le(buf, off + 60u64)
+        let label_idx = fl_read_i32_le(buf, off + 64u64)
+        let value_idx = fl_read_i32_le(buf, off + 68u64)
+        let hint_idx = fl_read_i32_le(buf, off + 72u64)
+        let l = fl_read_f32_to_i32_le(buf, off + 76u64)
+        let t = fl_read_f32_to_i32_le(buf, off + 80u64)
+        let r = fl_read_f32_to_i32_le(buf, off + 84u64)
+        let b = fl_read_f32_to_i32_le(buf, off + 88u64)
+        let child_cnt = fl_read_i32_le(buf, off + 92u64)
+        if child_cnt < 0 || child_cnt > 256 { break }
+        off += 96u64 + (child_cnt.to_u64() * 4u64)
+
+        let ident = if ident_idx >= 0 && ident_idx.to_u64() < strings.len() { strings[ident_idx.to_u64()].clone() } else { "" }
+        let tooltip = if tooltip_idx >= 0 && tooltip_idx.to_u64() < strings.len() { strings[tooltip_idx.to_u64()].clone() } else { "" }
+        let label = if label_idx >= 0 && label_idx.to_u64() < strings.len() { strings[label_idx.to_u64()].clone() } else { "" }
+        let val = if value_idx >= 0 && value_idx.to_u64() < strings.len() { strings[value_idx.to_u64()].clone() } else { "" }
+        let hint = if hint_idx >= 0 && hint_idx.to_u64() < strings.len() { strings[hint_idx.to_u64()].clone() } else { "" }
+
+        let txt = if label.len() > 0u64 { label } else if val.len() > 0u64 { val } else if hint.len() > 0u64 { hint } else { tooltip.clone() }
+        if txt.len() > 0u64 || ident.len() > 0u64 {
+            let is_btn = (flags & 8) != 0 || (actions & 1) != 0
+            let is_inp = (flags & 16) != 0
+            let role = if is_inp { "input" } else if is_btn { "button" } else { "text" }
+            let nid = s.next_node_id
+            s.next_node_id += 1u32
+            s.views.push(ViewNode {
+                node_id: nid,
+                window_id: wid,
+                source: "flutter",
+                role: role,
+                text: txt,
+                content_desc: tooltip,
+                test_tag: ident,
+                left: l,
+                top: t,
+                right: r,
+                bottom: b,
+                enabled: true,
+                clickable: is_btn || is_inp,
+                focused: false,
+                checked: -1,
+            })
+            s.flutter_semantics_ids.push((nid, sem_id))
+            added += 1u64
+        }
+    }
+    if added > 0u64 {
+        s.ui_revision += 1u64
+    }
+    added
+}
+
+// ---------- 6. JNI Dispatch Hook for Phase 6 Android/Compose/Flutter Classes ----------
+
+pub fn phase6_dispatch_jni(
+    mut s: SimSession,
+    class_name: str,
+    method_name: str,
+    args: [vm_core.Val],
+) -> Option<vm_core.Val> {
+    // android.content.Intent
+    if class_name == "Landroid/content/Intent;" {
+        if method_name == "<init>" {
+            let target = if args.len() >= 3u64 {
+                vm_core.get_string(s.vm.heap, vm_core.val_as_ref(args[2]))
+            } else if args.len() >= 2u64 {
+                vm_core.get_string(s.vm.heap, vm_core.val_as_ref(args[1]))
+            } else {
+                ""
+            }
+            let iref = session_create_intent(mut s, target, "android.intent.action.MAIN")
+            return Option.Some(vm_core.Val.Ref(iref))
+        }
+        if method_name == "putExtra" && args.len() >= 3u64 {
+            let iref = vm_core.val_as_ref(args[0])
+            let key = vm_core.get_string(s.vm.heap, vm_core.val_as_ref(args[1]))
+            match args[2] {
+                .Ref(vref) => session_intent_put_str(mut s, iref, key, vm_core.get_string(s.vm.heap, vref)),
+                .Int(iv) => session_intent_put_int(mut s, iref, key, iv),
+                _ => {},
+            }
+            return Option.Some(vm_core.Val.Ref(iref))
+        }
+        if method_name == "getStringExtra" && args.len() >= 2u64 {
+            let iref = vm_core.val_as_ref(args[0])
+            let key = vm_core.get_string(s.vm.heap, vm_core.val_as_ref(args[1]))
+            let sv = session_intent_get_str(s, iref, key)
+            return Option.Some(vm_core.Val.Ref(vm_core.alloc_string(mut s.vm.heap, sv)))
+        }
+        if method_name == "getIntExtra" && args.len() >= 3u64 {
+            let iref = vm_core.val_as_ref(args[0])
+            let key = vm_core.get_string(s.vm.heap, vm_core.val_as_ref(args[1]))
+            let def_v = vm_core.val_as_int(args[2])
+            return Option.Some(vm_core.Val.Int(session_intent_get_int(s, iref, key, def_v)))
+        }
+    }
+
+    // androidx.navigation.NavController / NavHostController
+    if class_name == "Landroidx/navigation/NavController;" || class_name == "Landroidx/navigation/NavHostController;" {
+        if method_name == "navigate" && args.len() >= 2u64 {
+            let route = vm_core.get_string(s.vm.heap, vm_core.val_as_ref(args[1]))
+            session_compose_navigate(mut s, route)
+            return Option.Some(vm_core.Val.Int(0))
+        }
+        if method_name == "popBackStack" {
+            let ok = session_compose_pop_backstack(mut s)
+            return Option.Some(vm_core.Val.Int(if ok { 1 } else { 0 }))
+        }
+        if method_name == "getCurrentRoute" {
+            let r = session_compose_current_route(s)
+            return Option.Some(vm_core.Val.Ref(vm_core.alloc_string(mut s.vm.heap, r)))
+        }
+    }
+
+    // io.flutter.plugin.common.MethodChannel
+    if class_name == "Lio/flutter/plugin/common/MethodChannel;" {
+        if method_name == "invokeMethod" && args.len() >= 3u64 {
+            let ch = vm_core.get_string(s.vm.heap, vm_core.val_as_ref(args[0]))
+            let mname = vm_core.get_string(s.vm.heap, vm_core.val_as_ref(args[1]))
+            let ajson = vm_core.get_string(s.vm.heap, vm_core.val_as_ref(args[2]))
+            let (_ok, resp) = session_invoke_method_channel(mut s, ch, mname, ajson)
+            return Option.Some(vm_core.Val.Ref(vm_core.alloc_string(mut s.vm.heap, resp)))
+        }
+    }
+
+    Option.None
+}

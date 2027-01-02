@@ -81,6 +81,7 @@ pub struct SessionSnapshotMeta {
     pub rn_text_bindings: Vec<RnTextBinding>,
     pub rn_input_bindings: Vec<RnInputBinding>,
     pub rn_press_actions: Vec<RnPressAction>,
+    pub phase6: Phase6State,
 }
 
 pub struct SimSession {
@@ -162,6 +163,7 @@ pub struct SimSession {
     pub rn_text_bindings: Vec<RnTextBinding>,
     pub rn_input_bindings: Vec<RnInputBinding>,
     pub rn_press_actions: Vec<RnPressAction>,
+    pub phase6: Phase6State,
 }
 
 fn clone_view_node(v: ViewNode) -> ViewNode {
@@ -307,6 +309,7 @@ pub fn open_session(package_name: str, initial_wall_ns: u64) -> SimSession needs
         rn_text_bindings: Vec.new(),
         rn_input_bindings: Vec.new(),
         rn_press_actions: Vec.new(),
+        phase6: new_phase6_state(),
     }
 }
 
@@ -814,6 +817,7 @@ pub fn session_checkpoint_create(mut s: SimSession, label: str) -> u32 needs { s
         rn_text_bindings: clone_rn_text_bindings(s.rn_text_bindings),
         rn_input_bindings: clone_rn_input_bindings(s.rn_input_bindings),
         rn_press_actions: clone_rn_press_actions(s.rn_press_actions),
+        phase6: clone_phase6_state(s.phase6),
     })
     cp_id
 }
@@ -881,6 +885,7 @@ pub fn session_checkpoint_rewind(mut s: SimSession, cp_id: u32) needs { std.sys.
             s.rn_text_bindings = clone_rn_text_bindings(s.cp_meta[i].rn_text_bindings)
             s.rn_input_bindings = clone_rn_input_bindings(s.cp_meta[i].rn_input_bindings)
             s.rn_press_actions = clone_rn_press_actions(s.cp_meta[i].rn_press_actions)
+            s.phase6 = clone_phase6_state(s.cp_meta[i].phase6)
             while s.cp_meta.len() > i + 1u64 {
                 try { let _ = s.cp_meta.pop()? } catch { std.NotFound => {} }
             }
@@ -1892,10 +1897,28 @@ fn handle_native_call(
         }
     }
 
+    // ---------- Phase 6 Real-World Navigation, Intent, Compose & Flutter Hooks ----------
+    match phase6_dispatch_jni(mut s, class_name, method_name, args) {
+        .Some(v) => return v,
+        .None => {},
+    }
+
     // ---------- android.app.Activity / AppCompatActivity XML Bridge ----------
     if vm_core.vm_is_activity_class(s.vm, class_name) {
-        if method_name == "<init>" || method_name == "onCreate" || method_name == "finish" {
+        if method_name == "<init>" || method_name == "onCreate" {
             return vm_core.Val.Int(0)
+        }
+        if method_name == "startActivity" && args.len() >= 2u64 {
+            let iref = vm_core.val_as_ref(args[1])
+            session_start_activity_intent(mut s, iref)
+            return vm_core.Val.Int(0)
+        }
+        if method_name == "finish" {
+            let _ = session_finish_current_activity(mut s)
+            return vm_core.Val.Int(0)
+        }
+        if method_name == "getIntent" {
+            return vm_core.Val.Ref(s.phase6.active_intent_ref)
         }
         if method_name == "setContentView" && args.len() >= 2u64 {
             let layout_res_id = vm_core.val_as_int(args[1]).to_u32()
