@@ -3,6 +3,8 @@
 All notable changes to `bloodsim` are documented in this file.
 
 ## [Unreleased]
+
+## [0.9.0-rc.1] - 2027-01-02 (Release Candidate)
 - **Phase 8 Stable Release & Distribution (`packaging/*`, `scripts/render-package-manifests.py`, `docs/PRODUCTION-GUIDE.md`, `docs/COMPATIBILITY.md`, `.github/workflows/release.yml`)**:
   - Added official package manager manifests for **Homebrew** (`packaging/homebrew/bloodsim.rb`), **Scoop** (`packaging/scoop/bloodsim.json`), and **Winget** (`packaging/winget/rfaturriza.bloodsim.yaml`), plus automated SHA-256 manifest renderer (`scripts/render-package-manifests.py`).
   - Upgraded `.github/workflows/release.yml` with **SLSA build provenance attestations** (`actions/attest-build-provenance@v2`), first-class `macos-arm64` gating, clean stable release titles, and opt-in secret-gated macOS `codesign` & Windows `signtool` hooks.
