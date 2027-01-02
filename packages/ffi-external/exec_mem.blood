@@ -845,8 +845,8 @@ pub fn bionic_shim_slab_new() -> BionicShimSlab needs { PosixExec, WinExec, Darw
         exec_region_write_bytes(code, off_ret360, [0xB8u8, 0x68u8, 0x01u8, 0x00u8, 0x00u8, 0xC3u8])?
         // mov eax, 640 (0x0280); ret
         exec_region_write_bytes(code, off_ret640, [0xB8u8, 0x80u8, 0x02u8, 0x00u8, 0x00u8, 0xC3u8])?
-        // mov eax, -1 (0xFFFFFFFF); ret
-        exec_region_write_bytes(code, off_ret_neg1, [0xB8u8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xC3u8])?
+        // mov rax, -1 (0xFFFFFFFFFFFFFFFF, valid for both int -1 and void* MAP_FAILED); ret
+        exec_region_write_bytes(code, off_ret_neg1, [0x48u8, 0xC7u8, 0xC0u8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xC3u8])?
         // mov eax, -3 (0xFFFFFFFD); ret
         exec_region_write_bytes(code, off_ret_neg3, [0xB8u8, 0xFDu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xC3u8])?
 
@@ -1080,7 +1080,7 @@ pub fn bionic_shim_slab_new() -> BionicShimSlab needs { PosixExec, WinExec, Darw
                 "malloc", "calloc", "realloc", "free",
                 "memcpy", "memmove", "memset", "memcmp",
                 "strlen", "strcmp", "strncmp",
-                "atoi", "strtol", "strtoul", "strtod", "snprintf", "abort",
+                "atoi", "strtol", "strtoul", "strtod", "snprintf", "strerror", "abort",
             ]
             let w_cursor: u64 = 0x1000u64
             let wi: u64 = 0u64
@@ -2749,6 +2749,10 @@ pub fn shim_lookup_stub(slab: BionicShimSlab, sym: str) -> u64 {
         slab.stub_mutex_unlock_fp
     } else if sym == "clock_gettime" && std.os.target() is .Windows {
         slab.stub_clock_gettime_fp
+    } else if (sym == "ftruncate" || sym == "mmap") && std.os.target() is .Windows {
+        slab.stub_ret_neg1_fp
+    } else if (sym == "munmap" || sym == "mprotect") && std.os.target() is .Windows {
+        slab.stub_zero_fp
     } else if sym == "__android_log_print" || sym == "__android_log_write" || sym == "__android_log_vprint" || sym == "__android_log_assert" || sym == "__assert2" {
         slab.stub_log_fp
     } else if sym == "__errno" || sym == "__errno_location" {
