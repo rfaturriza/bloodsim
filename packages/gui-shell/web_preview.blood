@@ -205,6 +205,88 @@ fn wp_http_body(req: str) -> str {
     ""
 }
 
+fn wp_find_header_end(buf: [u8]) -> Option<u64> {
+    let i: u64 = 0u64
+    while i + 3u64 < buf.len() {
+        if buf[i] == 13u8 && buf[i + 1u64] == 10u8 && buf[i + 2u64] == 13u8 && buf[i + 3u64] == 10u8 {
+            return Option.Some(i + 4u64)
+        }
+        i += 1u64
+    }
+    Option.None
+}
+
+fn wp_bytes_to_str(buf: [u8], start: u64, end: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    let i = start
+    while i < end && i < buf.len() {
+        out.push_byte(buf[i])
+        i += 1u64
+    }
+    out.into_str_lossy()
+}
+
+fn wp_slice_vec(buf: [u8], start: u64, max_len: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    let end = if start + max_len < buf.len() { start + max_len } else { buf.len() }
+    let i = start
+    while i < end {
+        out.push(buf[i])
+        i += 1u64
+    }
+    out
+}
+
+fn wp_load_uploaded_apk(
+    raw: [u8],
+    filename: str,
+) -> mcp_adb.McpController needs { std.sys.Fs } fails { std.sys.IoError, vm_core.ApkError, vm_core.DexError, vm_core.VmError, aosp_bridge.ArscError, bsqlite.Error, mcp.Error } {
+    let sha = aosp_bridge.sha256_hex(raw)
+    let apk = vm_core.load_apk(raw)?
+    let fallback_pkg = if filename.len() > 0u64 { filename } else { "uploaded.apk" }
+    let s = aosp_bridge.open_session(fallback_pkg, 1700000000000000000u64)?
+    try {
+        let has_manifest = apk.manifest_bytes.len() > 0u64
+        aosp_bridge.session_load_apk_with_assets(mut s, apk, raw)?
+        if has_manifest {
+            let (booted, act_name) = aosp_bridge.session_boot_launcher_activity(mut s)?
+            if !booted {
+                s.logs.push(aosp_bridge.LogEntry {
+                    level: "W",
+                    tag: "BloodSimBoot",
+                    message: "No runnable MAIN/LAUNCHER Activity class found in AndroidManifest.xml/DEX",
+                    uptime_ms: s.vm.scheduler.clock.uptime_ns / vm_core.NS_PER_MS,
+                })
+            } else if s.views.len() == 0u64 {
+                s.logs.push(aosp_bridge.LogEntry {
+                    level: "W",
+                    tag: "BloodSimBoot",
+                    message: "Launcher activity ${act_name} booted with 0 UI nodes",
+                    uptime_ms: s.vm.scheduler.clock.uptime_ns / vm_core.NS_PER_MS,
+                })
+            }
+        } else if vm_core.vm_find_class_id(s.vm, "LComposeShopApp;") is .Some(_) {
+            let _ = aosp_bridge.session_invoke(mut s, "LComposeShopApp;", "boot", "V", [])?
+        } else if vm_core.vm_find_class_id(s.vm, "LComposeUiTestSuite;") is .Some(_) {
+            let _ = aosp_bridge.session_invoke(mut s, "LComposeUiTestSuite;", "boot", "V", [])?
+        } else if vm_core.vm_find_class_id(s.vm, "LReactNativeApp;") is .Some(_) {
+            let _ = aosp_bridge.session_invoke(mut s, "LReactNativeApp;", "boot", "V", [])?
+        } else if vm_core.vm_find_class_id(s.vm, "LFlutterDemoApp;") is .Some(_) {
+            let _ = aosp_bridge.session_invoke(mut s, "LFlutterDemoApp;", "boot", "V", [])?
+        } else if vm_core.vm_find_class_id(s.vm, "LWebViewDemoApp;") is .Some(_) {
+            let _ = aosp_bridge.session_invoke(mut s, "LWebViewDemoApp;", "boot", "V", [])?
+        }
+        aosp_bridge.session_sync_display_list(mut s, Option.None)
+    } catch {
+        e => {
+            aosp_bridge.close_session(move s)
+            fail e
+        },
+    }
+    let resolved_pkg = if s.package_name.len() > 0u64 { s.package_name.clone() } else { fallback_pkg }
+    mcp_adb.new_mcp_controller(move s, resolved_pkg, sha, 42u64)?
+}
+
 fn wp_json_escape(s: str) -> str {
     let out: Vec<u8> = Vec.with_capacity(s.len() + 8u64)
     let i: u64 = 0u64
@@ -470,7 +552,10 @@ pub fn wp_html_page() -> str {
     b.push_str("@media (max-width:1024px){.workspace{grid-template-columns:48px 1fr 290px}}")
     b.push_str("@media (max-width:768px){.workspace{grid-template-columns:1fr;grid-template-rows:1fr auto;overflow:auto}.rail{display:none}.inspector{border-left:none;border-top:1px solid var(--border);max-height:48vh}.brand-sub{display:none}}")
     b.push_str("@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}")
-    b.push_str("</style></head><body><div class=\"app\">")
+    b.push_str(".drop-overlay{position:fixed;inset:0;z-index:999;display:none;align-items:center;justify-content:center;background:rgba(10,14,22,0.78);backdrop-filter:blur(4px)}")
+    b.push_str(".drop-overlay.show{display:flex}")
+    b.push_str(".drop-card{padding:36px 48px;border-radius:16px;border:2px dashed var(--accent);background:var(--surface);color:var(--fg);text-align:center;box-shadow:0 18px 48px rgba(0,0,0,0.45);display:flex;flex-direction:column;align-items:center;gap:10px;max-width:420px}")
+    b.push_str("</style></head><body><div id=\"apkDrop\" class=\"drop-overlay\" aria-hidden=\"true\"><div class=\"drop-card\"><svg width=\"36\" height=\"36\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.8\" stroke-linecap=\"round\" stroke-linejoin=\"round\" style=\"color:var(--accent)\"><path d=\"M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4\"/><polyline points=\"17 8 12 3 7 8\"/><line x1=\"12\" y1=\"3\" x2=\"12\" y2=\"15\"/></svg><div style=\"font-size:16px;font-weight:700\">Drop .apk to Boot in BloodSim</div><div style=\"font-size:12px;color:var(--fg-muted)\">Android XML, Jetpack Compose, WebView, or React Native APK</div></div></div><div class=\"app\">")
 
     // Topbar HTML
     b.push_str("<header class=\"topbar\">")
@@ -488,6 +573,7 @@ pub fn wp_html_page() -> str {
     b.push_str("</div></div>")
 
     b.push_str("<div class=\"top-right\">")
+    b.push_str("<button id=\"btnLoadApk\" class=\"btn\" onclick=\"triggerApkFile()\" title=\"Load or Drag &amp; Drop .apk file\"><svg width=\"14\" height=\"14\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4\"/><polyline points=\"17 8 12 3 7 8\"/><line x1=\"12\" y1=\"3\" x2=\"12\" y2=\"15\"/></svg><span>Load APK</span></button><input id=\"apkFile\" type=\"file\" accept=\".apk\" class=\"hidden\" onchange=\"handleApkInput(this)\">")
     b.push_str("<button id=\"btnTheme\" class=\"btn btn-icon\" onclick=\"toggleStudioTheme()\" title=\"Toggle Studio Light/Dark Theme\" aria-label=\"Toggle Studio Theme\"><svg width=\"15\" height=\"15\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><circle cx=\"12\" cy=\"12\" r=\"4\"/><path d=\"M12 2v2\"/><path d=\"M12 20v2\"/><path d=\"m4.93 4.93 1.41 1.41\"/><path d=\"m17.66 17.66 1.41 1.41\"/><path d=\"M2 12h2\"/><path d=\"M20 12h2\"/><path d=\"m6.34 17.66-1.41 1.41\"/><path d=\"m19.07 4.93-1.41 1.41\"/></svg></button>")
     b.push_str("<button id=\"btnInspToggle\" class=\"btn btn-icon\" onclick=\"toggleInspector()\" title=\"Toggle Inspector Panel\" aria-label=\"Toggle Inspector Panel\"><svg width=\"15\" height=\"15\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><rect x=\"3\" y=\"3\" width=\"18\" height=\"18\" rx=\"2\"/><line x1=\"15\" y1=\"3\" x2=\"15\" y2=\"21\"/></svg></button>")
     b.push_str("</div></header>")
@@ -606,6 +692,10 @@ pub fn wp_html_page() -> str {
     // IME-safe global shortcuts
     b.push_str("window.addEventListener('keydown',function(e){if(e.isComposing||e.keyCode===229)return;var tag=(e.target&&e.target.tagName)||'';if(tag==='INPUT'||tag==='TEXTAREA')return;if(e.key==='t'||e.key==='T'){e.preventDefault();toggleTakeover();}else if(e.key==='p'||e.key==='P'){e.preventDefault();togglePause();}else if(e.key==='Escape'){e.preventDefault();sendCmd('KEY BACK');}});")
     b.push_str("window.addEventListener('message',function(e){if(!e.data)return;if(e.data.type==='bsim_bridge'){addLog('BRIDGE',e.data.object+'.'+e.data.method+'() -> '+e.data.result);pollState();}else if(e.data.type==='bsim_sync'){addLog('SYNC',JSON.stringify(e.data.payload));}});")
+    b.push_str("window.triggerApkFile=function(){var i=document.getElementById('apkFile');if(i){i.value='';i.click();}};")
+    b.push_str("window.handleApkInput=function(inp){if(inp&&inp.files&&inp.files.length)uploadApkFile(inp.files[0]);};")
+    b.push_str("function uploadApkFile(f){if(!f)return;var nm=f.name||'app.apk';if(nm.toLowerCase().slice(-4)!=='.apk'){addLog('ERR','Please drop a .apk file (got '+nm+')');return;}var btn=document.getElementById('btnLoadApk');if(btn)btn.disabled=true;addLog('APK','Uploading '+nm+' ('+Math.round(f.size/1024)+' KB)...');fetch('/apk/upload',{method:'POST',headers:{'Content-Type':'application/octet-stream','X-Filename':encodeURIComponent(nm)},body:f}).then(function(r){return r.json();}).then(function(res){if(res.status==='ok'){S.seq=-1;addLog('APK','Loaded '+(res.package||nm)+' ('+(res.nodes||0)+' nodes)');if(res.state)applyState(res.state);else pollState();if(res.state&&res.state.webview_active)reloadWebView();}else{addLog('ERR',res.error||'Failed to load APK');}}).catch(function(e){addLog('ERR',String(e));}).finally(function(){if(btn)btn.disabled=false;});}")
+    b.push_str("var dragDepth=0,dropEl=document.getElementById('apkDrop');window.addEventListener('dragenter',function(e){e.preventDefault();dragDepth++;if(dropEl)dropEl.classList.add('show');});window.addEventListener('dragover',function(e){e.preventDefault();if(e.dataTransfer)e.dataTransfer.dropEffect='copy';});window.addEventListener('dragleave',function(e){e.preventDefault();dragDepth=Math.max(0,dragDepth-1);if(dragDepth===0&&dropEl)dropEl.classList.remove('show');});window.addEventListener('drop',function(e){e.preventDefault();dragDepth=0;if(dropEl)dropEl.classList.remove('show');var fl=e.dataTransfer&&e.dataTransfer.files;if(fl&&fl.length)uploadApkFile(fl[0]);});")
     b.push_str("renderLogs();pollState();setInterval(pollState,1200);})();</script></body></html>")
     b.into_str_lossy()
 }
@@ -782,32 +872,55 @@ pub fn run_web_preview_server(
             defer { std.sys.Net.close_quiet(move conn) }
             handled += 1u64
             let req_buf = std.bytes.Bytes.new()
-            let n = std.sys.Net.recv_upto(conn, mut req_buf, 16384u64)?
+            let n = std.sys.Net.recv_upto(conn, mut req_buf, 65536u64)?
             if n == 0u64 { continue }
-            let req = req_buf.into_str_lossy()
-            match wp_header_value(req, "content-length") {
+            let raw_req: Vec<u8> = req_buf.into_vec()
+            let hdr_reads: u32 = 0u32
+            while wp_find_header_end(raw_req) is .None && hdr_reads < 16u32 {
+                let more_h = std.bytes.Bytes.new()
+                let mh = try { std.sys.Net.recv_upto(conn, mut more_h, 16384u64)? } catch { _ => 0u64 }
+                if mh == 0u64 { break }
+                let mv = more_h.into_vec()
+                let mi: u64 = 0u64
+                while mi < mv.len() { raw_req.push(mv[mi]); mi += 1u64 }
+                hdr_reads += 1u32
+            }
+            let hdr_end = match wp_find_header_end(raw_req) {
+                .Some(e) => e,
+                .None => raw_req.len(),
+            }
+            let hdr_str = wp_bytes_to_str(raw_req, 0u64, hdr_end)
+            let want_cl: u64 = 0u64
+            match wp_header_value(hdr_str, "content-length") {
                 .Some(cl_s) => {
-                    let want_cl: u64 = 0u64
                     let ci: u64 = 0u64
                     while ci < cl_s.len() {
                         let c = cl_s.byte(ci)
                         if c >= 48u8 && c <= 57u8 { want_cl = want_cl * 10u64 + (c - 48u8).to_u64() }
                         ci += 1u64
                     }
-                    let cur_body = wp_http_body(req)
+                    if want_cl > 268435456u64 { want_cl = 268435456u64 }
                     let reads: u32 = 0u32
-                    while cur_body.len() < want_cl && reads < 64u32 {
+                    while raw_req.len() < hdr_end + want_cl && reads < 16384u32 {
+                        let rem = (hdr_end + want_cl) - raw_req.len()
+                        let chunk_cap = if rem > 65536u64 { 65536u64 } else { rem }
                         let more = std.bytes.Bytes.new()
-                        let mn = try { std.sys.Net.recv_upto(conn, mut more, want_cl - cur_body.len())? } catch { _ => 0u64 }
+                        let mn = try { std.sys.Net.recv_upto(conn, mut more, chunk_cap)? } catch { _ => 0u64 }
                         if mn == 0u64 { break }
-                        req = "${req}${more.into_str_lossy()}"
-                        cur_body = wp_http_body(req)
+                        let mv = more.into_vec()
+                        let mi: u64 = 0u64
+                        while mi < mv.len() { raw_req.push(mv[mi]); mi += 1u64 }
                         reads += 1u32
                     }
                 },
                 .None => {},
             }
-            let req_line = wp_first_line(req)
+            let req_line = wp_first_line(hdr_str)
+            let req = if str_starts(req_line, "POST /apk/upload") {
+                hdr_str.clone()
+            } else {
+                wp_bytes_to_str(raw_req, 0u64, raw_req.len())
+            }
 
             if str_starts(req_line, "GET /ws") {
                 match wp_header_value(req, "sec-websocket-key") {
@@ -994,6 +1107,54 @@ pub fn run_web_preview_server(
                     wp_send_http_bytes(conn, "200 OK", "application/json", std.bytes.of_str(out_json))?
                 } else {
                     wp_send_http_bytes(conn, "400 Bad Request", "application/json", std.bytes.of_str("{\"status\":\"error\",\"error\":\"invalid .simrec archive or no active session\"}"))?
+                }
+            } else if str_starts(req_line, "POST /apk/upload") {
+                let fname = match wp_header_value(hdr_str, "x-filename") {
+                    .Some(fn_s) => fn_s,
+                    .None => "uploaded.apk",
+                }
+                let apk_len = if want_cl > 0u64 { want_cl } else { raw_req.len() - hdr_end }
+                let apk_bytes = wp_slice_vec(raw_req, hdr_end, apk_len)
+                if apk_bytes.len() < 4u64 {
+                    wp_send_http_bytes(conn, "400 Bad Request", "application/json", std.bytes.of_str("{\"status\":\"error\",\"error\":\"Empty or truncated APK payload\"}"))?
+                } else {
+                    let loaded_opt: Option<mcp_adb.McpController> = try {
+                        Option.Some(wp_load_uploaded_apk(apk_bytes, fname)?)
+                    } catch {
+                        _ => Option<mcp_adb.McpController>.None,
+                    }
+                    match move loaded_opt {
+                        .Some(new_ctrl) => {
+                            let pkg_out = new_ctrl.session.package_name.clone()
+                            let act_out = aosp_bridge.session_active_activity(new_ctrl.session)
+                            let nodes_out = new_ctrl.session.views.len()
+                            let sha_out = new_ctrl.apk_sha256.clone()
+                            let pub_ok = try {
+                                fs_shm_init(shm_path, new_ctrl.session.display_cfg.width_px, new_ctrl.session.display_cfg.height_px)?
+                                let _rgba = render_pipeline.rp_attach_viewer(mut new_ctrl.session.render, Option.None)
+                                publish_if_live(mut new_ctrl, shm_path, mut write_seq)?
+                                true
+                            } catch {
+                                _ => false,
+                            }
+                            if pub_ok {
+                                match move ctrl_opt {
+                                    .Some(old_ctrl) => mcp_adb.close_mcp_controller(move old_ctrl),
+                                    .None => {},
+                                }
+                                ctrl_opt = Option.Some(new_ctrl)
+                                let st_json = wp_build_state_json(mut ctrl_opt, shm_path)?
+                                let out_json = "{\"status\":\"ok\",\"package\":\"${wp_json_escape(pkg_out)}\",\"activity\":\"${wp_json_escape(act_out)}\",\"nodes\":${nodes_out},\"sha256\":\"${wp_json_escape(sha_out)}\",\"state\":${st_json}}"
+                                wp_send_http_bytes(conn, "200 OK", "application/json", std.bytes.of_str(out_json))?
+                            } else {
+                                mcp_adb.close_mcp_controller(move new_ctrl)
+                                wp_send_http_bytes(conn, "500 Internal Server Error", "application/json", std.bytes.of_str("{\"status\":\"error\",\"error\":\"Failed to initialize framebuffer for uploaded APK\"}"))?
+                            }
+                        },
+                        .None => {
+                            wp_send_http_bytes(conn, "400 Bad Request", "application/json", std.bytes.of_str("{\"status\":\"error\",\"error\":\"Invalid APK archive or missing runnable DEX/manifest\"}"))?
+                        },
+                    }
                 }
             } else if str_starts(req_line, "GET /frame.png") {
                 let (hdr, rgba) = fs_shm_read_active_frame(shm_path)?

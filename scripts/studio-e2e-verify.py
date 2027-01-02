@@ -96,7 +96,7 @@ def main() -> int:
             code, _, raw_html = http_req(f"{base_url}/")
             assert code == 200, f"GET / returned {code}"
             html = raw_html.decode("utf-8")
-            for needle in ("BloodSim Studio", "/simrec/export", "/simrec/replay", "/simrec/clear"):
+            for needle in ("BloodSim Studio", "/simrec/export", "/simrec/replay", "/simrec/clear", "/apk/upload", "apkDrop", "btnLoadApk"):
                 assert needle in html, f"Missing '{needle}' in Studio HTML"
 
             # 2. GET /state
@@ -148,6 +148,21 @@ def main() -> int:
             assert rep.get("status") == "ok", f"Replay failed: {rep}"
             assert rep.get("replayed", 0) >= 1, f"Expected >=1 replayed event: {rep}"
             assert rep.get("state_digest", 0) != 0, f"Expected non-zero state_digest: {rep}"
+
+            # 6b. POST /apk/upload with invalid payload fails closed (400) without breaking live session
+            bad_req = urllib.request.Request(
+                f"{base_url}/apk/upload",
+                data=b"NOT_A_VALID_APK_ZIP",
+                headers={"Content-Type": "application/octet-stream", "X-Filename": "bad.apk", "Connection": "close"},
+                method="POST",
+            )
+            try:
+                urllib.request.urlopen(bad_req, timeout=10.0)
+                raise AssertionError("Expected 400 Bad Request for invalid APK upload")
+            except urllib.error.HTTPError as he:
+                assert he.code == 400, f"Expected 400 for bad APK upload, got {he.code}"
+                err_obj = json.loads(he.read().decode("utf-8"))
+                assert err_obj.get("status") == "error", err_obj
 
             # 7. POST /shutdown
             code, _, _ = http_req(f"{base_url}/shutdown", method="POST", payload={})
