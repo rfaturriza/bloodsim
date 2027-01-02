@@ -205,6 +205,57 @@ Measured with `scripts/bench-vs-apksim.py` using external artifacts staged in `/
 
 ---
 
+### Phase 5 — Quality, Flight Recorder & Drift Guardrails (`v0.6.0-beta.1`)
+**Objective:** Lock in deterministic UI trace capture/replay, automated Studio HTTP E2E verification, and 3-OS CI parity before expanding framework coverage.
+
+- [x] **BloodSim Studio Browser `.simrec` Flight Recorder:** Added `GET /simrec/export`, `POST /simrec/clear`, and `POST /simrec/replay` (Pure-Blood base64 decoding + `controller_replay_simrec` framebuffer sync), live `simrec_count`/`simrec_events` in `GET /state`, and Flight Recorder controls in the Timeline Inspector tab.
+- [x] **Automated Studio HTTP E2E (`scripts/studio-e2e-verify.py`):** Verifies `/`, `/state`, `/cmd` (`TAP_NODE`, `TYPE_NODE`, `CHECKPOINT`, `REWIND`, `TAKEOVER`, `HANDBACK`), `/simrec/export`, `/simrec/clear`, `/simrec/replay`, and clean `/shutdown`.
+- [x] **Differential UI Trace Replay (`scripts/ui-trace-diff.py`):** Captures `.simrec` traces, verifies 2-run deterministic BloodSim replay parity, and supports optional `--emulator <serial>` replay via `adb` + `uiautomator dump` XML normalization to catch behavioral drift against a real Android Emulator.
+- [x] **3-OS CI Verification Parity:** Wired `studio-e2e-verify.py` and `ui-trace-diff.py` alongside all 58 workspace tests across `linux-x86_64`, `macos-arm64`, and `windows-x86_64` in `.github/workflows/phase4-verify.yml`.
+
+**Go/No-Go Gate 5 (`v0.6.0-beta.1`):**
+- 58/58 Pure-Blood tests, `studio-e2e-verify.py`, and `ui-trace-diff.py` pass across all 3 OSes in CI with zero flaky regressions.
+
+---
+
+### Phase 6 — Real-World App Hardening (`v0.7.0-beta.2`)
+**Objective:** Move from single-screen validation apps to multi-screen production Android flows across all 5 supported stacks.
+
+- [ ] **Android Views & Navigation:** Support multi-`Activity` navigation (`startActivity`/`finish` backstack), `FragmentManager` transactions, and `RecyclerView`/`ListView` adapter item scrolling and recycling.
+- [ ] **Jetpack Compose:** Support `LazyColumn` scroll/indexing, `Navigation-Compose` route transitions, and settled `AnimatedVisibility` states.
+- [ ] **React Native Hermes Bytecode VM (`hbc_vm.blood`):** Expand opcode coverage (`NewObject`, `GetByVal`/`PutByVal`, comparisons, `Array.prototype.map`/`filter`, exception unwinding) for multi-screen RN release APKs.
+- [ ] **Flutter Multi-Version Semantics:** Maintain `SemanticsNode.updateWith` wire compatibility across Flutter 3.24.x–3.29.x and add a deterministic `MethodChannel` mock hook registry.
+
+**Go/No-Go Gate 6 (`v0.7.0-beta.2`):**
+- Multi-screen real-APK validation suite (navigation, scrollable lists, forms, modal dialogs) passes across XML, Compose, Flutter, React Native, and WebView.
+
+---
+
+### Phase 7 — Production Reliability, Security & Scale (`v0.9.0-rc.1`)
+**Objective:** Harden runtime stability, fail-closed parsing, schema contracts, and sustained CI performance budgets.
+
+- [ ] **Runtime & Timeout Hardening:** Structured crash/panic diagnostics, strict `--timeout-ms` enforcement across `run`, `test`, `replay`, and `serve`, and bounded memory ceilings for long-running sessions.
+- [ ] **Fail-Closed Fuzz Corpus:** Automated fuzzing against malformed APK/ZIP archives, corrupt binary `AndroidManifest.xml`/`resources.arsc`, truncated DEX/HBC bytecode, and adversarial ELF64 headers (zero silent hangs or `SIGSEGV`).
+- [ ] **Versioned Contract Freeze (`v1`):** Freeze and document JSON schemas for MCP tools (`v1`), `.simrec` archive format (`v1`), and `--json` CLI outputs with backward-compatibility fixtures.
+- [ ] **CI Performance Regression Gate:** Enforce automated cold-boot (`+10%`), Peak RSS (`+5 MB`), and CoW rewind budget gates in CI plus a 1,000-run soak test with flat RSS.
+
+**Go/No-Go Gate 7 (`v0.9.0-rc.1`):**
+- Zero crash/hang on the fuzz corpus, frozen `v1` schemas verified in CI, and sustained soak test green.
+
+---
+
+### Phase 8 — Stable Release & Distribution (`v1.0.0`)
+**Objective:** Ship signed, frictionless binaries and production documentation for teams adopting `bloodsim` in CI and AI agent workflows.
+
+- [ ] **Package Manager Distribution:** Publish Homebrew tap (`brew install rfaturriza/tap/bloodsim`), Scoop/Winget manifests for Windows, and GitHub Release archives with SHA-256 checksums and provenance attestations.
+- [ ] **Code Signing & Notarization:** Signed/notarized macOS `arm64` binaries and Authenticode-signed Windows `x86_64` binaries to eliminate Gatekeeper and SmartScreen warnings.
+- [ ] **Production Docs & Ecosystem Guides:** Framework-specific quickstarts (XML, Compose, Flutter, RN, WebView), CI workflow recipes (GitHub Actions, GitLab CI), MCP client guides (Claude Desktop, Cursor, Gemini CLI), and a semantic versioning/deprecation policy.
+
+**Go/No-Go Gate 8 (`v1.0.0` Stable):**
+- 3-OS signed release pipeline green, clean package-manager install & smoke test on fresh Linux/macOS/Windows hosts, and v1.0 stability guarantees published.
+
+---
+
 ## 3. Conformance & Regression Strategy
 
 1. **Every Bug Becomes a Fixture:** Mirror `aglose/apksim`'s discipline — every DEX miscompile, JNI divergence, or ELF loader edge case gets a minimal fixture APK/unit test.

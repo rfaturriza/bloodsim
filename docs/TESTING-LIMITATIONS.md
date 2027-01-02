@@ -8,10 +8,11 @@ This document states clearly **what `bloodsim` tests today, where each test runs
 
 | Test Suite | Where It Runs | Verified Scope | What It Does **Not** Cover |
 | :--- | :--- | :--- | :--- |
-| **Pure-Blood Workspace Tests (`blood test`)** | GitHub Actions (`linux-x86_64`, `windows-x86_64`) & local dev | **57 tests** across all 8 packages (`ffi-external`, `vm-core`, `elf-abi`, `render-pipeline`, `aosp-bridge`, `mcp-adb`, `gui-shell`, `cli`), including BloodSim Studio UI state, `InputArbiter`, WebView bridge hydration, HBC v96 VM, CoW snapshots, and MCP/ADB protocol. | Real OS display rendering (X11/Wayland/Win32/Cocoa) and real-world third-party APKs. |
-| **DEX Conformance (`scripts/conformance-diff.py`)** | GitHub Actions (`linux-x86_64`) | **12/12** real `javac` + `d8` DEX bytecode cases diffed against OpenJDK 21. | Full Dalvik/ART opcode edge cases (e.g., complex reflection, `MethodHandle`, exotic verifier corner cases). |
+| **Pure-Blood Workspace Tests (`blood test`)** | GitHub Actions (`linux-x86_64`, `macos-arm64`, `windows-x86_64`) & local dev | **58 tests** across all 8 packages (`ffi-external`, `vm-core`, `elf-abi`, `render-pipeline`, `aosp-bridge`, `mcp-adb`, `gui-shell`, `cli`), including BloodSim Studio UI state & `.simrec` Flight Recorder, `InputArbiter`, WebView bridge hydration, HBC v96 VM, CoW snapshots, ARM64/x86-64 JNI stubs, and MCP/ADB protocol. | Real OS display rendering (X11/Wayland/Win32/Cocoa) and real-world third-party APKs. |
+| **DEX Conformance (`scripts/conformance-diff.py`)** | GitHub Actions (`linux-x86_64`, `macos-arm64`, `windows-x86_64`) | **12/12** real `javac` + `d8` DEX bytecode cases diffed against OpenJDK 21 (with built-in fallback when `d8` is absent). | Full Dalvik/ART opcode edge cases (e.g., complex reflection, `MethodHandle`, exotic verifier corner cases). |
 | **Compose UI Test Harness (`scripts/compose-conformance.py`)** | GitHub Actions (`linux-x86_64`) | **8/8** API 36 Compose scenarios against the signed clean-room bundle (`aot_verified_methods=46`), Tier-1 AOT cache hit, modal z-order, R-09 zero visual drift. | Full Jetpack Compose Material3 layout/animation/gesture engine on arbitrary production apps. |
-| **Phase 2–4 Verification (`scripts/phase2-verify.py`, `phase3-verify.py`, `phase4-verify.py`)** | GitHub Actions (`linux-x86_64` & `windows-x86_64`) | 17-tool MCP + `.simrec` replay, `bloodsim test --parallel auto --repeat 1000`, `bloodsim serve` HTTP/WS, `bloodsim adb` wire bridge + Dart VM Service relay, Tier-2 JIT cache, Mesa `llvmpipe` GLES probe, Win64 ELF64 trampoline + `%fs:` rewriter probe, `libandroidx.graphics.path.so` live load. | Real Flutter/RN/WebView APKs on Windows; real macOS `arm64` execution; hardware GPU/Vulkan rendering. |
+| **Phase 2–4 Verification (`scripts/phase2-verify.py`, `phase3-verify.py`, `phase4-verify.py`)** | GitHub Actions (`linux-x86_64`, `macos-arm64`, `windows-x86_64`) | 17-tool MCP + `.simrec` replay, `bloodsim test --parallel auto --repeat 1000`, `bloodsim serve` HTTP/WS, `bloodsim adb` wire bridge + Dart VM Service relay, Tier-2 JIT cache, Mesa `llvmpipe` / ANGLE GLES probe, Win64 ELF64 trampoline + `%fs:` rewriter probe, `libandroidx.graphics.path.so` live load. | Real Flutter/RN/WebView APKs on Windows and macOS; hardware GPU/Vulkan rendering. |
+| **Studio E2E & Differential UI Trace (`scripts/studio-e2e-verify.py`, `scripts/ui-trace-diff.py`)** | GitHub Actions (`linux-x86_64`, `macos-arm64`, `windows-x86_64`) | Automated `bloodsim serve` HTTP E2E (`/`, `/state`, `/cmd`, `/simrec/export`, `/simrec/clear`, `/simrec/replay`, `/shutdown`) and 2-run deterministic `.simrec` UI trace replay parity; optional `--emulator <serial>` mode replays identical traces on a live Android Emulator via `adb` + `uiautomator dump`. | Live Android Emulator (`--emulator`) is opt-in locally/nightly and not booted on standard push/PR CI runners. |
 | **Real-APK E2E (`scripts/real-apk-e2e-verify.py` + local Gradle APKs)** | **Local Linux `x86_64` only** (binary `.apk` files are prohibited in Git per [ADR-0006](adr/0006-pinned-android-api-and-first-run-artifact-setup.md)) | **9/9 real Gradle-built APKs** across **5 frameworks** (Android XML debug/release, Jetpack Compose debug/release, Flutter 3.24.5 AOT release, React Native 0.74.5 debug + release HBC v96, Android WebView debug/release) executing the identical 5-step interactive MCP flow (`Count: 2`, `Hello, Rizky!`). | Arbitrary complex Play Store apps, multi-screen navigation graphs, background services, and non-Linux hosts. |
 | **Documentation & Policy Gates (`scripts/docs-check.py`, ADR-0005/0006)** | GitHub Actions (every PR/push) | Required docs, ADR index integrity, zero broken relative links, zero placeholder markers, zero local `.c`/`.cpp`/`.s`/`.so`/`.apk` files, `std.Unsafe` isolation to `packages/ffi-external/`. | Functional runtime correctness. |
 
@@ -57,9 +58,9 @@ This document states clearly **what `bloodsim` tests today, where each test runs
 
 | Host Platform | Current CI Status | Real-APK & Native Limitations |
 | :--- | :--- | :--- |
-| **Linux `x86_64`** | **Primary CI + Local Verified** | All 57 workspace tests, Phase 0–4 harnesses, and all 9/9 real APKs verified here. Requires `x86_64` ABI in APKs that ship native `.so` libraries (`arm64-v8a`-only APKs cannot run natively on `x86_64`). |
-| **Windows `x86_64`** | **CI Green (Core + Probes)** | 57 workspace tests, `win64-elf-probe` (MS64↔SysV trampolines + `%fs:` rewriter), and `libandroidx.graphics.path.so` pass in CI. Real Flutter AOT, React Native, and `WebView2` end-to-end APKs have **not** yet been validated on native Windows. |
-| **macOS `arm64`** | **Not Tested in CI** | ARM64 plain `RW → RX` ELF loader and Guest TLS canary exist in `packages/elf-abi` and `packages/ffi-external`, but there is currently **no macOS GitHub Actions runner**. `WKWebView`, `pkg/ui` Cocoa windowing, and `arm64-v8a` real APKs are unverified in CI. |
+| **Linux `x86_64`** | **Primary CI + Local Verified** | All 58 workspace tests, Phase 0–5 harnesses, and all 9/9 real APKs verified here. Requires `x86_64` ABI in APKs that ship native `.so` libraries (`arm64-v8a`-only APKs cannot run natively on `x86_64`). |
+| **macOS `arm64`** | **CI Green (`macos-26` + Release Verified)** | All 58 workspace tests, ARM64 JNI stubs (`FindClass`/`GetMethodID`/`NewStringUTF`/`GetStringUTFChars`), Phase 0–5 harnesses, and `v0.5.0-alpha.1` release builds pass natively on Apple Silicon. `WKWebView`, `pkg/ui` Cocoa windowing, and full `arm64-v8a` real Flutter/RN APKs are not yet end-to-end verified in CI. |
+| **Windows `x86_64`** | **CI Green (`windows-2025` + Release Verified)** | All 58 workspace tests, `win64-elf-probe` (MS64↔SysV trampolines + `%fs:` rewriter), Phase 0–5 harnesses, and `libandroidx.graphics.path.so` pass in CI. Real Flutter AOT, React Native, and `WebView2` end-to-end APKs have **not** yet been validated on native Windows. |
 | **Interactive Desktop GUI (`bloodsim gui`)** | **Unit-Tested Only** | Layout, theme toggle (`Theme.Dark`/`Theme.Light`), and `InputArbiter` routing are verified in `packages/gui-shell/gui_tests.blood`, but real X11/Wayland/Win32/Cocoa window rendering is not covered by automated headless CI visual tests. |
 
 ---
@@ -81,7 +82,7 @@ By design (see [PRD.md](PRD.md) and [ARCHITECTURE.md](ARCHITECTURE.md)), `bloods
 # 1. Documentation, ADR index, link & placeholder checks
 python3 scripts/docs-check.py
 
-# 2. All 57 Pure-Blood unit & integration tests across all 8 packages
+# 2. All 58 Pure-Blood unit & integration tests across all 8 packages
 blood test
 
 # 3. Real DEX bytecode conformance (requires javac + Android SDK d8)
@@ -92,6 +93,13 @@ python3 scripts/phase2-verify.py
 python3 scripts/phase3-verify.py
 python3 scripts/phase4-verify.py
 
-# 5. Real on-the-fly Android XML APK E2E (requires aapt2 + javac + d8)
+# 5. Phase 5 BloodSim Studio HTTP E2E & Differential UI Trace Replay
+python3 scripts/studio-e2e-verify.py --bloodsim /tmp/bloodsim
+python3 scripts/ui-trace-diff.py --self-test
+python3 scripts/ui-trace-diff.py --bloodsim /tmp/bloodsim
+# Optional: diff the identical .simrec trace against a running Android Emulator
+python3 scripts/ui-trace-diff.py --bloodsim /tmp/bloodsim --emulator emulator-5554
+
+# 6. Real on-the-fly Android XML APK E2E (requires aapt2 + javac + d8)
 python3 scripts/real-apk-e2e-verify.py
 ```
