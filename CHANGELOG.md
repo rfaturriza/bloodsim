@@ -3,6 +3,8 @@
 All notable changes to `bloodsim` are documented in this file.
 
 ## [Unreleased]
+
+## [0.7.0-beta.2] - 2027-01-02 (Beta)
 - **Phase 6 Real-World App Hardening (`packages/aosp-bridge/phase6_nav.blood`, `packages/aosp-bridge/bridge.blood`, `packages/aosp-bridge/hbc_vm.blood`, `packages/aosp-bridge/bridge_tests.blood`)**:
   - **Multi-Activity Navigation, `Intent` Extras, `FragmentManager` & Virtualized Lists**: Added `Intent` store (`putExtra`/`getStringExtra`/`getIntExtra`), `Activity.startActivity`/`finish`/`getIntent` with per-Activity view backstack restoration, `FragmentManager` replace/popBackStack, and virtualized `RecyclerView`/`ListView`/`LazyColumn` scroll windowing (`session_bind_virtual_list`, `session_scroll_virtual_list`) — all synced with `<1 ms` Mode A CoW checkpoint/rewind.
   - **Jetpack Compose Navigation & `AnimatedVisibility`**: Added `NavController`/`NavHostController` route stack (`navigate`/`popBackStack`/`getCurrentRoute`) and settled `AnimatedVisibility` state management without stale ghost nodes.

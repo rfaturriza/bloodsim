@@ -8,7 +8,7 @@ This document states clearly **what `bloodsim` tests today, where each test runs
 
 | Test Suite | Where It Runs | Verified Scope | What It Does **Not** Cover |
 | :--- | :--- | :--- | :--- |
-| **Pure-Blood Workspace Tests (`blood test`)** | GitHub Actions (`linux-x86_64`, `macos-arm64`, `windows-x86_64`) & local dev | **58 tests** across all 8 packages (`ffi-external`, `vm-core`, `elf-abi`, `render-pipeline`, `aosp-bridge`, `mcp-adb`, `gui-shell`, `cli`), including BloodSim Studio UI state & `.simrec` Flight Recorder, `InputArbiter`, WebView bridge hydration, HBC v96 VM, CoW snapshots, ARM64/x86-64 JNI stubs, and MCP/ADB protocol. | Real OS display rendering (X11/Wayland/Win32/Cocoa) and real-world third-party APKs. |
+| **Pure-Blood Workspace Tests (`blood test`)** | GitHub Actions (`linux-x86_64`, `macos-arm64`, `windows-x86_64`) & local dev | **61 tests** across all 8 packages (`ffi-external`, `vm-core`, `elf-abi`, `render-pipeline`, `aosp-bridge`, `mcp-adb`, `gui-shell`, `cli`), including BloodSim Studio UI state & `.simrec` Flight Recorder, `InputArbiter`, WebView bridge hydration, HBC v96 VM, CoW snapshots, ARM64/x86-64 JNI stubs, and MCP/ADB protocol. | Real OS display rendering (X11/Wayland/Win32/Cocoa) and real-world third-party APKs. |
 | **DEX Conformance (`scripts/conformance-diff.py`)** | GitHub Actions (`linux-x86_64`, `macos-arm64`, `windows-x86_64`) | **12/12** real `javac` + `d8` DEX bytecode cases diffed against OpenJDK 21 (with built-in fallback when `d8` is absent). | Full Dalvik/ART opcode edge cases (e.g., complex reflection, `MethodHandle`, exotic verifier corner cases). |
 | **Compose UI Test Harness (`scripts/compose-conformance.py`)** | GitHub Actions (`linux-x86_64`) | **8/8** API 36 Compose scenarios against the signed clean-room bundle (`aot_verified_methods=46`), Tier-1 AOT cache hit, modal z-order, R-09 zero visual drift. | Full Jetpack Compose Material3 layout/animation/gesture engine on arbitrary production apps. |
 | **Phase 2–4 Verification (`scripts/phase2-verify.py`, `phase3-verify.py`, `phase4-verify.py`)** | GitHub Actions (`linux-x86_64`, `macos-arm64`, `windows-x86_64`) | 17-tool MCP + `.simrec` replay, `bloodsim test --parallel auto --repeat 1000`, `bloodsim serve` HTTP/WS, `bloodsim adb` wire bridge + Dart VM Service relay, Tier-2 JIT cache, Mesa `llvmpipe` / ANGLE GLES probe, Win64 ELF64 trampoline + `%fs:` rewriter probe, `libandroidx.graphics.path.so` live load. | Real Flutter/RN/WebView APKs on Windows and macOS; hardware GPU/Vulkan rendering. |
@@ -58,9 +58,9 @@ This document states clearly **what `bloodsim` tests today, where each test runs
 
 | Host Platform | Current CI Status | Real-APK & Native Limitations |
 | :--- | :--- | :--- |
-| **Linux `x86_64`** | **Primary CI + Local Verified** | All 58 workspace tests, Phase 0–5 harnesses, and all 9/9 real APKs verified here. Requires `x86_64` ABI in APKs that ship native `.so` libraries (`arm64-v8a`-only APKs cannot run natively on `x86_64`). |
-| **macOS `arm64`** | **CI Green (`macos-26` + Release Verified)** | All 58 workspace tests, ARM64 JNI stubs (`FindClass`/`GetMethodID`/`NewStringUTF`/`GetStringUTFChars`), Phase 0–5 harnesses, and `v0.5.0-alpha.1` release builds pass natively on Apple Silicon. `WKWebView`, `pkg/ui` Cocoa windowing, and full `arm64-v8a` real Flutter/RN APKs are not yet end-to-end verified in CI. |
-| **Windows `x86_64`** | **CI Green (`windows-2025` + Release Verified)** | All 58 workspace tests, `win64-elf-probe` (MS64↔SysV trampolines + `%fs:` rewriter), Phase 0–5 harnesses, and `libandroidx.graphics.path.so` pass in CI. Real Flutter AOT, React Native, and `WebView2` end-to-end APKs have **not** yet been validated on native Windows. |
+| **Linux `x86_64`** | **Primary CI + Local Verified** | All 61 workspace tests, Phase 0–5 harnesses, and all 9/9 real APKs verified here. Requires `x86_64` ABI in APKs that ship native `.so` libraries (`arm64-v8a`-only APKs cannot run natively on `x86_64`). |
+| **macOS `arm64`** | **CI Green (`macos-26` + Release Verified)** | All 61 workspace tests, ARM64 JNI stubs (`FindClass`/`GetMethodID`/`NewStringUTF`/`GetStringUTFChars`), Phase 0–5 harnesses, and `v0.5.0-alpha.1` release builds pass natively on Apple Silicon. `WKWebView`, `pkg/ui` Cocoa windowing, and full `arm64-v8a` real Flutter/RN APKs are not yet end-to-end verified in CI. |
+| **Windows `x86_64`** | **CI Green (`windows-2025` + Release Verified)** | All 61 workspace tests, `win64-elf-probe` (MS64↔SysV trampolines + `%fs:` rewriter), Phase 0–5 harnesses, and `libandroidx.graphics.path.so` pass in CI. Real Flutter AOT, React Native, and `WebView2` end-to-end APKs have **not** yet been validated on native Windows. |
 | **Interactive Desktop GUI (`bloodsim gui`)** | **Unit-Tested Only** | Layout, theme toggle (`Theme.Dark`/`Theme.Light`), and `InputArbiter` routing are verified in `packages/gui-shell/gui_tests.blood`, but real X11/Wayland/Win32/Cocoa window rendering is not covered by automated headless CI visual tests. |
 
 ---
@@ -82,7 +82,7 @@ By design (see [PRD.md](PRD.md) and [ARCHITECTURE.md](ARCHITECTURE.md)), `bloods
 # 1. Documentation, ADR index, link & placeholder checks
 python3 scripts/docs-check.py
 
-# 2. All 58 Pure-Blood unit & integration tests across all 8 packages
+# 2. All 61 Pure-Blood unit & integration tests across all 8 packages
 blood test
 
 # 3. Real DEX bytecode conformance (requires javac + Android SDK d8)

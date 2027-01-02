@@ -1726,7 +1726,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random
     let cmd = std.sys.Env.arg(0u64) ?? "--version"
     let cache_dir = find_flag_value("--cache-dir")
     if cmd == "--version" || cmd == "-v" {
-        std.sys.Stdio.write_out("bloodsim 0.6.0-beta.1 (blood 0.0.26, beta, ModeA/B Zero-JVM, API 36, 5-Stack+StudioUI+Simrec+HBCv96+FlutterAOT+WebView+MCP+ADB)\n")?
+        std.sys.Stdio.write_out("bloodsim 0.7.0-beta.2 (blood 0.0.26, beta, ModeA/B Zero-JVM, API 36, 5-Stack+Phase6Nav+StudioUI+Simrec+HBCv96+FlutterAOT+WebView+MCP+ADB)\n")?
         0u8
     } else if cmd == "win64-elf-probe" {
         provide { std.Unsafe } {
