@@ -1917,7 +1917,34 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random
             }
             Option.Some(ctrl)
         }
-        gui_shell.run_web_preview_server(move ctrl_opt, http_port, prod_port, shm, max_req)?
+        let srv = gui_shell.wp_server_open(move ctrl_opt, http_port, prod_port, shm, max_req)?
+        defer { gui_shell.wp_server_close(move srv) }
+        while true {
+            match gui_shell.wp_server_step(mut srv, true)? {
+                .Continue => {},
+                .Shutdown => break,
+                .PendingApkUpload { conn, ctrl, raw } => {
+                    let _ = try {
+                        let _ = provide { std.Unsafe } {
+                            provide { ffi_external.PosixExec } {
+                                provide { ffi_external.WinExec } {
+                                    provide { ffi_external.DarwinJit } {
+                                        provide { ffi_external.CApiDynLib } {
+                                            load_apk_native_into_session(mut ctrl.session, raw, true, true)?
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        0u8
+                    } catch {
+                        _ => 0u8,
+                    }
+                    gui_shell.wp_server_finish_apk_upload(move conn, mut srv, move ctrl)?
+                },
+            }
+        }
+        0u8
     } else if cmd == "setup" {
         cmd_setup()?
     } else if cmd == "render-probe" {

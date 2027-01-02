@@ -555,7 +555,7 @@ pub fn wp_html_page() -> str {
     b.push_str(".drop-overlay{position:fixed;inset:0;z-index:999;display:none;align-items:center;justify-content:center;background:rgba(10,14,22,0.78);backdrop-filter:blur(4px)}")
     b.push_str(".drop-overlay.show{display:flex}")
     b.push_str(".drop-card{padding:36px 48px;border-radius:16px;border:2px dashed var(--accent);background:var(--surface);color:var(--fg);text-align:center;box-shadow:0 18px 48px rgba(0,0,0,0.45);display:flex;flex-direction:column;align-items:center;gap:10px;max-width:420px}")
-    b.push_str("</style></head><body><div id=\"apkDrop\" class=\"drop-overlay\" aria-hidden=\"true\"><div class=\"drop-card\"><svg width=\"36\" height=\"36\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.8\" stroke-linecap=\"round\" stroke-linejoin=\"round\" style=\"color:var(--accent)\"><path d=\"M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4\"/><polyline points=\"17 8 12 3 7 8\"/><line x1=\"12\" y1=\"3\" x2=\"12\" y2=\"15\"/></svg><div style=\"font-size:16px;font-weight:700\">Drop .apk to Boot in BloodSim</div><div style=\"font-size:12px;color:var(--fg-muted)\">Android XML, Jetpack Compose, WebView, or React Native APK</div></div></div><div class=\"app\">")
+    b.push_str("</style></head><body><div id=\"apkDrop\" class=\"drop-overlay\" aria-hidden=\"true\"><div class=\"drop-card\"><svg width=\"36\" height=\"36\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.8\" stroke-linecap=\"round\" stroke-linejoin=\"round\" style=\"color:var(--accent)\"><path d=\"M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4\"/><polyline points=\"17 8 12 3 7 8\"/><line x1=\"12\" y1=\"3\" x2=\"12\" y2=\"15\"/></svg><div style=\"font-size:16px;font-weight:700\">Drop .apk to Boot in BloodSim</div><div style=\"font-size:12px;color:var(--fg-muted)\">Android XML, Jetpack Compose, Flutter, WebView, or React Native APK</div></div></div><div class=\"app\">")
 
     // Topbar HTML
     b.push_str("<header class=\"topbar\">")
@@ -828,15 +828,36 @@ fn wp_dispatch_cmd(
     }
 }
 
-pub fn run_web_preview_server(
+pub struct WebPreviewServer {
+    pub listener: std.os.Fd,
+    pub ctrl_opt: Option<mcp_adb.McpController>,
+    pub producer_port: u16,
+    pub shm_path: str,
+    pub max_requests: u64,
+    pub write_seq: u64,
+    pub handled: u64,
+    pub running: bool,
+}
+
+pub enum WebPreviewStep {
+    Continue,
+    Shutdown,
+    PendingApkUpload {
+        conn: std.os.Fd,
+        ctrl: mcp_adb.McpController,
+        raw: Vec<u8>,
+    },
+}
+
+pub fn wp_server_open(
     move ctrl_opt: Option<mcp_adb.McpController>,
     http_port: u16,
     producer_port: u16,
     shm_path: str,
     max_requests: u64,
-) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError } {
+) -> WebPreviewServer needs { std.sys.Fs, std.sys.Net, std.sys.Stdio } fails { std.sys.IoError } {
     let write_seq: u64 = 0u64
-    let run_err = try {
+    let init_err = try {
         match move ctrl_opt {
             .Some(ctrl) => {
                 let err_opt = try {
@@ -858,325 +879,408 @@ pub fn run_web_preview_server(
                 ctrl_opt = Option.None
             },
         }
-
-        let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: http_port }
-        let opts = std.sys.ListenOptions { reuse_addr: true, backlog: 16 }
-        let listener = std.sys.Net.listen(addr, opts)?
-        defer { std.sys.Net.close_quiet(move listener) }
-        std.sys.Stdio.write_out("SERVE_READY http://127.0.0.1:${http_port} ws://127.0.0.1:${http_port}/ws shm=${shm_path}\n")?
-
-        let handled: u64 = 0u64
-        let running = true
-        while running && (max_requests == 0u64 || handled < max_requests) {
-            let conn = std.sys.Net.accept(listener)?
-            defer { std.sys.Net.close_quiet(move conn) }
-            handled += 1u64
-            let req_buf = std.bytes.Bytes.new()
-            let n = std.sys.Net.recv_upto(conn, mut req_buf, 65536u64)?
-            if n == 0u64 { continue }
-            let raw_req: Vec<u8> = req_buf.into_vec()
-            let hdr_reads: u32 = 0u32
-            while wp_find_header_end(raw_req) is .None && hdr_reads < 16u32 {
-                let more_h = std.bytes.Bytes.new()
-                let mh = try { std.sys.Net.recv_upto(conn, mut more_h, 16384u64)? } catch { _ => 0u64 }
-                if mh == 0u64 { break }
-                let mv = more_h.into_vec()
-                let mi: u64 = 0u64
-                while mi < mv.len() { raw_req.push(mv[mi]); mi += 1u64 }
-                hdr_reads += 1u32
-            }
-            let hdr_end = match wp_find_header_end(raw_req) {
-                .Some(e) => e,
-                .None => raw_req.len(),
-            }
-            let hdr_str = wp_bytes_to_str(raw_req, 0u64, hdr_end)
-            let want_cl: u64 = 0u64
-            match wp_header_value(hdr_str, "content-length") {
-                .Some(cl_s) => {
-                    let ci: u64 = 0u64
-                    while ci < cl_s.len() {
-                        let c = cl_s.byte(ci)
-                        if c >= 48u8 && c <= 57u8 { want_cl = want_cl * 10u64 + (c - 48u8).to_u64() }
-                        ci += 1u64
-                    }
-                    if want_cl > 268435456u64 { want_cl = 268435456u64 }
-                    let reads: u32 = 0u32
-                    while raw_req.len() < hdr_end + want_cl && reads < 16384u32 {
-                        let rem = (hdr_end + want_cl) - raw_req.len()
-                        let chunk_cap = if rem > 65536u64 { 65536u64 } else { rem }
-                        let more = std.bytes.Bytes.new()
-                        let mn = try { std.sys.Net.recv_upto(conn, mut more, chunk_cap)? } catch { _ => 0u64 }
-                        if mn == 0u64 { break }
-                        let mv = more.into_vec()
-                        let mi: u64 = 0u64
-                        while mi < mv.len() { raw_req.push(mv[mi]); mi += 1u64 }
-                        reads += 1u32
-                    }
-                },
-                .None => {},
-            }
-            let req_line = wp_first_line(hdr_str)
-            let req = if str_starts(req_line, "POST /apk/upload") {
-                hdr_str.clone()
-            } else {
-                wp_bytes_to_str(raw_req, 0u64, raw_req.len())
-            }
-
-            if str_starts(req_line, "GET /ws") {
-                match wp_header_value(req, "sec-websocket-key") {
-                    .Some(key) => {
-                        let accept = ws_compute_accept_key(key)
-                        let hs = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n"
-                        std.sys.Net.send(conn, std.bytes.of_str(hs))?
-                        let init_json = wp_build_frame_json(shm_path)?
-                        std.sys.Net.send(conn, ws_encode_text_frame(init_json))?
-
-                        let ws_open = true
-                        while ws_open {
-                            let fbuf = std.bytes.Bytes.new()
-                            let fn_read = try {
-                                std.sys.Net.recv_upto(conn, mut fbuf, 65536u64)?
-                            } catch {
-                                _ => 0u64,
-                            }
-                            if fn_read == 0u64 { break }
-                            match ws_decode_client_frame(fbuf.into_vec()) {
-                                .Some((op, payload)) => {
-                                    if op == 0x8u8 {
-                                        let _ = try { std.sys.Net.send(conn, ws_encode_frame(0x8u8, []))? } catch { _ => {} }
-                                        ws_open = false
-                                    } else if op == 0x9u8 {
-                                        std.sys.Net.send(conn, ws_encode_frame(0xAu8, payload))?
-                                    } else if op == 0x1u8 {
-                                        let cmd = strip_crlf(std.text.from_utf8_lossy(payload))
-                                        wp_dispatch_cmd(mut ctrl_opt, producer_port, shm_path, mut write_seq, cmd)?
-                                        let fj = wp_build_frame_json(shm_path)?
-                                        std.sys.Net.send(conn, ws_encode_text_frame(fj))?
-                                    }
-                                },
-                                .None => {
-                                    ws_open = false
-                                },
-                            }
-                        }
-                    },
-                    .None => {
-                        wp_send_http_bytes(conn, "400 Bad Request", "text/plain", std.bytes.of_str("missing Sec-WebSocket-Key"))?
-                    },
-                }
-            } else if str_starts(req_line, "GET /state") {
-                let st_json = wp_build_state_json(mut ctrl_opt, shm_path)?
-                wp_send_http_bytes(conn, "200 OK", "application/json", std.bytes.of_str(st_json))?
-            } else if str_starts(req_line, "POST /cmd") {
-                let body = wp_http_body(req)
-                let cmd = wp_json_str(body, "cmd")
-                if cmd.len() > 0u64 {
-                    wp_dispatch_cmd(mut ctrl_opt, producer_port, shm_path, mut write_seq, cmd)?
-                }
-                let st_json = wp_build_state_json(mut ctrl_opt, shm_path)?
-                wp_send_http_bytes(conn, "200 OK", "application/json", std.bytes.of_str(st_json))?
-            } else if str_starts(req_line, "GET /webview") {
-                let wv_html = "<!doctype html><html><body><p>No session attached.</p></body></html>"
-                match move ctrl_opt {
-                    .Some(ctrl) => {
-                        wv_html = wp_build_live_webview_html(ctrl.session.webview)
-                        ctrl_opt = Option.Some(ctrl)
-                    },
-                    .None => { ctrl_opt = Option.None },
-                }
-                wp_send_http_bytes(conn, "200 OK", "text/html; charset=utf-8", std.bytes.of_str(wv_html))?
-            } else if str_starts(req_line, "POST /webview/bridge") {
-                let body = wp_http_body(req)
-                let obj_nm = wp_json_str(body, "object")
-                let m_nm = wp_json_str(body, "method")
-                let arg_s = wp_json_str(body, "arg")
-                let has_a = wp_json_has_true(body, "has_arg")
-                let out_json = "{\"status\":\"error\",\"result\":\"\"}"
-                match move ctrl_opt {
-                    .Some(ctrl) => {
-                        let res_s = aosp_bridge.session_invoke_webview_bridge(mut ctrl.session, obj_nm, m_nm, arg_s, has_a)
-                        aosp_bridge.session_sync_webview_nodes(mut ctrl.session)
-                        ctrl.session.ui_revision += 1u64
-                        let _ = try { publish_if_live(mut ctrl, shm_path, mut write_seq)? } catch { _ => {} }
-                        out_json = "{\"status\":\"ok\",\"result\":\"${wp_json_escape(res_s)}\",\"ui_revision\":${ctrl.session.ui_revision}}"
-                        ctrl_opt = Option.Some(ctrl)
-                    },
-                    .None => { ctrl_opt = Option.None },
-                }
-                wp_send_http_bytes(conn, "200 OK", "application/json", std.bytes.of_str(out_json))?
-            } else if str_starts(req_line, "POST /webview/sync") {
-                let body = wp_http_body(req)
-                let dom_id = wp_json_str(body, "dom_id")
-                let val_s = wp_json_str(body, "value")
-                let txt_s = wp_json_str(body, "text")
-                let ck_s = wp_json_str(body, "cookie")
-                let out_json = "{\"status\":\"error\"}"
-                match move ctrl_opt {
-                    .Some(ctrl) => {
-                        if dom_id.len() > 0u64 {
-                            if val_s.len() > 0u64 {
-                                let _ = aosp_bridge.webview_set_input_value(mut ctrl.session.webview, dom_id, val_s)
-                            } else if txt_s.len() > 0u64 {
-                                let _ = aosp_bridge.webview_set_dom_text(mut ctrl.session.webview, dom_id, txt_s)
-                            }
-                        }
-                        if ck_s.len() > 0u64 {
-                            aosp_bridge.webview_set_cookie(mut ctrl.session.webview, ctrl.session.webview.current_url, "session", ck_s)
-                        }
-                        aosp_bridge.session_sync_webview_nodes(mut ctrl.session)
-                        ctrl.session.ui_revision += 1u64
-                        let _ = try { publish_if_live(mut ctrl, shm_path, mut write_seq)? } catch { _ => {} }
-                        out_json = "{\"status\":\"ok\",\"ui_revision\":${ctrl.session.ui_revision}}"
-                        ctrl_opt = Option.Some(ctrl)
-                    },
-                    .None => { ctrl_opt = Option.None },
-                }
-                wp_send_http_bytes(conn, "200 OK", "application/json", std.bytes.of_str(out_json))?
-            } else if str_starts(req_line, "GET /status") {
-                let (hdr, rgba) = fs_shm_read_active_frame(shm_path)?
-                let p_dig = render_pipeline.pixels_fnv1a_digest(rgba)
-                let body = "{\"magic\":\"BSIMFB01\",\"width\":${hdr.width},\"height\":${hdr.height},\"write_seq\":${hdr.write_seq},\"render_state\":${hdr.render_state},\"input_lease\":\"${wp_lease_label(hdr.input_lease)}\",\"pixels_digest\":${p_dig}}"
-                wp_send_http_bytes(conn, "200 OK", "application/json", std.bytes.of_str(body))?
-            } else if str_starts(req_line, "GET /simrec/export") {
-                let (hdr, rgba) = fs_shm_read_active_frame(shm_path)?
-                let png = render_pipeline.png_encode_rgba(hdr.width, hdr.height, rgba)
-                let zbytes: Vec<u8> = Vec.new()
-                let zok = false
-                match move ctrl_opt {
-                    .Some(ctrl) => {
-                        match try { Option<Vec<u8>>.Some(mcp_adb.simrec_export_zip(ctrl.recorder, png)?) } catch { _ => Option<Vec<u8>>.None } {
-                            .Some(zb) => {
-                                zbytes = zb
-                                zok = true
-                            },
-                            .None => {},
-                        }
-                        ctrl_opt = Option.Some(ctrl)
-                    },
-                    .None => { ctrl_opt = Option.None },
-                }
-                if zok {
-                    wp_send_http_download(conn, "application/zip", "bloodsim-session.simrec", zbytes)?
-                } else {
-                    wp_send_http_bytes(conn, "400 Bad Request", "application/json", std.bytes.of_str("{\"status\":\"error\",\"error\":\"no active session to export\"}"))?
-                }
-            } else if str_starts(req_line, "POST /simrec/clear") {
-                match move ctrl_opt {
-                    .Some(ctrl) => {
-                        ctrl.recorder.events = Vec.new()
-                        ctrl_opt = Option.Some(ctrl)
-                    },
-                    .None => { ctrl_opt = Option.None },
-                }
-                let st_json = wp_build_state_json(mut ctrl_opt, shm_path)?
-                wp_send_http_bytes(conn, "200 OK", "application/json", std.bytes.of_str(st_json))?
-            } else if str_starts(req_line, "POST /simrec/replay") {
-                let body = wp_http_body(req)
-                let b64 = wp_json_str(body, "simrec_base64")
-                let raw = wp_base64_decode(b64)
-                let replayed: u64 = 0u64
-                let digest: u64 = 0u64
-                let ok_rep = false
-                if raw.len() > 0u64 {
-                    match move ctrl_opt {
-                        .Some(ctrl) => {
-                            let res_opt = try {
-                                let (n_rep, dig) = mcp_adb.controller_replay_simrec(mut ctrl, raw)?
-                                aosp_bridge.session_sync_display_list(mut ctrl.session, Option.None)
-                                publish_if_live(mut ctrl, shm_path, mut write_seq)?
-                                Option<(u64, u64)>.Some((n_rep, dig))
-                            } catch {
-                                _ => Option<(u64, u64)>.None,
-                            }
-                            match res_opt {
-                                .Some((n_rep, dig)) => {
-                                    replayed = n_rep
-                                    digest = dig
-                                    ok_rep = true
-                                },
-                                .None => {},
-                            }
-                            ctrl_opt = Option.Some(ctrl)
-                        },
-                        .None => { ctrl_opt = Option.None },
-                    }
-                }
-                if ok_rep {
-                    let st_json = wp_build_state_json(mut ctrl_opt, shm_path)?
-                    let out_json = "{\"status\":\"ok\",\"replayed\":${replayed},\"state_digest\":${digest},\"state\":${st_json}}"
-                    wp_send_http_bytes(conn, "200 OK", "application/json", std.bytes.of_str(out_json))?
-                } else {
-                    wp_send_http_bytes(conn, "400 Bad Request", "application/json", std.bytes.of_str("{\"status\":\"error\",\"error\":\"invalid .simrec archive or no active session\"}"))?
-                }
-            } else if str_starts(req_line, "POST /apk/upload") {
-                let fname = match wp_header_value(hdr_str, "x-filename") {
-                    .Some(fn_s) => fn_s,
-                    .None => "uploaded.apk",
-                }
-                let apk_len = if want_cl > 0u64 { want_cl } else { raw_req.len() - hdr_end }
-                let apk_bytes = wp_slice_vec(raw_req, hdr_end, apk_len)
-                if apk_bytes.len() < 4u64 {
-                    wp_send_http_bytes(conn, "400 Bad Request", "application/json", std.bytes.of_str("{\"status\":\"error\",\"error\":\"Empty or truncated APK payload\"}"))?
-                } else {
-                    let loaded_opt: Option<mcp_adb.McpController> = try {
-                        Option.Some(wp_load_uploaded_apk(apk_bytes, fname)?)
-                    } catch {
-                        _ => Option<mcp_adb.McpController>.None,
-                    }
-                    match move loaded_opt {
-                        .Some(new_ctrl) => {
-                            let pkg_out = new_ctrl.session.package_name.clone()
-                            let act_out = aosp_bridge.session_active_activity(new_ctrl.session)
-                            let nodes_out = new_ctrl.session.views.len()
-                            let sha_out = new_ctrl.apk_sha256.clone()
-                            let pub_ok = try {
-                                fs_shm_init(shm_path, new_ctrl.session.display_cfg.width_px, new_ctrl.session.display_cfg.height_px)?
-                                let _rgba = render_pipeline.rp_attach_viewer(mut new_ctrl.session.render, Option.None)
-                                publish_if_live(mut new_ctrl, shm_path, mut write_seq)?
-                                true
-                            } catch {
-                                _ => false,
-                            }
-                            if pub_ok {
-                                match move ctrl_opt {
-                                    .Some(old_ctrl) => mcp_adb.close_mcp_controller(move old_ctrl),
-                                    .None => {},
-                                }
-                                ctrl_opt = Option.Some(new_ctrl)
-                                let st_json = wp_build_state_json(mut ctrl_opt, shm_path)?
-                                let out_json = "{\"status\":\"ok\",\"package\":\"${wp_json_escape(pkg_out)}\",\"activity\":\"${wp_json_escape(act_out)}\",\"nodes\":${nodes_out},\"sha256\":\"${wp_json_escape(sha_out)}\",\"state\":${st_json}}"
-                                wp_send_http_bytes(conn, "200 OK", "application/json", std.bytes.of_str(out_json))?
-                            } else {
-                                mcp_adb.close_mcp_controller(move new_ctrl)
-                                wp_send_http_bytes(conn, "500 Internal Server Error", "application/json", std.bytes.of_str("{\"status\":\"error\",\"error\":\"Failed to initialize framebuffer for uploaded APK\"}"))?
-                            }
-                        },
-                        .None => {
-                            wp_send_http_bytes(conn, "400 Bad Request", "application/json", std.bytes.of_str("{\"status\":\"error\",\"error\":\"Invalid APK archive or missing runnable DEX/manifest\"}"))?
-                        },
-                    }
-                }
-            } else if str_starts(req_line, "GET /frame.png") {
-                let (hdr, rgba) = fs_shm_read_active_frame(shm_path)?
-                let png = render_pipeline.png_encode_rgba(hdr.width, hdr.height, rgba)
-                wp_send_http_bytes(conn, "200 OK", "image/png", png)?
-            } else if str_starts(req_line, "POST /shutdown") {
-                wp_send_http_bytes(conn, "200 OK", "application/json", std.bytes.of_str("{\"status\":\"stopping\"}"))?
-                running = false
-            } else {
-                wp_send_http_bytes(conn, "200 OK", "text/html; charset=utf-8", std.bytes.of_str(wp_html_page()))?
-            }
-        }
         Option<std.sys.IoError>.None
     } catch {
         e => Option.Some(e),
     }
-    match move ctrl_opt {
+    match init_err {
+        .Some(e) => {
+            match move ctrl_opt {
+                .Some(ctrl) => mcp_adb.close_mcp_controller(move ctrl),
+                .None => {},
+            }
+            fail e
+        },
+        .None => {},
+    }
+    let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: http_port }
+    let opts = std.sys.ListenOptions { reuse_addr: true, backlog: 16 }
+    let listener = try {
+        std.sys.Net.listen(addr, opts)?
+    } catch {
+        e => {
+            match move ctrl_opt {
+                .Some(ctrl) => mcp_adb.close_mcp_controller(move ctrl),
+                .None => {},
+            }
+            fail e
+        },
+    }
+    let _ = try { std.sys.Stdio.write_out("SERVE_READY http://127.0.0.1:${http_port} ws://127.0.0.1:${http_port}/ws shm=${shm_path}\n")? } catch { _ => {} }
+    WebPreviewServer {
+        listener: listener,
+        ctrl_opt: ctrl_opt,
+        producer_port: producer_port,
+        shm_path: shm_path.clone(),
+        max_requests: max_requests,
+        write_seq: write_seq,
+        handled: 0u64,
+        running: true,
+    }
+}
+
+pub fn wp_server_close(move srv: WebPreviewServer) needs { std.sys.Fs, std.sys.Net } {
+    std.sys.Net.close_quiet(move srv.listener)
+    match move srv.ctrl_opt {
         .Some(ctrl) => mcp_adb.close_mcp_controller(move ctrl),
         .None => {},
     }
-    match run_err {
-        .Some(e) => fail e,
-        .None => 0u8,
+}
+
+pub fn wp_server_finish_apk_upload(
+    move conn: std.os.Fd,
+    mut srv: WebPreviewServer,
+    move new_ctrl: mcp_adb.McpController,
+) needs { std.sys.Fs, std.sys.Net, std.sys.Random } fails { std.sys.IoError } {
+    defer { std.sys.Net.close_quiet(move conn) }
+    aosp_bridge.session_sync_display_list(mut new_ctrl.session, Option.None)
+    let pkg_out = new_ctrl.session.package_name.clone()
+    let act_out = aosp_bridge.session_active_activity(new_ctrl.session)
+    let nodes_out = new_ctrl.session.views.len()
+    let sha_out = new_ctrl.apk_sha256.clone()
+    let pub_ok = try {
+        fs_shm_init(srv.shm_path, new_ctrl.session.display_cfg.width_px, new_ctrl.session.display_cfg.height_px)?
+        let _rgba = render_pipeline.rp_attach_viewer(mut new_ctrl.session.render, Option.None)
+        publish_if_live(mut new_ctrl, srv.shm_path, mut srv.write_seq)?
+        true
+    } catch {
+        _ => false,
     }
+    if pub_ok {
+        match move srv.ctrl_opt {
+            .Some(old_ctrl) => mcp_adb.close_mcp_controller(move old_ctrl),
+            .None => {},
+        }
+        srv.ctrl_opt = Option.Some(new_ctrl)
+        let st_json = wp_build_state_json(mut srv.ctrl_opt, srv.shm_path)?
+        let out_json = "{\"status\":\"ok\",\"package\":\"${wp_json_escape(pkg_out)}\",\"activity\":\"${wp_json_escape(act_out)}\",\"nodes\":${nodes_out},\"sha256\":\"${wp_json_escape(sha_out)}\",\"state\":${st_json}}"
+        wp_send_http_bytes(conn, "200 OK", "application/json", std.bytes.of_str(out_json))?
+    } else {
+        mcp_adb.close_mcp_controller(move new_ctrl)
+        wp_send_http_bytes(conn, "500 Internal Server Error", "application/json", std.bytes.of_str("{\"status\":\"error\",\"error\":\"Failed to initialize framebuffer for uploaded APK\"}"))?
+    }
+}
+
+pub fn wp_server_step(
+    mut srv: WebPreviewServer,
+    defer_native_upload: bool,
+) -> WebPreviewStep needs { std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError } {
+    if !srv.running || (srv.max_requests > 0u64 && srv.handled >= srv.max_requests) {
+        return WebPreviewStep.Shutdown
+    }
+    let conn = std.sys.Net.accept(srv.listener)?
+    srv.handled += 1u64
+    let req_buf = std.bytes.Bytes.new()
+    let n = try { std.sys.Net.recv_upto(conn, mut req_buf, 65536u64)? } catch { e => { std.sys.Net.close_quiet(move conn); fail e } }
+    if n == 0u64 {
+        std.sys.Net.close_quiet(move conn)
+        return WebPreviewStep.Continue
+    }
+    let raw_req: Vec<u8> = req_buf.into_vec()
+    let hdr_reads: u32 = 0u32
+    while wp_find_header_end(raw_req) is .None && hdr_reads < 16u32 {
+        let more_h = std.bytes.Bytes.new()
+        let mh = try { std.sys.Net.recv_upto(conn, mut more_h, 16384u64)? } catch { _ => 0u64 }
+        if mh == 0u64 { break }
+        let mv = more_h.into_vec()
+        let mi: u64 = 0u64
+        while mi < mv.len() { raw_req.push(mv[mi]); mi += 1u64 }
+        hdr_reads += 1u32
+    }
+    let hdr_end = match wp_find_header_end(raw_req) {
+        .Some(e) => e,
+        .None => raw_req.len(),
+    }
+    let hdr_str = wp_bytes_to_str(raw_req, 0u64, hdr_end)
+    let want_cl: u64 = 0u64
+    match wp_header_value(hdr_str, "content-length") {
+        .Some(cl_s) => {
+            let ci: u64 = 0u64
+            while ci < cl_s.len() {
+                let c = cl_s.byte(ci)
+                if c >= 48u8 && c <= 57u8 { want_cl = want_cl * 10u64 + (c - 48u8).to_u64() }
+                ci += 1u64
+            }
+            if want_cl > 268435456u64 { want_cl = 268435456u64 }
+            let reads: u32 = 0u32
+            while raw_req.len() < hdr_end + want_cl && reads < 16384u32 {
+                let rem = (hdr_end + want_cl) - raw_req.len()
+                let chunk_cap = if rem > 65536u64 { 65536u64 } else { rem }
+                let more = std.bytes.Bytes.new()
+                let mn = try { std.sys.Net.recv_upto(conn, mut more, chunk_cap)? } catch { _ => 0u64 }
+                if mn == 0u64 { break }
+                let mv = more.into_vec()
+                let mi: u64 = 0u64
+                while mi < mv.len() { raw_req.push(mv[mi]); mi += 1u64 }
+                reads += 1u32
+            }
+        },
+        .None => {},
+    }
+    let req_line = wp_first_line(hdr_str)
+
+    if str_starts(req_line, "POST /apk/upload") {
+        let fname = match wp_header_value(hdr_str, "x-filename") {
+            .Some(fn_s) => fn_s,
+            .None => "uploaded.apk",
+        }
+        let apk_len = if want_cl > 0u64 { want_cl } else { raw_req.len() - hdr_end }
+        let apk_bytes = wp_slice_vec(raw_req, hdr_end, apk_len)
+        if apk_bytes.len() < 4u64 {
+            let _ = try { wp_send_http_bytes(conn, "400 Bad Request", "application/json", std.bytes.of_str("{\"status\":\"error\",\"error\":\"Empty or truncated APK payload\"}"))? } catch { _ => {} }
+            std.sys.Net.close_quiet(move conn)
+            return WebPreviewStep.Continue
+        }
+        let loaded_opt: Option<mcp_adb.McpController> = try {
+            Option.Some(wp_load_uploaded_apk(apk_bytes, fname)?)
+        } catch {
+            _ => Option<mcp_adb.McpController>.None,
+        }
+        match move loaded_opt {
+            .Some(new_ctrl) => {
+                if defer_native_upload {
+                    return WebPreviewStep.PendingApkUpload {
+                        conn: move conn,
+                        ctrl: move new_ctrl,
+                        raw: move apk_bytes,
+                    }
+                }
+                wp_server_finish_apk_upload(move conn, mut srv, move new_ctrl)?
+                return WebPreviewStep.Continue
+            },
+            .None => {
+                let _ = try { wp_send_http_bytes(conn, "400 Bad Request", "application/json", std.bytes.of_str("{\"status\":\"error\",\"error\":\"Invalid APK archive or missing runnable DEX/manifest\"}"))? } catch { _ => {} }
+                std.sys.Net.close_quiet(move conn)
+                return WebPreviewStep.Continue
+            },
+        }
+    }
+
+    defer { std.sys.Net.close_quiet(move conn) }
+    let req = wp_bytes_to_str(raw_req, 0u64, raw_req.len())
+
+    if str_starts(req_line, "GET /ws") {
+        match wp_header_value(req, "sec-websocket-key") {
+            .Some(key) => {
+                let accept = ws_compute_accept_key(key)
+                let hs = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n"
+                std.sys.Net.send(conn, std.bytes.of_str(hs))?
+                let init_json = wp_build_frame_json(srv.shm_path)?
+                std.sys.Net.send(conn, ws_encode_text_frame(init_json))?
+
+                let ws_open = true
+                while ws_open {
+                    let fbuf = std.bytes.Bytes.new()
+                    let fn_read = try {
+                        std.sys.Net.recv_upto(conn, mut fbuf, 65536u64)?
+                    } catch {
+                        _ => 0u64,
+                    }
+                    if fn_read == 0u64 { break }
+                    match ws_decode_client_frame(fbuf.into_vec()) {
+                        .Some((op, payload)) => {
+                            if op == 0x8u8 {
+                                let _ = try { std.sys.Net.send(conn, ws_encode_frame(0x8u8, []))? } catch { _ => {} }
+                                ws_open = false
+                            } else if op == 0x9u8 {
+                                std.sys.Net.send(conn, ws_encode_frame(0xAu8, payload))?
+                            } else if op == 0x1u8 {
+                                let cmd = strip_crlf(std.text.from_utf8_lossy(payload))
+                                wp_dispatch_cmd(mut srv.ctrl_opt, srv.producer_port, srv.shm_path, mut srv.write_seq, cmd)?
+                                let fj = wp_build_frame_json(srv.shm_path)?
+                                std.sys.Net.send(conn, ws_encode_text_frame(fj))?
+                            }
+                        },
+                        .None => {
+                            ws_open = false
+                        },
+                    }
+                }
+            },
+            .None => {
+                wp_send_http_bytes(conn, "400 Bad Request", "text/plain", std.bytes.of_str("missing Sec-WebSocket-Key"))?
+            },
+        }
+    } else if str_starts(req_line, "GET /state") {
+        let st_json = wp_build_state_json(mut srv.ctrl_opt, srv.shm_path)?
+        wp_send_http_bytes(conn, "200 OK", "application/json", std.bytes.of_str(st_json))?
+    } else if str_starts(req_line, "POST /cmd") {
+        let body = wp_http_body(req)
+        let cmd = wp_json_str(body, "cmd")
+        if cmd.len() > 0u64 {
+            wp_dispatch_cmd(mut srv.ctrl_opt, srv.producer_port, srv.shm_path, mut srv.write_seq, cmd)?
+        }
+        let st_json = wp_build_state_json(mut srv.ctrl_opt, srv.shm_path)?
+        wp_send_http_bytes(conn, "200 OK", "application/json", std.bytes.of_str(st_json))?
+    } else if str_starts(req_line, "GET /webview") {
+        let wv_html = "<!doctype html><html><body><p>No session attached.</p></body></html>"
+        match move srv.ctrl_opt {
+            .Some(ctrl) => {
+                wv_html = wp_build_live_webview_html(ctrl.session.webview)
+                srv.ctrl_opt = Option.Some(ctrl)
+            },
+            .None => { srv.ctrl_opt = Option.None },
+        }
+        wp_send_http_bytes(conn, "200 OK", "text/html; charset=utf-8", std.bytes.of_str(wv_html))?
+    } else if str_starts(req_line, "POST /webview/bridge") {
+        let body = wp_http_body(req)
+        let obj_nm = wp_json_str(body, "object")
+        let m_nm = wp_json_str(body, "method")
+        let arg_s = wp_json_str(body, "arg")
+        let has_a = wp_json_has_true(body, "has_arg")
+        let out_json = "{\"status\":\"error\",\"result\":\"\"}"
+        match move srv.ctrl_opt {
+            .Some(ctrl) => {
+                let res_s = aosp_bridge.session_invoke_webview_bridge(mut ctrl.session, obj_nm, m_nm, arg_s, has_a)
+                aosp_bridge.session_sync_webview_nodes(mut ctrl.session)
+                ctrl.session.ui_revision += 1u64
+                let _ = try { publish_if_live(mut ctrl, srv.shm_path, mut srv.write_seq)? } catch { _ => {} }
+                out_json = "{\"status\":\"ok\",\"result\":\"${wp_json_escape(res_s)}\",\"ui_revision\":${ctrl.session.ui_revision}}"
+                srv.ctrl_opt = Option.Some(ctrl)
+            },
+            .None => { srv.ctrl_opt = Option.None },
+        }
+        wp_send_http_bytes(conn, "200 OK", "application/json", std.bytes.of_str(out_json))?
+    } else if str_starts(req_line, "POST /webview/sync") {
+        let body = wp_http_body(req)
+        let dom_id = wp_json_str(body, "dom_id")
+        let val_s = wp_json_str(body, "value")
+        let txt_s = wp_json_str(body, "text")
+        let ck_s = wp_json_str(body, "cookie")
+        let out_json = "{\"status\":\"error\"}"
+        match move srv.ctrl_opt {
+            .Some(ctrl) => {
+                if dom_id.len() > 0u64 {
+                    if val_s.len() > 0u64 {
+                        let _ = aosp_bridge.webview_set_input_value(mut ctrl.session.webview, dom_id, val_s)
+                    } else if txt_s.len() > 0u64 {
+                        let _ = aosp_bridge.webview_set_dom_text(mut ctrl.session.webview, dom_id, txt_s)
+                    }
+                }
+                if ck_s.len() > 0u64 {
+                    aosp_bridge.webview_set_cookie(mut ctrl.session.webview, ctrl.session.webview.current_url, "session", ck_s)
+                }
+                aosp_bridge.session_sync_webview_nodes(mut ctrl.session)
+                ctrl.session.ui_revision += 1u64
+                let _ = try { publish_if_live(mut ctrl, srv.shm_path, mut srv.write_seq)? } catch { _ => {} }
+                out_json = "{\"status\":\"ok\",\"ui_revision\":${ctrl.session.ui_revision}}"
+                srv.ctrl_opt = Option.Some(ctrl)
+            },
+            .None => { srv.ctrl_opt = Option.None },
+        }
+        wp_send_http_bytes(conn, "200 OK", "application/json", std.bytes.of_str(out_json))?
+    } else if str_starts(req_line, "GET /status") {
+        let (hdr, rgba) = fs_shm_read_active_frame(srv.shm_path)?
+        let p_dig = render_pipeline.pixels_fnv1a_digest(rgba)
+        let body = "{\"magic\":\"BSIMFB01\",\"width\":${hdr.width},\"height\":${hdr.height},\"write_seq\":${hdr.write_seq},\"render_state\":${hdr.render_state},\"input_lease\":\"${wp_lease_label(hdr.input_lease)}\",\"pixels_digest\":${p_dig}}"
+        wp_send_http_bytes(conn, "200 OK", "application/json", std.bytes.of_str(body))?
+    } else if str_starts(req_line, "GET /simrec/export") {
+        let (hdr, rgba) = fs_shm_read_active_frame(srv.shm_path)?
+        let png = render_pipeline.png_encode_rgba(hdr.width, hdr.height, rgba)
+        let zbytes: Vec<u8> = Vec.new()
+        let zok = false
+        match move srv.ctrl_opt {
+            .Some(ctrl) => {
+                match try { Option<Vec<u8>>.Some(mcp_adb.simrec_export_zip(ctrl.recorder, png)?) } catch { _ => Option<Vec<u8>>.None } {
+                    .Some(zb) => {
+                        zbytes = zb
+                        zok = true
+                    },
+                    .None => {},
+                }
+                srv.ctrl_opt = Option.Some(ctrl)
+            },
+            .None => { srv.ctrl_opt = Option.None },
+        }
+        if zok {
+            wp_send_http_download(conn, "application/zip", "bloodsim-session.simrec", zbytes)?
+        } else {
+            wp_send_http_bytes(conn, "400 Bad Request", "application/json", std.bytes.of_str("{\"status\":\"error\",\"error\":\"no active session to export\"}"))?
+        }
+    } else if str_starts(req_line, "POST /simrec/clear") {
+        match move srv.ctrl_opt {
+            .Some(ctrl) => {
+                ctrl.recorder.events = Vec.new()
+                srv.ctrl_opt = Option.Some(ctrl)
+            },
+            .None => { srv.ctrl_opt = Option.None },
+        }
+        let st_json = wp_build_state_json(mut srv.ctrl_opt, srv.shm_path)?
+        wp_send_http_bytes(conn, "200 OK", "application/json", std.bytes.of_str(st_json))?
+    } else if str_starts(req_line, "POST /simrec/replay") {
+        let body = wp_http_body(req)
+        let b64 = wp_json_str(body, "simrec_base64")
+        let raw = wp_base64_decode(b64)
+        let replayed: u64 = 0u64
+        let digest: u64 = 0u64
+        let ok_rep = false
+        if raw.len() > 0u64 {
+            match move srv.ctrl_opt {
+                .Some(ctrl) => {
+                    let res_opt = try {
+                        let (n_rep, dig) = mcp_adb.controller_replay_simrec(mut ctrl, raw)?
+                        aosp_bridge.session_sync_display_list(mut ctrl.session, Option.None)
+                        publish_if_live(mut ctrl, srv.shm_path, mut srv.write_seq)?
+                        Option<(u64, u64)>.Some((n_rep, dig))
+                    } catch {
+                        _ => Option<(u64, u64)>.None,
+                    }
+                    match res_opt {
+                        .Some((n_rep, dig)) => {
+                            replayed = n_rep
+                            digest = dig
+                            ok_rep = true
+                        },
+                        .None => {},
+                    }
+                    srv.ctrl_opt = Option.Some(ctrl)
+                },
+                .None => { srv.ctrl_opt = Option.None },
+            }
+        }
+        if ok_rep {
+            let st_json = wp_build_state_json(mut srv.ctrl_opt, srv.shm_path)?
+            let out_json = "{\"status\":\"ok\",\"replayed\":${replayed},\"state_digest\":${digest},\"state\":${st_json}}"
+            wp_send_http_bytes(conn, "200 OK", "application/json", std.bytes.of_str(out_json))?
+        } else {
+            wp_send_http_bytes(conn, "400 Bad Request", "application/json", std.bytes.of_str("{\"status\":\"error\",\"error\":\"invalid .simrec archive or no active session\"}"))?
+        }
+    } else if str_starts(req_line, "GET /frame.png") {
+        let (hdr, rgba) = fs_shm_read_active_frame(srv.shm_path)?
+        let png = render_pipeline.png_encode_rgba(hdr.width, hdr.height, rgba)
+        wp_send_http_bytes(conn, "200 OK", "image/png", png)?
+    } else if str_starts(req_line, "POST /shutdown") {
+        wp_send_http_bytes(conn, "200 OK", "application/json", std.bytes.of_str("{\"status\":\"stopping\"}"))?
+        srv.running = false
+return WebPreviewStep.Shutdown
+    } else {
+        wp_send_http_bytes(conn, "200 OK", "text/html; charset=utf-8", std.bytes.of_str(wp_html_page()))?
+    }
+    if !srv.running || (srv.max_requests > 0u64 && srv.handled >= srv.max_requests) {
+        WebPreviewStep.Shutdown
+    } else {
+        WebPreviewStep.Continue
+    }
+}
+
+pub fn run_web_preview_server(
+    move ctrl_opt: Option<mcp_adb.McpController>,
+    http_port: u16,
+    producer_port: u16,
+    shm_path: str,
+    max_requests: u64,
+) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError } {
+    let srv = wp_server_open(move ctrl_opt, http_port, producer_port, shm_path, max_requests)?
+    defer { wp_server_close(move srv) }
+    while true {
+        match wp_server_step(mut srv, false)? {
+            .Continue => {},
+            .Shutdown => break,
+            .PendingApkUpload { conn, ctrl, raw } => {
+                let _ = raw
+                wp_server_finish_apk_upload(move conn, mut srv, move ctrl)?
+            },
+        }
+    }
+    0u8
 }

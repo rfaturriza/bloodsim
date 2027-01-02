@@ -1147,6 +1147,234 @@ def verify_complex_compose(bloodsim, compose_apk):
         proc.wait(timeout=5)
 
 
+
+# ---------- Tier 1: ViewModel/LiveData + Compose LazyVerticalGrid + AndroidView Interop ----------
+
+TIER1_MANIFEST_XML = """<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="com.bloodsim.tier1">
+    <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="35" />
+    <application android:label="BloodSim Tier1 MVVM + Grid + AndroidView">
+        <activity android:name=".Tier1Activity" android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>
+"""
+
+TIER1_STUBS = {
+    "androidx/lifecycle/ViewModel.java": "package androidx.lifecycle; public abstract class ViewModel { protected void onCleared() {} }",
+    "androidx/lifecycle/ViewModelProvider.java": "package androidx.lifecycle; public class ViewModelProvider { public ViewModelProvider(Object owner) {} public <T extends ViewModel> T get(Class<T> cls) { return null; } }",
+    "androidx/lifecycle/Observer.java": "package androidx.lifecycle; public interface Observer<T> { void onChanged(T value); }",
+    "androidx/lifecycle/LiveData.java": "package androidx.lifecycle; public class LiveData<T> { public T getValue() { return null; } public void observe(Object owner, Observer<T> obs) {} public void observeForever(Observer<T> obs) {} public void removeObserver(Observer<T> obs) {} }",
+    "androidx/lifecycle/MutableLiveData.java": "package androidx.lifecycle; public class MutableLiveData<T> extends LiveData<T> { public MutableLiveData() {} public MutableLiveData(T init) {} public void setValue(T v) {} public void postValue(T v) {} }",
+    "androidx/compose/foundation/lazy/grid/GridCells.java": "package androidx.compose.foundation.lazy.grid; public interface GridCells { public static class Fixed implements GridCells { public Fixed(int count) {} } }",
+    "androidx/compose/foundation/lazy/grid/LazyGridScope.java": "package androidx.compose.foundation.lazy.grid; import kotlin.jvm.functions.Function3; import kotlin.jvm.functions.Function4; public interface LazyGridScope { void item(Object key, Object span, Object ct, Function3 content); void items(int count, Object key, Object span, Object ct, Function4 itemContent); }",
+    "androidx/compose/foundation/lazy/grid/LazyGridDslKt.java": "package androidx.compose.foundation.lazy.grid; import kotlin.jvm.functions.Function1; public class LazyGridDslKt { public static void LazyVerticalGrid(GridCells cols, Object m, Function1 content, Object c, int ch) {} }",
+    "androidx/compose/ui/viewinterop/AndroidViewKt.java": "package androidx.compose.ui.viewinterop; import androidx.compose.ui.Modifier; import kotlin.jvm.functions.Function1; public class AndroidViewKt { public static void AndroidView(Function1 factory, Modifier m, Function1 update, Object c, int ch, int def) {} }",
+}
+
+TIER1_VM_JAVA = """package com.bloodsim.tier1;
+
+import androidx.lifecycle.MutableLiveData;
+import androidx.lifecycle.ViewModel;
+
+public class StatusViewModel extends ViewModel {
+    private final MutableLiveData<String> status = new MutableLiveData<String>("Ready");
+    private int clicks = 0;
+
+    public MutableLiveData<String> getStatus() {
+        return status;
+    }
+
+    public void bump() {
+        clicks++;
+        status.setValue("Clicks: " + clicks);
+    }
+}
+"""
+
+TIER1_ACT_JAVA = """package com.bloodsim.tier1;
+
+import android.app.Activity;
+import android.content.Context;
+import android.os.Bundle;
+import android.widget.TextView;
+import androidx.activity.compose.ComponentActivityKt;
+import androidx.compose.foundation.layout.ColumnKt;
+import androidx.compose.foundation.lazy.grid.GridCells;
+import androidx.compose.foundation.lazy.grid.LazyGridDslKt;
+import androidx.compose.foundation.lazy.grid.LazyGridScope;
+import androidx.compose.material3.ButtonKt;
+import androidx.compose.material3.TextKt;
+import androidx.compose.ui.Modifier;
+import androidx.compose.ui.platform.TestTagKt;
+import androidx.compose.ui.viewinterop.AndroidViewKt;
+import androidx.lifecycle.Observer;
+import androidx.lifecycle.ViewModelProvider;
+import kotlin.jvm.functions.Function0;
+import kotlin.jvm.functions.Function1;
+import kotlin.jvm.functions.Function2;
+import kotlin.jvm.functions.Function3;
+import kotlin.jvm.functions.Function4;
+
+public class Tier1Activity extends Activity {
+    private String observedStatus = "Init";
+
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        final StatusViewModel vm = new ViewModelProvider(this).get(StatusViewModel.class);
+        vm.getStatus().observe(this, new Observer<String>() {
+            @Override
+            public void onChanged(String value) {
+                observedStatus = value;
+            }
+        });
+
+        ComponentActivityKt.setContent(this, null, new Function2() {
+            @Override
+            public Object invoke(Object composer, Object changed) {
+                ColumnKt.Column(Modifier.Companion, new Function3() {
+                    @Override
+                    public Object invoke(Object cs, Object c1, Object ch1) {
+                        TextKt.Text("VM: " + observedStatus, TestTagKt.testTag(Modifier.Companion, "lbl_vm_status"), c1, 0);
+                        ButtonKt.Button(new Function0() {
+                            @Override
+                            public Object invoke() {
+                                vm.bump();
+                                return null;
+                            }
+                        }, TestTagKt.testTag(Modifier.Companion, "btn_vm_bump"), true, null, null, null, null, null, null, new Function3() {
+                            @Override
+                            public Object invoke(Object bs, Object c2, Object ch2) {
+                                TextKt.Text("Bump VM", Modifier.Companion, c2, 0);
+                                return null;
+                            }
+                        }, c1, 0);
+
+                        LazyGridDslKt.LazyVerticalGrid(new GridCells.Fixed(2), Modifier.Companion, new Function1() {
+                            @Override
+                            public Object invoke(Object gsObj) {
+                                LazyGridScope gs = (LazyGridScope) gsObj;
+                                gs.items(4, null, null, null, new Function4() {
+                                    @Override
+                                    public Object invoke(Object is, Object idxObj, Object c3, Object ch3) {
+                                        int idx = ((Integer) idxObj).intValue();
+                                        TextKt.Text("Grid #" + idx, TestTagKt.testTag(Modifier.Companion, "grid_" + idx), c3, 0);
+                                        return null;
+                                    }
+                                });
+                                return null;
+                            }
+                        }, c1, 0);
+
+                        AndroidViewKt.AndroidView(new Function1() {
+                            @Override
+                            public Object invoke(Object ctxObj) {
+                                return new TextView((Context) ctxObj);
+                            }
+                        }, TestTagKt.testTag(Modifier.Companion, "interop_tv"), new Function1() {
+                            @Override
+                            public Object invoke(Object vObj) {
+                                ((TextView) vObj).setText("Interop: " + observedStatus);
+                                return null;
+                            }
+                        }, c1, 0, 0);
+                        return null;
+                    }
+                }, composer, 0);
+                return null;
+            }
+        });
+    }
+}
+"""
+
+
+def build_tier1_mvvm_grid_apk(work_dir, aapt2, d8, android_jar):
+    src_root = os.path.join(work_dir, "src")
+    cls_dir = os.path.join(work_dir, "classes")
+    dex_dir = os.path.join(work_dir, "dex")
+    for d in (os.path.join(src_root, "com", "bloodsim", "tier1"), cls_dir, dex_dir):
+        os.makedirs(d, exist_ok=True)
+
+    manifest_path = os.path.join(work_dir, "AndroidManifest.xml")
+    with open(manifest_path, "w", encoding="utf-8") as f:
+        f.write(TIER1_MANIFEST_XML)
+
+    stub_files = []
+    merged_stubs = dict(COMPOSE_STUBS)
+    merged_stubs.update(TIER1_STUBS)
+    for rel, content in merged_stubs.items():
+        fp = os.path.join(src_root, rel)
+        os.makedirs(os.path.dirname(fp), exist_ok=True)
+        with open(fp, "w", encoding="utf-8") as f:
+            f.write(content)
+        stub_files.append(fp)
+
+    vm_j = os.path.join(src_root, "com", "bloodsim", "tier1", "StatusViewModel.java")
+    act_j = os.path.join(src_root, "com", "bloodsim", "tier1", "Tier1Activity.java")
+    with open(vm_j, "w", encoding="utf-8") as f:
+        f.write(TIER1_VM_JAVA)
+    with open(act_j, "w", encoding="utf-8") as f:
+        f.write(TIER1_ACT_JAVA)
+
+    base_apk = os.path.join(work_dir, "tier1-mvvm-grid.apk")
+    subprocess.run([aapt2, "link", "-I", android_jar, "--manifest", manifest_path, "-o", base_apk], check=True)
+    subprocess.run([
+        "javac", "-source", "1.8", "-target", "1.8",
+        "-classpath", android_jar, "-d", cls_dir,
+    ] + stub_files + [vm_j, act_j], check=True)
+
+    class_files = [
+        cf for cf in glob.glob(os.path.join(cls_dir, "**", "*.class"), recursive=True)
+        if os.sep + "com" + os.sep + "bloodsim" + os.sep in cf
+    ]
+    subprocess.run([d8, "--lib", android_jar, "--output", dex_dir] + class_files, check=True)
+    with zipfile.ZipFile(base_apk, "a") as zf:
+        zf.write(os.path.join(dex_dir, "classes.dex"), "classes.dex")
+    return base_apk
+
+
+def verify_tier1_mvvm_grid(bloodsim, tier1_apk):
+    proc = subprocess.Popen(
+        [bloodsim, "run", tier1_apk, "--headless", "--mcp"],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    try:
+        proc.stdin.write(json.dumps({
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "tier1-e2e", "version": "1.0"}},
+        }) + "\n")
+        proc.stdin.flush()
+        proc.stdout.readline()
+
+        t0 = mcp_call(proc, 2, "ui_tree")
+        by_tag0 = {n["test_tag"]: n["text"] for n in t0["nodes"] if n["test_tag"]}
+        assert by_tag0.get("lbl_vm_status") == "VM: Ready", by_tag0
+        assert by_tag0.get("grid_0") == "Grid #0", by_tag0
+        assert by_tag0.get("grid_3") == "Grid #3", by_tag0
+        assert by_tag0.get("interop_tv") == "Interop: Ready", by_tag0
+
+        cp0 = mcp_call(proc, 3, "checkpoint_create", {"label": "vm_init"})["checkpoint_id"]
+        assert mcp_call(proc, 4, "tap", {"node_id": "btn_vm_bump"})["hit"] is True
+        t1 = mcp_call(proc, 5, "ui_tree")
+        by_tag1 = {n["test_tag"]: n["text"] for n in t1["nodes"] if n["test_tag"]}
+        assert by_tag1.get("lbl_vm_status") == "VM: Clicks: 1", by_tag1
+        assert by_tag1.get("interop_tv") == "Interop: Clicks: 1", by_tag1
+
+        mcp_call(proc, 6, "checkpoint_rewind", {"checkpoint_id": cp0})
+        t2 = mcp_call(proc, 7, "ui_tree")
+        by_tag2 = {n["test_tag"]: n["text"] for n in t2["nodes"] if n["test_tag"]}
+        assert by_tag2.get("lbl_vm_status") == "VM: Ready", by_tag2
+    finally:
+        proc.stdin.close()
+        proc.wait(timeout=5)
+
 def main():
     parser = argparse.ArgumentParser(description="Verify real Android XML APKs (single + 3-screen multi-Activity) E2E in bloodsim")
     parser.add_argument("--bloodsim", default="/tmp/bloodsim", help="Path to bloodsim binary")
@@ -1227,6 +1455,10 @@ def main():
         compose_apk = build_complex_compose_apk(os.path.join(tmp, "compose"), aapt2, d8, android_jar)
         verify_complex_compose(args.bloodsim, compose_apk)
 
+        # Tier 1: ViewModel/LiveData + Compose LazyVerticalGrid + AndroidView Interop + CoW rewind
+        tier1_apk = build_tier1_mvvm_grid_apk(os.path.join(tmp, "tier1"), aapt2, d8, android_jar)
+        verify_tier1_mvvm_grid(args.bloodsim, tier1_apk)
+
         # Verify fail-closed bloodsim test
         p_ok = subprocess.run([args.bloodsim, "test", xml_apk], capture_output=True, text=True)
         assert p_ok.returncode == 0 and "PASS test: passed=1/1 failed=0" in p_ok.stdout, (p_ok.returncode, p_ok.stdout, p_ok.stderr)
@@ -1237,7 +1469,7 @@ def main():
         p_fail = subprocess.run([args.bloodsim, "test", empty_apk], capture_output=True, text=True)
         assert p_fail.returncode != 0 and "FAIL test: passed=0/1 failed=1" in p_fail.stdout, (p_fail.returncode, p_fail.stdout, p_fail.stderr)
 
-    print("PASS real-apk-e2e-verify: single_xml=OK multiscreen_3act_shop=OK constraint_rv_feed=OK compose_lazycol_row_nav=OK empty_apk=FAIL_CLOSED")
+    print("PASS real-apk-e2e-verify: single_xml=OK multiscreen_3act_shop=OK constraint_rv_feed=OK compose_lazycol_row_nav=OK tier1_mvvm_grid_interop=OK empty_apk=FAIL_CLOSED")
     return 0
 
 

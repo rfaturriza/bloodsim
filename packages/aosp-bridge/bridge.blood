@@ -230,6 +230,7 @@ pub fn open_session(package_name: str, initial_wall_ns: u64) -> SimSession needs
     vm_core.vm_register_builtin_super(mut vm, "Landroid/widget/ListView;", "Landroid/view/View;")
     vm_core.vm_register_builtin_super(mut vm, "Landroidx/constraintlayout/widget/ConstraintLayout;", "Landroid/view/View;")
     vm_core.vm_register_builtin_super(mut vm, "Landroidx/cardview/widget/CardView;", "Landroid/view/View;")
+    vm_core.vm_register_builtin_super(mut vm, "Landroidx/lifecycle/MutableLiveData;", "Landroidx/lifecycle/LiveData;")
     vm_core.vm_register_builtin_super(mut vm, "Ljava/lang/Integer;", "Ljava/lang/Number;")
     vm_core.vm_register_builtin_interface(mut vm, "Ljava/lang/String;", "Ljava/lang/CharSequence;")
     vm_core.vm_register_builtin_interface(mut vm, "Ljava/lang/StringBuilder;", "Ljava/lang/CharSequence;")
@@ -1988,6 +1989,52 @@ fn handle_native_call(
     // ---------- android.view.View / android.widget.* XML Bridge ----------
     if is_android_widget_class(class_name) && args.len() > 0u64 {
         let vref = vm_core.val_as_ref(args[0])
+        if method_name == "<init>" {
+            if lookup_u32_pair(s.view_obj_to_node, vref) is .None {
+                let role = if class_name == "Landroid/widget/Button;" || class_name == "Landroidx/appcompat/widget/AppCompatButton;" {
+                    "button"
+                } else if class_name == "Landroid/widget/EditText;" || class_name == "Landroidx/appcompat/widget/AppCompatEditText;" {
+                    "input"
+                } else if class_name == "Landroid/widget/CheckBox;" || class_name == "Landroid/widget/Switch;" || class_name == "Landroidx/appcompat/widget/AppCompatCheckBox;" || class_name == "Landroidx/appcompat/widget/SwitchCompat;" {
+                    "checkbox"
+                } else if class_name == "Landroidx/recyclerview/widget/RecyclerView;" || class_name == "Landroid/widget/ListView;" {
+                    "list"
+                } else if class_name == "Landroid/webkit/WebView;" {
+                    "webview"
+                } else if class_name == "Landroid/widget/ImageView;" || class_name == "Landroid/widget/ImageButton;" {
+                    "image"
+                } else {
+                    "text"
+                }
+                let clickable = role == "button" || role == "input" || role == "checkbox"
+                let init_checked = if role == "checkbox" { 0 } else { -1 }
+                let wid = top_window_id(s.windows)
+                let y = s.compose_next_y
+                s.compose_next_y += 48
+                let nid = s.next_node_id
+                s.next_node_id += 1u32
+                s.views.push(ViewNode {
+                    node_id: nid,
+                    window_id: wid,
+                    source: "view",
+                    role: role,
+                    text: "",
+                    content_desc: "",
+                    test_tag: "",
+                    left: 16,
+                    top: y,
+                    right: 344,
+                    bottom: y + 40,
+                    enabled: true,
+                    clickable: clickable,
+                    focused: false,
+                    checked: init_checked,
+                })
+                set_u32_pair(mut s.view_obj_to_node, vref, nid)
+                s.ui_revision += 1u64
+            }
+            return vm_core.Val.Int(0)
+        }
         if method_name == "setText" && args.len() >= 2u64 {
             match lookup_u32_pair(s.view_obj_to_node, vref) {
                 .Some(nid) => {
@@ -2822,6 +2869,215 @@ fn handle_native_call(
             return vm_core.Val.Int(0)
         }
     }
+    // ---------- androidx.lifecycle.ViewModel / ViewModelProvider / LiveData ----------
+    if class_name == "Landroidx/lifecycle/ViewModel;" {
+        return vm_core.Val.Int(0)
+    }
+    if class_name == "Landroidx/lifecycle/ViewModelProvider;" {
+        if method_name == "<init>" {
+            return vm_core.Val.Int(0)
+        }
+        if method_name == "get" && args.len() >= 2u64 {
+            let cls_arg = if args.len() >= 3u64 { args[2] } else { args[1] }
+            let target_desc = match cls_arg {
+                .Ref(r) => {
+                    match vm_core.vm_class_obj_descriptor(s.vm, r) {
+                        .Some(d) => d,
+                        .None => vm_core.get_string(s.vm.heap, r),
+                    }
+                },
+                _ => "",
+            }
+            if target_desc.len() > 0u64 {
+                match session_viewmodel_lookup(s, target_desc) {
+                    .Some(existing_ref) => return vm_core.Val.Ref(existing_ref),
+                    .None => {
+                        let vmcid = vm_core.vm_ensure_class_id(mut s.vm, target_desc, 0u8)
+                        let vmref = vm_core.alloc_object(mut s.vm.heap, vmcid, 16u64)
+                        let _ = session_invoke_nested(mut s, target_desc, "<init>", "V", [vm_core.Val.Ref(vmref)])?
+                        session_viewmodel_store(mut s, target_desc, vmref)
+                        return vm_core.Val.Ref(vmref)
+                    },
+                }
+            }
+            return vm_core.Val.Ref(vm_core.NULL_REF)
+        }
+    }
+    if class_name == "Landroidx/lifecycle/LiveData;" || class_name == "Landroidx/lifecycle/MutableLiveData;" {
+        if args.len() >= 1u64 {
+            let ld_ref = vm_core.val_as_ref(args[0])
+            if method_name == "<init>" {
+                if args.len() >= 2u64 {
+                    let _ = session_livedata_set(mut s, ld_ref, args[1])
+                }
+                return vm_core.Val.Int(0)
+            }
+            if method_name == "getValue" {
+                return match session_livedata_get(s, ld_ref) {
+                    .Some(v) => v,
+                    .None => vm_core.Val.Ref(vm_core.NULL_REF),
+                }
+            }
+            if (method_name == "setValue" || method_name == "postValue") && args.len() >= 2u64 {
+                let new_val = args[1]
+                let obs_list = session_livedata_set(mut s, ld_ref, new_val)
+                let oi: u64 = 0u64
+                while oi < obs_list.len() {
+                    let oref = obs_list[oi]
+                    if oref != vm_core.NULL_REF {
+                        let ocid = vm_core.obj_class_id(s.vm.heap, oref).to_u64()
+                        if ocid < s.vm.classes.len() {
+                            let ocls = s.vm.classes[ocid].name.clone()
+                            let _ = session_invoke_nested(mut s, ocls, "onChanged", "VL", [vm_core.Val.Ref(oref), new_val])?
+                        }
+                    }
+                    oi += 1u64
+                }
+                return vm_core.Val.Int(0)
+            }
+            if method_name == "observe" && args.len() >= 3u64 {
+                let oref = vm_core.val_as_ref(args[2])
+                if oref != vm_core.NULL_REF {
+                    match session_livedata_observe(mut s, ld_ref, oref) {
+                        .Some(cur_val) => {
+                            let ocid = vm_core.obj_class_id(s.vm.heap, oref).to_u64()
+                            if ocid < s.vm.classes.len() {
+                                let ocls = s.vm.classes[ocid].name.clone()
+                                let _ = session_invoke_nested(mut s, ocls, "onChanged", "VL", [vm_core.Val.Ref(oref), cur_val])?
+                            }
+                        },
+                        .None => {},
+                    }
+                }
+                return vm_core.Val.Int(0)
+            }
+            if method_name == "observeForever" && args.len() >= 2u64 {
+                let oref = vm_core.val_as_ref(args[1])
+                if oref != vm_core.NULL_REF {
+                    match session_livedata_observe(mut s, ld_ref, oref) {
+                        .Some(cur_val) => {
+                            let ocid = vm_core.obj_class_id(s.vm.heap, oref).to_u64()
+                            if ocid < s.vm.classes.len() {
+                                let ocls = s.vm.classes[ocid].name.clone()
+                                let _ = session_invoke_nested(mut s, ocls, "onChanged", "VL", [vm_core.Val.Ref(oref), cur_val])?
+                            }
+                        },
+                        .None => {},
+                    }
+                }
+                return vm_core.Val.Int(0)
+            }
+            if method_name == "removeObserver" && args.len() >= 2u64 {
+                session_livedata_remove_observer(mut s, ld_ref, vm_core.val_as_ref(args[1]))
+                return vm_core.Val.Int(0)
+            }
+        }
+    }
+
+    // ---------- Compose LazyVerticalGrid / LazyHorizontalGrid & AndroidView Interop ----------
+    if class_name == "Landroidx/compose/foundation/lazy/grid/GridCells$$Fixed;"
+        || class_name == "Landroidx/compose/foundation/lazy/grid/GridCells$$Adaptive;"
+    {
+        return vm_core.Val.Int(0)
+    }
+    if class_name == "Landroidx/compose/foundation/lazy/grid/LazyGridDslKt;" {
+        if method_name == "LazyVerticalGrid" || method_name == "LazyHorizontalGrid" {
+            ensure_compose_singletons(mut s)
+            let scope_cid = vm_core.vm_ensure_class_id(mut s.vm, "Landroidx/compose/foundation/lazy/grid/LazyGridScope;", 0u8)
+            let scope_ref = vm_core.alloc_object(mut s.vm.heap, scope_cid, 1u64)
+            let content_ref = vm_core.NULL_REF
+            let ci = args.len()
+            while ci > 0u64 {
+                ci -= 1u64
+                match args[ci] {
+                    .Ref(r) => {
+                        if r != vm_core.NULL_REF && r != s.compose_composer_ref {
+                            content_ref = r
+                            break
+                        }
+                    },
+                    _ => {},
+                }
+            }
+            if content_ref != vm_core.NULL_REF {
+                session_invoke_compose_fn1(mut s, content_ref, scope_ref)?
+            }
+            return vm_core.Val.Int(0)
+        }
+    }
+    if class_name == "Landroidx/compose/foundation/lazy/grid/LazyGridScope;" {
+        if method_name == "item" && args.len() >= 2u64 {
+            ensure_compose_singletons(mut s)
+            let content_ref = vm_core.val_as_ref(args[args.len() - 1u64])
+            if content_ref != vm_core.NULL_REF {
+                session_invoke_compose_fn3(mut s, content_ref, vm_core.NULL_REF, s.compose_composer_ref, 0)?
+            }
+            return vm_core.Val.Int(0)
+        }
+        if method_name == "items" && args.len() >= 3u64 {
+            ensure_compose_singletons(mut s)
+            let count = vm_core.val_as_int(args[1])
+            let cap = if count > 20 { 20 } else if count < 0 { 0 } else { count }
+            let item_fn = vm_core.val_as_ref(args[args.len() - 1u64])
+            if item_fn != vm_core.NULL_REF {
+                let ii: i32 = 0
+                while ii < cap {
+                    session_invoke_compose_fn4(mut s, item_fn, vm_core.NULL_REF, ii, s.compose_composer_ref, 0)?
+                    ii += 1
+                }
+            }
+            return vm_core.Val.Int(0)
+        }
+    }
+    if class_name == "Landroidx/compose/ui/viewinterop/AndroidViewKt;" {
+        if method_name == "AndroidView" && args.len() >= 1u64 {
+            ensure_compose_singletons(mut s)
+            let factory_ref = vm_core.val_as_ref(args[0])
+            let tag = if args.len() >= 2u64 {
+                lookup_u32_str(s.compose_modifier_tags, vm_core.val_as_ref(args[1]))
+            } else {
+                ""
+            }
+            let update_ref = if args.len() >= 3u64 { vm_core.val_as_ref(args[2]) } else { vm_core.NULL_REF }
+            if factory_ref != vm_core.NULL_REF {
+                let fcid = vm_core.obj_class_id(s.vm.heap, factory_ref).to_u64()
+                if fcid < s.vm.classes.len() {
+                    let fcls = s.vm.classes[fcid].name.clone()
+                    let ctx_cid = vm_core.vm_ensure_class_id(mut s.vm, "Landroid/content/Context;", 0u8)
+                    let ctx_ref = vm_core.alloc_object(mut s.vm.heap, ctx_cid, 0u64)
+                    match session_invoke_nested_val(mut s, fcls, "invoke", "LL", [vm_core.Val.Ref(factory_ref), vm_core.Val.Ref(ctx_ref)])? {
+                        .Some(vval) => {
+                            let vref = vm_core.val_as_ref(vval)
+                            if vref != vm_core.NULL_REF {
+                                match lookup_u32_pair(s.view_obj_to_node, vref) {
+                                    .Some(nid) => {
+                                        let vi: u64 = 0u64
+                                        while vi < s.views.len() {
+                                            if s.views[vi].node_id == nid {
+                                                s.views[vi].source = "compose"
+                                                if tag.len() > 0u64 {
+                                                    s.views[vi].test_tag = tag.clone()
+                                                }
+                                                break
+                                            }
+                                            vi += 1u64
+                                        }
+                                    },
+                                    .None => {},
+                                }
+                                if update_ref != vm_core.NULL_REF && update_ref != s.compose_composer_ref {
+                                    session_invoke_compose_fn1(mut s, update_ref, vref)?
+                                }
+                            }
+                        },
+                        .None => {},
+                    }
+                }
+            }
+            return vm_core.Val.Int(0)
+        }
+    }
+
     if (class_name == "Landroidx/compose/foundation/layout/ColumnKt;" && method_name == "Column")
         || (class_name == "Landroidx/compose/foundation/layout/RowKt;" && method_name == "Row")
         || (class_name == "Landroidx/compose/foundation/layout/BoxKt;" && method_name == "Box")

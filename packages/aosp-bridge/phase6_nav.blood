@@ -50,6 +50,13 @@ pub struct MethodChannelCall {
     pub handled: bool,
 }
 
+pub struct LiveDataEntry {
+    pub ld_ref: u32,
+    pub has_value: bool,
+    pub value: vm_core.Val,
+    pub observers: Vec<u32>,
+}
+
 pub struct Phase6State {
     pub intents: Vec<IntentRecord>,
     pub next_intent_ref: u32,
@@ -63,6 +70,8 @@ pub struct Phase6State {
     pub flutter_engine_minor: u32,
     pub flutter_method_mocks: Vec<MethodChannelMock>,
     pub flutter_method_calls: Vec<MethodChannelCall>,
+    pub viewmodels: Vec<(str, u32)>,
+    pub livedata: Vec<LiveDataEntry>,
 }
 
 pub fn new_phase6_state() -> Phase6State {
@@ -79,6 +88,8 @@ pub fn new_phase6_state() -> Phase6State {
         flutter_engine_minor: 24u32,
         flutter_method_mocks: Vec.new(),
         flutter_method_calls: Vec.new(),
+        viewmodels: Vec.new(),
+        livedata: Vec.new(),
     }
 }
 
@@ -210,6 +221,143 @@ pub fn clone_phase6_state(p: Phase6State) -> Phase6State {
         flutter_engine_minor: p.flutter_engine_minor,
         flutter_method_mocks: mocks,
         flutter_method_calls: calls,
+        viewmodels: clone_str_u32_pairs(p.viewmodels),
+        livedata: clone_livedata_entries(p.livedata),
+    }
+}
+
+fn clone_str_u32_pairs(src: [((str, u32))]) -> Vec<(str, u32)> {
+    let out: Vec<(str, u32)> = Vec.new()
+    let i: u64 = 0u64
+    while i < src.len() {
+        out.push((src[i].0.clone(), src[i].1))
+        i += 1u64
+    }
+    out
+}
+
+fn clone_u32_vec(src: [u32]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.new()
+    let i: u64 = 0u64
+    while i < src.len() {
+        out.push(src[i])
+        i += 1u64
+    }
+    out
+}
+
+fn clone_livedata_entries(src: [LiveDataEntry]) -> Vec<LiveDataEntry> {
+    let out: Vec<LiveDataEntry> = Vec.new()
+    let i: u64 = 0u64
+    while i < src.len() {
+        let e = src[i]
+        out.push(LiveDataEntry {
+            ld_ref: e.ld_ref,
+            has_value: e.has_value,
+            value: e.value,
+            observers: clone_u32_vec(e.observers),
+        })
+        i += 1u64
+    }
+    out
+}
+
+pub fn session_viewmodel_lookup(s: SimSession, cls_name: str) -> Option<u32> {
+    let i: u64 = 0u64
+    while i < s.phase6.viewmodels.len() {
+        if s.phase6.viewmodels[i].0 == cls_name {
+            return Option.Some(s.phase6.viewmodels[i].1)
+        }
+        i += 1u64
+    }
+    Option.None
+}
+
+pub fn session_viewmodel_store(mut s: SimSession, cls_name: str, inst_ref: u32) {
+    let i: u64 = 0u64
+    while i < s.phase6.viewmodels.len() {
+        if s.phase6.viewmodels[i].0 == cls_name {
+            s.phase6.viewmodels[i].1 = inst_ref
+            return
+        }
+        i += 1u64
+    }
+    s.phase6.viewmodels.push((cls_name.clone(), inst_ref))
+}
+
+pub fn session_livedata_set(mut s: SimSession, ld_ref: u32, val: vm_core.Val) -> Vec<u32> {
+    let i: u64 = 0u64
+    while i < s.phase6.livedata.len() {
+        if s.phase6.livedata[i].ld_ref == ld_ref {
+            s.phase6.livedata[i].has_value = true
+            s.phase6.livedata[i].value = val
+            return clone_u32_vec(s.phase6.livedata[i].observers)
+        }
+        i += 1u64
+    }
+    s.phase6.livedata.push(LiveDataEntry {
+        ld_ref: ld_ref,
+        has_value: true,
+        value: val,
+        observers: Vec.new(),
+    })
+    Vec.new()
+}
+
+pub fn session_livedata_get(s: SimSession, ld_ref: u32) -> Option<vm_core.Val> {
+    let i: u64 = 0u64
+    while i < s.phase6.livedata.len() {
+        if s.phase6.livedata[i].ld_ref == ld_ref && s.phase6.livedata[i].has_value {
+            return Option.Some(s.phase6.livedata[i].value)
+        }
+        i += 1u64
+    }
+    Option.None
+}
+
+pub fn session_livedata_observe(mut s: SimSession, ld_ref: u32, obs_ref: u32) -> Option<vm_core.Val> {
+    let i: u64 = 0u64
+    while i < s.phase6.livedata.len() {
+        if s.phase6.livedata[i].ld_ref == ld_ref {
+            let exists = false
+            let j: u64 = 0u64
+            while j < s.phase6.livedata[i].observers.len() {
+                if s.phase6.livedata[i].observers[j] == obs_ref { exists = true; break }
+                j += 1u64
+            }
+            if !exists { s.phase6.livedata[i].observers.push(obs_ref) }
+            if s.phase6.livedata[i].has_value {
+                return Option.Some(s.phase6.livedata[i].value)
+            }
+            return Option.None
+        }
+        i += 1u64
+    }
+    s.phase6.livedata.push(LiveDataEntry {
+        ld_ref: ld_ref,
+        has_value: false,
+        value: vm_core.Val.Ref(vm_core.NULL_REF),
+        observers: [obs_ref],
+    })
+    Option.None
+}
+
+pub fn session_livedata_remove_observer(mut s: SimSession, ld_ref: u32, obs_ref: u32) {
+    let i: u64 = 0u64
+    while i < s.phase6.livedata.len() {
+        if s.phase6.livedata[i].ld_ref == ld_ref {
+            let kept: Vec<u32> = Vec.new()
+            let j: u64 = 0u64
+            while j < s.phase6.livedata[i].observers.len() {
+                if s.phase6.livedata[i].observers[j] != obs_ref {
+                    kept.push(s.phase6.livedata[i].observers[j])
+                }
+                j += 1u64
+            }
+            s.phase6.livedata[i].observers = kept
+            return
+        }
+        i += 1u64
     }
 }
 
