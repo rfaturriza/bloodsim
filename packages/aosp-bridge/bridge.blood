@@ -2165,7 +2165,16 @@ fn handle_native_call(
                 },
                 .None => "recycler_view",
             }
-            let _ = session_scroll_virtual_list(mut s, list_tag, off.to_i32())
+            let cur_off: i32 = 0
+            let li: u64 = 0u64
+            while li < s.phase6.virtual_lists.len() {
+                if s.phase6.virtual_lists[li].list_tag == list_tag {
+                    cur_off = s.phase6.virtual_lists[li].scroll_offset.to_i32()
+                    break
+                }
+                li += 1u64
+            }
+            let _ = session_scroll_virtual_list(mut s, list_tag, off.to_i32() - cur_off)
             return vm_core.Val.Int(0)
         }
         if method_name == "isEnabled" {
@@ -3081,62 +3090,22 @@ fn session_invoke_nested_val(
     proto: str,
     args: [vm_core.Val],
 ) -> Option<vm_core.Val> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let saved_depth = s.vm.frames.len()
+    let saved_frames = vm_core.vm_clone_frames(s.vm)
     let saved_has_pending = s.vm.has_pending_result
     let saved_pending = s.vm.pending_result
-    s.vm.has_pending_result = false
-    let prepared = try {
-        vm_core.vm_prepare_call(mut s.vm, class_name, method_name, proto, args)?
-        true
+    let out: Option<vm_core.Val> = Option.None
+    try {
+        let v = session_invoke(mut s, class_name, method_name, proto, args)?
+        out = Option.Some(v)
     } catch {
-        vm_core.VmError.MethodNotFound(_) => false,
-        vm_core.VmError.ClassNotFound(_) => false,
-        _ => false,
+        vm_core.VmError.MethodNotFound(_) => {},
+        vm_core.VmError.ClassNotFound(_) => {},
+        _ => {},
     }
-    if !prepared {
-        s.vm.has_pending_result = saved_has_pending
-        s.vm.pending_result = saved_pending
-        return Option.None
-    }
-    let out_val = vm_core.Val.Int(0)
-    let done = false
-    while !done && s.vm.frames.len() > saved_depth {
-        let st = try {
-            vm_core.vm_step(mut s.vm)?
-        } catch {
-            _ => {
-                while s.vm.frames.len() > saved_depth {
-                    try { let _ = s.vm.frames.pop()? } catch { std.NotFound => break }
-                }
-                return Option.None
-            },
-        }
-        match st {
-            .Returned(v) => {
-                out_val = v
-                if s.vm.frames.len() <= saved_depth {
-                    done = true
-                }
-            },
-            .Thrown(_) => {
-                while s.vm.frames.len() > saved_depth {
-                    try { let _ = s.vm.frames.pop()? } catch { std.NotFound => break }
-                }
-                return Option.None
-            },
-            .NativeCall { class_name: cn, method_name: mn, proto: p, args: nargs } => {
-                let nret = try {
-                    handle_native_call(mut s, cn, mn, p, nargs)?
-                } catch {
-                    _ => vm_core.Val.Int(0),
-                }
-                vm_core.vm_resume_native(mut s.vm, nret)
-            },
-        }
-    }
+    vm_core.vm_set_frames(mut s.vm, move saved_frames)
     s.vm.has_pending_result = saved_has_pending
     s.vm.pending_result = saved_pending
-    Option.Some(out_val)
+    out
 }
 
 fn session_invoke_compose_fn4(mut s: SimSession, fn_ref: u32, scope_ref: u32, idx: i32, composer_ref: u32, changed: i32) needs { std.sys.Fs } fails { bsqlite.Error } {
