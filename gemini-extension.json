@@ -1,0 +1,13 @@
+{
+  "name": "bloodsim",
+  "version": "0.9.0-rc.1",
+  "description": "Deterministic Pure-Blood Android simulator with 17-tool MCP server, <1 ms CoW checkpoint/rewind, and BloodSim Web Studio.",
+  "contextFileName": "skills/bloodsim/SKILL.md",
+  "mcpServers": {
+    "bloodsim": {
+      "command": "bloodsim",
+      "args": ["run", "--demo", "--headless", "--mcp"],
+      "timeout": 30000
+    }
+  }
+}

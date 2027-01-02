@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "bloodsim": {
+      "command": "bloodsim",
+      "args": ["run", "--demo", "--headless", "--mcp"]
+    }
+  }
+}

@@ -96,6 +96,14 @@ bloodsim_ui_test:
 
 `bloodsim` speaks MCP JSON-RPC 2.0 over `stdio` (`bloodsim run <app.apk> --headless --mcp`) exposing all 17 frozen `v1` tools (`ui_tree`, `tap`, `swipe`, `type_text`, `press_key`, `checkpoint_create`, `checkpoint_rewind`, `screenshot`, `recording_export`, etc.).
 
+### Portable Agent Skill & Thin Plugin Manifests
+The repository ships a zero-runtime-overhead Agent Skill and thin plugin manifests that bundle the MCP server with BloodSim's deterministic testing workflow (`ui_tree`-first inspection, `<1 ms` CoW `checkpoint_create`/`checkpoint_rewind`, `wait_idle`/`advance_clock`, and `.simrec` exports):
+
+- **Portable Skill:** [`skills/bloodsim/SKILL.md`](../skills/bloodsim/SKILL.md) (works with Claude Code, Gemini CLI, Cursor, Codex, and Windsurf)
+- **Standard MCP Manifest:** [`.mcp.json`](../.mcp.json)
+- **Claude Code Plugin Manifest:** [`.claude-plugin/plugin.json`](../.claude-plugin/plugin.json)
+- **Gemini CLI Extension Manifest:** [`gemini-extension.json`](../gemini-extension.json)
+
 ### Claude Desktop / Cursor (`mcp.json`)
 ```json
 {
