@@ -35,7 +35,7 @@ jobs:
             exit 1
           fi
           echo "ADR0005_ALL_OK=1"
-      - name: Verify Phase 0-4 workspace, tests, release build, real APKs, and benchmarks
+      - name: Verify Phase 0-5 workspace, tests, release build, real APKs, Studio E2E, and UI trace diff
         run: |
           export PATH="$HOME/.local/blood:$PATH"
           blood check
@@ -58,6 +58,9 @@ jobs:
           LIBGL_ALWAYS_SOFTWARE=1 python3 scripts/phase4-verify.py --bloodsim /tmp/bloodsim \
             --real-apk "$RUNNER_TEMP/bloodsim-ext/apksim-testapp-0.109.0.apk" \
             --flutter-apk "$RUNNER_TEMP/bloodsim-ext/flutter-mapos.apk"
+          python3 scripts/studio-e2e-verify.py --bloodsim /tmp/bloodsim
+          python3 scripts/ui-trace-diff.py --self-test
+          python3 scripts/ui-trace-diff.py --bloodsim /tmp/bloodsim
           python3 scripts/bench.py --bloodsim /tmp/bloodsim --runs 1
 
   macos-arm64:
@@ -80,7 +83,7 @@ jobs:
             exit 1
           fi
           echo "ADR0005_ALL_OK=1"
-      - name: Verify Phase 0-4 workspace, tests, release build, real APKs, ANGLE, and benchmarks
+      - name: Verify Phase 0-5 workspace, tests, release build, real APKs, ANGLE, Studio E2E, and UI trace diff
         run: |
           export PATH="$HOME/.local/blood:$PATH"
           blood check
@@ -115,6 +118,9 @@ jobs:
             --real-apk "$RUNNER_TEMP/bloodsim-ext/apksim-testapp-0.109.0.apk" \
             --flutter-apk "$RUNNER_TEMP/bloodsim-ext/flutter-mapos.apk" \
             "${EGL_ARGS[@]}"
+          python3 scripts/studio-e2e-verify.py --bloodsim /tmp/bloodsim
+          python3 scripts/ui-trace-diff.py --self-test
+          python3 scripts/ui-trace-diff.py --bloodsim /tmp/bloodsim
           python3 scripts/bench.py --bloodsim /tmp/bloodsim --runs 1
 
   windows-x86_64:
@@ -172,7 +178,7 @@ jobs:
             exit 1
           }
           Write-Host "ADR0005_ALL_OK=1"
-      - name: Verify Phase 0-4 workspace, tests, release build, real APKs, ANGLE, and benchmarks
+      - name: Verify Phase 0-5 workspace, tests, release build, real APKs, ANGLE, Studio E2E, and UI trace diff
         run: |
           $env:PATH = "$env:USERPROFILE\.local\blood;$env:PATH"
           blood check
@@ -227,6 +233,12 @@ jobs:
           }
           if ($eglArgs.Count -eq 0) { Write-Host "No prebuilt ANGLE dll detected on Windows runner" }
           python scripts/phase4-verify.py --bloodsim $bin --real-apk $testapp --flutter-apk $flutter @eglArgs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/studio-e2e-verify.py --bloodsim $bin
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/ui-trace-diff.py --self-test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/ui-trace-diff.py --bloodsim $bin
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python scripts/bench.py --bloodsim $bin --runs 1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

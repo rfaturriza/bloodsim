@@ -15,6 +15,38 @@ pub fn ws_compute_accept_key(client_key: str) -> str {
     render_pipeline.base64_encode(dvec)
 }
 
+
+fn wp_b64_val(c: u8) -> i32 {
+    if c >= 65u8 && c <= 90u8 { (c - 65u8).to_i32() }
+    else if c >= 97u8 && c <= 122u8 { (c - 97u8).to_i32() + 26 }
+    else if c >= 48u8 && c <= 57u8 { (c - 48u8).to_i32() + 52 }
+    else if c == 43u8 { 62 }
+    else if c == 47u8 { 63 }
+    else { -1 }
+}
+
+pub fn wp_base64_decode(s: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity((s.len() * 3u64) / 4u64 + 4u64)
+    let acc: u32 = 0u32
+    let bits: u32 = 0u32
+    let i: u64 = 0u64
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == 61u8 { break }
+        let v = wp_b64_val(c)
+        if v >= 0 {
+            acc = (acc << 6u32) | v.to_u32()
+            bits += 6u32
+            if bits >= 8u32 {
+                bits -= 8u32
+                out.push(((acc >> bits) & 0xFFu32).to_u8())
+            }
+        }
+        i += 1u64
+    }
+    out
+}
+
 pub fn ws_encode_frame(opcode: u8, payload: [u8]) -> Vec<u8> {
     let plen = payload.len()
     let out: Vec<u8> = Vec.with_capacity(plen + 10u64)
@@ -262,6 +294,9 @@ fn wp_build_state_json(
     let ui_tree_json = "null"
     let cp_buf = std.bytes.Bytes.new()
     cp_buf.push_str("[")
+    let ev_buf = std.bytes.Bytes.new()
+    ev_buf.push_str("[")
+    let simrec_cnt: u64 = 0u64
     match move ctrl_opt {
         .Some(ctrl) => {
             wv_active = ctrl.session.webview.active
@@ -281,6 +316,16 @@ fn wp_build_state_json(
                 cp_buf.push_str("{\"id\":${cm.id},\"label\":\"${wp_json_escape(cm.label)}\",\"uptime_ms\":${cm.uptime_ms}}")
                 ci += 1u64
             }
+            simrec_cnt = ctrl.recorder.events.len()
+            let start_ev = if simrec_cnt > 64u64 { simrec_cnt - 64u64 } else { 0u64 }
+            let ei = start_ev
+            while ei < simrec_cnt {
+                if ei > start_ev { ev_buf.push_str(",") }
+                let ev = ctrl.recorder.events[ei]
+                let up_ms = ev.uptime_ns / vm_core.NS_PER_MS
+                ev_buf.push_str("{\"idx\":${ei},\"uptime_ms\":${up_ms},\"actor\":\"${wp_json_escape(ev.actor)}\",\"tool\":\"${wp_json_escape(ev.tool)}\",\"args\":\"${wp_json_escape(ev.args_json)}\",\"ui_revision\":${ev.ui_revision},\"state_digest\":${ev.state_digest}}")
+                ei += 1u64
+            }
             ctrl_opt = Option.Some(ctrl)
         },
         .None => {
@@ -288,9 +333,11 @@ fn wp_build_state_json(
         },
     }
     cp_buf.push_str("]")
+    ev_buf.push_str("]")
     let wv_flag = if wv_active { "true" } else { "false" }
     let cps = cp_buf.into_str_lossy()
-    "{\"magic\":\"BSIMFB01\",\"width\":${hdr.width},\"height\":${hdr.height},\"seq\":${hdr.write_seq},\"render_state\":${hdr.render_state},\"lease\":\"${wp_lease_label(hdr.input_lease)}\",\"pixels_digest\":${p_dig},\"png_bytes\":${png.len()},\"png_base64\":\"${b64}\",\"webview_active\":${wv_flag},\"webview_url\":\"${wp_json_escape(wv_url)}\",\"checkpoints\":${cps},\"ui_tree\":${ui_tree_json}}"
+    let evs = ev_buf.into_str_lossy()
+    "{\"magic\":\"BSIMFB01\",\"width\":${hdr.width},\"height\":${hdr.height},\"seq\":${hdr.write_seq},\"render_state\":${hdr.render_state},\"lease\":\"${wp_lease_label(hdr.input_lease)}\",\"pixels_digest\":${p_dig},\"png_bytes\":${png.len()},\"png_base64\":\"${b64}\",\"webview_active\":${wv_flag},\"webview_url\":\"${wp_json_escape(wv_url)}\",\"checkpoints\":${cps},\"simrec_count\":${simrec_cnt},\"simrec_events\":${evs},\"ui_tree\":${ui_tree_json}}"
 }
 
 pub fn wp_build_live_webview_html(wv: aosp_bridge.WebViewState) -> str {
@@ -458,6 +505,7 @@ pub fn wp_html_page() -> str {
     b.push_str("<div class=\"rail-sep\"></div>")
     b.push_str("<button class=\"btn btn-icon\" onclick=\"createCheckpoint()\" title=\"Create Mode A CoW Checkpoint\" aria-label=\"Create Checkpoint\"><svg width=\"16\" height=\"16\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><circle cx=\"12\" cy=\"12\" r=\"9\"/><polyline points=\"12 7 12 12 15 15\"/></svg></button>")
     b.push_str("<a class=\"btn btn-icon\" href=\"/frame.png\" download=\"bloodsim-frame.png\" title=\"Download Framebuffer PNG\" aria-label=\"Download PNG\"><svg width=\"16\" height=\"16\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4\"/><polyline points=\"7 10 12 15 17 10\"/><line x1=\"12\" y1=\"15\" x2=\"12\" y2=\"3\"/></svg></a>")
+    b.push_str("<a class=\"btn btn-icon\" href=\"/simrec/export\" download=\"bloodsim-session.simrec\" title=\"Export .simrec Trace\" aria-label=\"Export simrec\"><svg width=\"16\" height=\"16\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><circle cx=\"12\" cy=\"12\" r=\"8\"/><circle cx=\"12\" cy=\"12\" r=\"3\" fill=\"currentColor\"/></svg></a>")
     b.push_str("</aside>")
 
     // Center Stage
@@ -493,8 +541,9 @@ pub fn wp_html_page() -> str {
     b.push_str("<div class=\"card\"><div class=\"card-title\"><span>Overlay</span></div><button id=\"btnBoundsCard\" class=\"btn\" onclick=\"toggleLayoutBounds()\">Layout Bounds: Off</button></div>")
     b.push_str("</div>")
 
-    // Tab 3: Timeline & Checkpoints
+    // Tab 3: Timeline, Flight Recorder (.simrec) & Checkpoints
     b.push_str("<div id=\"bodyTime\" class=\"tab-body hidden\">")
+    b.push_str("<div class=\"card\"><div class=\"card-title\"><span>Flight Recorder (.simrec)</span><span id=\"recCount\" class=\"chip mono\">0 events</span></div><div class=\"grid-3\"><a class=\"btn btn-sm btn-accent\" href=\"/simrec/export\" download=\"bloodsim-session.simrec\" onclick=\"addLog('SIMREC','Exported bloodsim-session.simrec')\">Export .simrec</a><button class=\"btn btn-sm\" onclick=\"triggerReplayFile()\">Replay .simrec</button><button class=\"btn btn-sm\" onclick=\"clearSimrec()\">Clear</button></div><input id=\"simrecFile\" type=\"file\" accept=\".simrec,.zip\" class=\"hidden\" onchange=\"handleReplayFile(this)\"><div id=\"recList\" class=\"log-list mono\"></div></div>")
     b.push_str("<div class=\"card\"><div class=\"card-title\"><span>CoW Checkpoints (&lt;1ms)</span><button class=\"btn btn-sm btn-accent\" onclick=\"createCheckpoint()\">+ Snapshot</button></div><div id=\"cpList\" class=\"node-list\"></div></div>")
     b.push_str("<div class=\"card\"><div class=\"card-title\"><span>Live Action &amp; Bridge Log</span><button class=\"btn btn-sm\" onclick=\"clearLog()\">Clear</button></div><div id=\"logList\" class=\"log-list mono\"></div></div>")
     b.push_str("</div>")
@@ -505,7 +554,7 @@ pub fn wp_html_page() -> str {
 
     // Studio JavaScript (100% offline, zero template literals so Blood never interpolates)
     b.push_str("<script>(function(){")
-    b.push_str("var S={lease:'AgentOwned',wvActive:false,viewMode:'auto',tab:'tree',bounds:false,hoverNode:null,nodes:[],cps:[],seq:-1,w:360,h:640,orient:'portrait',posture:'flat',drag:null,logs:[],inspOpen:true};")
+    b.push_str("var S={lease:'AgentOwned',wvActive:false,viewMode:'auto',tab:'tree',bounds:false,hoverNode:null,nodes:[],cps:[],recs:[],recCount:0,seq:-1,w:360,h:640,orient:'portrait',posture:'flat',drag:null,logs:[],inspOpen:true};")
     b.push_str("var fb=document.getElementById('fb'),ctx=fb.getContext('2d'),ov=document.getElementById('ov'),octx=ov.getContext('2d');")
     b.push_str("function addLog(tag,msg){var d=new Date(),ts=d.toTimeString().slice(0,8);S.logs.unshift({ts:ts,tag:tag,msg:msg});if(S.logs.length>40)S.logs.pop();renderLogs();}")
     b.push_str("function renderLogs(){var el=document.getElementById('logList');el.innerHTML='';if(!S.logs.length){el.innerHTML='<div style=\"color:var(--fg-muted)\">No events yet.</div>';return;}S.logs.forEach(function(it){var r=document.createElement('div');r.className='log-item';r.innerHTML='<span><strong>'+esc(it.tag)+'</strong> '+esc(it.msg)+'</span><span style=\"color:var(--fg-muted)\">'+it.ts+'</span>';el.appendChild(r);});}")
@@ -534,6 +583,7 @@ pub fn wp_html_page() -> str {
     b.push_str("document.getElementById('stSeq').textContent='seq='+(m.seq||0);document.getElementById('stDig').textContent='digest='+(m.pixels_digest||0);document.getElementById('dimBadge').textContent=(m.width||360)+'x'+(m.height||640);")
     b.push_str("if(m.ui_tree){document.getElementById('pkgSub').textContent=(m.ui_tree.package||'')+' / '+(m.ui_tree.activity||'');document.getElementById('stRev').textContent='rev='+(m.ui_tree.revision||0);S.nodes=m.ui_tree.nodes||[];if(m.ui_tree.display&&m.ui_tree.display.orientation)S.orient=m.ui_tree.display.orientation;if(m.ui_tree.config&&m.ui_tree.config.posture)S.posture=m.ui_tree.config.posture;renderTree();}")
     b.push_str("if(m.checkpoints){S.cps=m.checkpoints;renderCheckpoints();}")
+    b.push_str("if(typeof m.simrec_count==='number'){S.recCount=m.simrec_count;S.recs=m.simrec_events||[];renderSimrec();}")
     b.push_str("if(m.png_base64&&m.seq!==S.seq){S.seq=m.seq;var img=new Image();img.onload=function(){S.w=m.width;S.h=m.height;fb.width=m.width;fb.height=m.height;ov.width=m.width;ov.height=m.height;ctx.drawImage(img,0,0);drawOverlay();};img.src='data:image/png;base64,'+m.png_base64;}else{drawOverlay();}}")
     b.push_str("var busy=false;function pollState(){if(busy)return;busy=true;fetch('/state').then(function(r){return r.json();}).then(function(m){applyState(m);document.getElementById('stConn').textContent='Live HTTP';}).catch(function(){document.getElementById('stConn').textContent='Reconnecting...';}).finally(function(){busy=false;});}")
     b.push_str("window.sendCmd=function(cmd){addLog('CMD',cmd);fetch('/cmd',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({cmd:cmd})}).then(function(r){return r.json();}).then(function(m){applyState(m);}).catch(function(e){addLog('ERR',String(e));});};")
@@ -543,6 +593,10 @@ pub fn wp_html_page() -> str {
     b.push_str("window.togglePosture=function(){sendCmd('CONFIG posture '+(S.posture==='unfolded'?'flat':'unfolded'));};")
     b.push_str("window.toggleLayoutBounds=function(){S.bounds=!S.bounds;document.getElementById('railBounds').classList.toggle('on',S.bounds);document.getElementById('btnBoundsCard').textContent='Layout Bounds: '+(S.bounds?'On':'Off');drawOverlay();};")
     b.push_str("window.createCheckpoint=function(){sendCmd('CHECKPOINT snap_'+S.cps.length);};")
+    b.push_str("function renderSimrec(){var c=document.getElementById('recCount'),el=document.getElementById('recList');if(c)c.textContent=S.recCount+' events';if(!el)return;el.innerHTML='';if(!S.recs.length){el.innerHTML='<div style=\"color:var(--fg-muted)\">Interact with device to record .simrec trace.</div>';return;}for(var i=S.recs.length-1;i>=0;i--){var ev=S.recs[i],r=document.createElement('div');r.className='log-item';r.innerHTML='<span><strong>#'+(ev.idx+1)+' '+esc(ev.tool)+'</strong> '+esc(ev.args)+'</span><span style=\"color:var(--fg-muted)\">rev='+ev.ui_revision+'</span>';el.appendChild(r);}}")
+    b.push_str("window.clearSimrec=function(){fetch('/simrec/clear',{method:'POST'}).then(function(r){return r.json();}).then(function(m){applyState(m);addLog('SIMREC','Cleared recorded trace');}).catch(function(e){addLog('ERR',String(e));});};")
+    b.push_str("window.triggerReplayFile=function(){var i=document.getElementById('simrecFile');if(i){i.value='';i.click();}};")
+    b.push_str("window.handleReplayFile=function(inp){if(!inp||!inp.files||!inp.files.length)return;var f=inp.files[0],rd=new FileReader();rd.onload=function(){var u8=new Uint8Array(rd.result),bin='';for(var i=0;i<u8.length;i++)bin+=String.fromCharCode(u8[i]);var b64=btoa(bin);addLog('REPLAY','Uploading '+f.name+' ('+u8.length+'B)...');fetch('/simrec/replay',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({simrec_base64:b64})}).then(function(r){return r.json();}).then(function(res){if(res.status==='ok'){addLog('REPLAY','Replayed '+res.replayed+' events (digest='+res.state_digest+')');if(res.state)applyState(res.state);else pollState();}else{addLog('ERR',res.error||'Replay failed');}}).catch(function(e){addLog('ERR',String(e));});};rd.readAsArrayBuffer(f);};")
     b.push_str("window.reloadWebView=function(){document.getElementById('wv').src='/webview?t='+Date.now();addLog('WEBVIEW','Reloaded live iframe');};")
     b.push_str("window.sendQuickText=function(){var i=document.getElementById('quickText'),v=i.value;if(!v)return;sendCmd('TYPE '+v);i.value='';};")
     // Canvas pointer tap/swipe + keyboard
@@ -558,6 +612,12 @@ pub fn wp_html_page() -> str {
 
 fn wp_send_http_bytes(fd: std.os.Fd, status: str, ctype: str, body: [u8]) needs { std.sys.Net } fails { std.sys.IoError } {
     let hdr = "HTTP/1.1 ${status}\r\nContent-Type: ${ctype}\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n"
+    std.sys.Net.send(fd, std.bytes.of_str(hdr))?
+    std.sys.Net.send(fd, body)?
+}
+
+fn wp_send_http_download(fd: std.os.Fd, ctype: str, filename: str, body: [u8]) needs { std.sys.Net } fails { std.sys.IoError } {
+    let hdr = "HTTP/1.1 200 OK\r\nContent-Type: ${ctype}\r\nContent-Disposition: attachment; filename=\"${filename}\"\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n"
     std.sys.Net.send(fd, std.bytes.of_str(hdr))?
     std.sys.Net.send(fd, body)?
 }
@@ -736,7 +796,7 @@ pub fn run_web_preview_server(
                     }
                     let cur_body = wp_http_body(req)
                     let reads: u32 = 0u32
-                    while cur_body.len() < want_cl && reads < 8u32 {
+                    while cur_body.len() < want_cl && reads < 64u32 {
                         let more = std.bytes.Bytes.new()
                         let mn = try { std.sys.Net.recv_upto(conn, mut more, want_cl - cur_body.len())? } catch { _ => 0u64 }
                         if mn == 0u64 { break }
@@ -864,6 +924,77 @@ pub fn run_web_preview_server(
                 let p_dig = render_pipeline.pixels_fnv1a_digest(rgba)
                 let body = "{\"magic\":\"BSIMFB01\",\"width\":${hdr.width},\"height\":${hdr.height},\"write_seq\":${hdr.write_seq},\"render_state\":${hdr.render_state},\"input_lease\":\"${wp_lease_label(hdr.input_lease)}\",\"pixels_digest\":${p_dig}}"
                 wp_send_http_bytes(conn, "200 OK", "application/json", std.bytes.of_str(body))?
+            } else if str_starts(req_line, "GET /simrec/export") {
+                let (hdr, rgba) = fs_shm_read_active_frame(shm_path)?
+                let png = render_pipeline.png_encode_rgba(hdr.width, hdr.height, rgba)
+                let zbytes: Vec<u8> = Vec.new()
+                let zok = false
+                match move ctrl_opt {
+                    .Some(ctrl) => {
+                        match try { Option<Vec<u8>>.Some(mcp_adb.simrec_export_zip(ctrl.recorder, png)?) } catch { _ => Option<Vec<u8>>.None } {
+                            .Some(zb) => {
+                                zbytes = zb
+                                zok = true
+                            },
+                            .None => {},
+                        }
+                        ctrl_opt = Option.Some(ctrl)
+                    },
+                    .None => { ctrl_opt = Option.None },
+                }
+                if zok {
+                    wp_send_http_download(conn, "application/zip", "bloodsim-session.simrec", zbytes)?
+                } else {
+                    wp_send_http_bytes(conn, "400 Bad Request", "application/json", std.bytes.of_str("{\"status\":\"error\",\"error\":\"no active session to export\"}"))?
+                }
+            } else if str_starts(req_line, "POST /simrec/clear") {
+                match move ctrl_opt {
+                    .Some(ctrl) => {
+                        ctrl.recorder.events = Vec.new()
+                        ctrl_opt = Option.Some(ctrl)
+                    },
+                    .None => { ctrl_opt = Option.None },
+                }
+                let st_json = wp_build_state_json(mut ctrl_opt, shm_path)?
+                wp_send_http_bytes(conn, "200 OK", "application/json", std.bytes.of_str(st_json))?
+            } else if str_starts(req_line, "POST /simrec/replay") {
+                let body = wp_http_body(req)
+                let b64 = wp_json_str(body, "simrec_base64")
+                let raw = wp_base64_decode(b64)
+                let replayed: u64 = 0u64
+                let digest: u64 = 0u64
+                let ok_rep = false
+                if raw.len() > 0u64 {
+                    match move ctrl_opt {
+                        .Some(ctrl) => {
+                            let res_opt = try {
+                                let (n_rep, dig) = mcp_adb.controller_replay_simrec(mut ctrl, raw)?
+                                aosp_bridge.session_sync_display_list(mut ctrl.session, Option.None)
+                                publish_if_live(mut ctrl, shm_path, mut write_seq)?
+                                Option<(u64, u64)>.Some((n_rep, dig))
+                            } catch {
+                                _ => Option<(u64, u64)>.None,
+                            }
+                            match res_opt {
+                                .Some((n_rep, dig)) => {
+                                    replayed = n_rep
+                                    digest = dig
+                                    ok_rep = true
+                                },
+                                .None => {},
+                            }
+                            ctrl_opt = Option.Some(ctrl)
+                        },
+                        .None => { ctrl_opt = Option.None },
+                    }
+                }
+                if ok_rep {
+                    let st_json = wp_build_state_json(mut ctrl_opt, shm_path)?
+                    let out_json = "{\"status\":\"ok\",\"replayed\":${replayed},\"state_digest\":${digest},\"state\":${st_json}}"
+                    wp_send_http_bytes(conn, "200 OK", "application/json", std.bytes.of_str(out_json))?
+                } else {
+                    wp_send_http_bytes(conn, "400 Bad Request", "application/json", std.bytes.of_str("{\"status\":\"error\",\"error\":\"invalid .simrec archive or no active session\"}"))?
+                }
             } else if str_starts(req_line, "GET /frame.png") {
                 let (hdr, rgba) = fs_shm_read_active_frame(shm_path)?
                 let png = render_pipeline.png_encode_rgba(hdr.width, hdr.height, rgba)

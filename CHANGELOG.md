@@ -3,6 +3,14 @@
 All notable changes to `bloodsim` are documented in this file.
 
 ## [Unreleased]
+- **Phase 5 Quality & Drift Guardrails (`scripts/studio-e2e-verify.py`, `scripts/ui-trace-diff.py`, `.github/workflows/phase4-verify.yml`, `docs/PLAN.md`, `docs/TESTING-LIMITATIONS.md`)**:
+  - Added `scripts/studio-e2e-verify.py` for automated HTTP E2E verification of BloodSim Studio (`/`, `/state`, `/cmd`, `/simrec/export`, `/simrec/clear`, `/simrec/replay`, `/shutdown`).
+  - Added `scripts/ui-trace-diff.py` for differential `.simrec` UI trace replay (2-run deterministic BloodSim oracle + optional live `--emulator <serial>` replay via `adb` + `uiautomator dump` XML normalization).
+  - Wired both Phase 5 harnesses into all 3 OS jobs (`linux-x86_64`, `macos-arm64`, `windows-x86_64`) in `.github/workflows/phase4-verify.yml`, documented the Phase 5–8 (`v0.6.0-beta.1` → `v1.0.0`) roadmap in `docs/PLAN.md`, and updated `docs/TESTING-LIMITATIONS.md` to reflect green `macos-arm64` CI parity.
+- **BloodSim Studio Browser `.simrec` Flight Recorder, Export & Replay (`packages/gui-shell/web_preview.blood`, `packages/gui-shell/gui_tests.blood`)**:
+  - Added `GET /simrec/export` (downloads a complete `.simrec` ZIP bundle with `header.json`, `events.jsonl`, and active `keyframe.png`), `POST /simrec/clear`, and `POST /simrec/replay` (decodes base64 `.simrec` uploads via Pure-Blood `wp_base64_decode`, replays deterministically via `controller_replay_simrec`, syncs the display list, and publishes the updated live framebuffer).
+  - Exposed live `simrec_count` and `simrec_events` in `GET /state` and added a **Flight Recorder (`.simrec`)** card inside the Timeline Inspector tab plus a quick Export icon in the left action rail.
+  - Added unit test `bloodsim_studio_simrec_base64_export_replay_and_ui_controls` (58 workspace tests total).
 
 ## [0.5.0-alpha.1] - 2026-12-30 (Experimental)
 - **ARM64 macOS JNI Stubs (`packages/ffi-external/exec_mem.blood`)**: Implemented full ARM64 `FindClass`, `GetMethodID`, `NewStringUTF`, and `GetStringUTFChars` recording stubs so `ffi_external` and all 57/57 workspace tests pass natively on Apple Silicon (`macos-arm64`).

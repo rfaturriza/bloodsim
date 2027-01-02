@@ -1,6 +1,6 @@
 # `scripts/` — Spikes, Benchmarks & Conformance Harnesses
 
-This directory holds automation scripts for **Phase 0+** ([docs/PLAN.md](../docs/PLAN.md)):
+This directory holds automation scripts for **Phase 0–5+** ([docs/PLAN.md](../docs/PLAN.md)):
 
 | Script | Phase | Status | Purpose |
 | :--- | :--- | :--- | :--- |
@@ -18,5 +18,7 @@ This directory holds automation scripts for **Phase 0+** ([docs/PLAN.md](../docs
 | [`bench-vs-apksim.py`](bench-vs-apksim.py) | Phase 3+ | Ready | Verifies external `libSkiaSharp.so` (`skia-c` exact pixels), real API 36 `android.jar` `resources.arsc` + Ed25519 offline setup, real `libandroidx.graphics.path.so` load, and interleaved `compat --json` + headless launch benchmarks against `aglose/apksim` |
 | [`phase4-verify.py`](phase4-verify.py) | Phase 4+ | Ready | Verifies `win64-elf-probe` (MS64↔SysV trampolines, `%fs:` rewriter, synthetic ELF64 execution), `gles-probe --verify-pixels` (Mesa `llvmpipe` / fallback), `webview-probe`, live ADB `tcp:<port>` Dart VM Service relay (`getVM`, `reloadSources`), and `FlutterDemoApp.apk` / `WebViewDemoApp.apk` stacks with CoW rewind |
 | [`real-apk-e2e-verify.py`](real-apk-e2e-verify.py) | Phase 4+ | Ready | Compiles a real Android XML `Activity` APK on the fly (`aapt2` + `javac` + `d8`, ADR-0006 compliant) and verifies full `bloodsim test` + interactive MCP E2E |
+| [`studio-e2e-verify.py`](studio-e2e-verify.py) | Phase 5+ | Ready | Automated HTTP E2E smoke test for BloodSim Studio (`bloodsim serve`): verifies `/`, `/state`, `/cmd`, `/simrec/export`, `/simrec/clear`, `/simrec/replay`, and `/shutdown` |
+| [`ui-trace-diff.py`](ui-trace-diff.py) | Phase 5+ | Ready | Differential `.simrec` UI trace replay harness: verifies 2-run deterministic BloodSim parity and optionally replays the identical trace on a live Android Emulator (`--emulator <serial>` via `adb` + `uiautomator dump`) to detect behavioral drift |
 
 All benchmark runs must interleave baseline and candidate executions to eliminate machine-load bias.

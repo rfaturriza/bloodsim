@@ -197,3 +197,32 @@ test "bloodsim_studio_html_design_system_and_offline_contract" {
     assert aosp_bridge.str_index_of(html, "https://") < 0
     assert aosp_bridge.str_index_of(html, "http://") < 0
 }
+
+test "bloodsim_studio_simrec_base64_export_replay_and_ui_controls" {
+    let html = wp_html_page()
+    assert aosp_bridge.str_index_of(html, "/simrec/export") >= 0
+    assert aosp_bridge.str_index_of(html, "/simrec/replay") >= 0
+    assert aosp_bridge.str_index_of(html, "/simrec/clear") >= 0
+    assert aosp_bridge.str_index_of(html, "Flight Recorder (.simrec)") >= 0
+    assert aosp_bridge.str_index_of(html, "Export .simrec") >= 0
+    assert aosp_bridge.str_index_of(html, "Replay .simrec") >= 0
+
+    // Base64 encode/decode exact roundtrip on a real .simrec ZIP archive
+    let cfg = aosp_bridge.default_display_config()
+    let rec = mcp_adb.new_sim_recorder("deadbeef", "1.0", 42u64, cfg)
+    mcp_adb.recorder_push(mut rec, 1000000u64, "human", "tap", "{\"x\":180,\"y\":220}", 1u64, 12345u64)
+    mcp_adb.recorder_push(mut rec, 2000000u64, "human", "type_text", "{\"text\":\"Rizky\"}", 2u64, 67890u64)
+    let raw_zip = mcp_adb.simrec_export_zip(rec, [])?
+    let b64 = render_pipeline.base64_encode(raw_zip)
+    let decoded = wp_base64_decode(b64)
+    assert decoded.len() == raw_zip.len()
+    let i: u64 = 0u64
+    while i < raw_zip.len() {
+        assert decoded[i] == raw_zip[i]
+        i += 1u64
+    }
+    let (_hdr, evs) = mcp_adb.simrec_parse_zip(decoded)?
+    assert evs.len() == 2u64
+    assert evs[0].tool == "tap"
+    assert evs[1].tool == "type_text"
+}
