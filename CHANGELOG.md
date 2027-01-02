@@ -3,6 +3,11 @@
 All notable changes to `bloodsim` are documented in this file.
 
 ## [Unreleased]
+- **Phase 7 Production Reliability, Security, Fuzzing & Contract Freeze (`packages/cli/main.blood`, `docs/schemas/*`, `scripts/fuzz-corpus-verify.py`, `scripts/perf-gate.py`, `.github/workflows/phase4-verify.yml`)**:
+  - Added fail-closed `--timeout-ms` validation with structured JSON error diagnostics (`cli_timeout_ms_validation_fail_closed` test, **62 workspace tests total**).
+  - Frozen Draft 2020-12 `v1` JSON Schemas in `docs/schemas/` (`mcp-tools-v1.schema.json`, `simrec-v1.schema.json`, `cli-json-v1.schema.json`).
+  - Added `scripts/fuzz-corpus-verify.py` (8 dynamically generated malformed/adversarial ZIP, AXML, ARSC, DEX, HBC, ELF64, `.simrec`, and `--timeout-ms` cases — zero crashes/hangs, ADR-0006 compliant) and `scripts/perf-gate.py` (cold-boot + `<1 ms` CoW rewind regression gate + 200x parallel soak test), wired into all 3 OS CI jobs.
+  - Hardened `scripts/studio-e2e-verify.py` and `scripts/ui-trace-diff.py` for Windows temp-directory cleanup and POSIX path handling.
 
 ## [0.7.0-beta.2] - 2027-01-02 (Beta)
 - **Phase 6 Real-World App Hardening (`packages/aosp-bridge/phase6_nav.blood`, `packages/aosp-bridge/bridge.blood`, `packages/aosp-bridge/hbc_vm.blood`, `packages/aosp-bridge/bridge_tests.blood`)**:

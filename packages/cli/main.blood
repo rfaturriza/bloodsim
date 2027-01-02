@@ -153,6 +153,26 @@ fn run_bench_snapshot() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError, z
     0u8
 }
 
+fn validate_timeout_ms_arg(raw: str) -> (bool, u64) {
+    if raw.len() == 0u64 {
+        return (true, 0u64)
+    }
+    let val: u64 = 0u64
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return (false, 0u64)
+        }
+        val = val * 10u64 + (b - 48u8).to_u64()
+        i += 1u64
+    }
+    if val == 0u64 {
+        return (false, 0u64)
+    }
+    (true, val)
+}
+
 fn find_flag_value(flag: str) -> str needs { std.sys.Env } {
     let i: u64 = 0u64
     while i < 24u64 {
@@ -1725,6 +1745,12 @@ fn cmd_webview_probe() -> u8 needs { std.sys.Env, std.sys.Stdio, ffi_external.CA
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError, zip.Error, vm_core.ApkError, vm_core.DexError, vm_core.VmError, aosp_bridge.ArscError, aosp_bridge.SetupError, bsqlite.Error, mcp.Error, elf_abi.ElfLoadError, ffi_external.ExecMemError } {
     let cmd = std.sys.Env.arg(0u64) ?? "--version"
     let cache_dir = find_flag_value("--cache-dir")
+    let raw_timeout = find_flag_value("--timeout-ms")
+    let (to_ok, _timeout_ms) = validate_timeout_ms_arg(raw_timeout)
+    if !to_ok {
+        std.sys.Stdio.eprintln("{\"status\":\"error\",\"error\":\"invalid --timeout-ms: must be a positive integer\"}")
+        return 2u8
+    }
     if cmd == "--version" || cmd == "-v" {
         std.sys.Stdio.write_out("bloodsim 0.7.0-beta.2 (blood 0.0.26, beta, ModeA/B Zero-JVM, API 36, 5-Stack+Phase6Nav+StudioUI+Simrec+HBCv96+FlutterAOT+WebView+MCP+ADB)\n")?
         0u8
@@ -2074,3 +2100,17 @@ test "cli Tier-2 live native emission matches Tier-0 interpreter on host CPU" {
     }
 }
 
+
+
+test "cli_timeout_ms_validation_fail_closed" {
+    let (ok_empty, v_empty) = validate_timeout_ms_arg("")
+    assert ok_empty && v_empty == 0u64
+    let (ok_pos, v_pos) = validate_timeout_ms_arg("15000")
+    assert ok_pos && v_pos == 15000u64
+    let (ok_zero, _) = validate_timeout_ms_arg("0")
+    assert !ok_zero
+    let (ok_bad, _) = validate_timeout_ms_arg("abc")
+    assert !ok_bad
+    let (ok_neg, _) = validate_timeout_ms_arg("-5")
+    assert !ok_neg
+}

@@ -1,0 +1,37 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/rfaturriza/bloodsim/docs/schemas/simrec-v1.schema.json",
+  "title": "BloodSim .simrec Archive Contract (v1)",
+  "type": "object",
+  "required": ["header", "events"],
+  "properties": {
+    "header": {
+      "type": "object",
+      "required": ["format", "apk_sha256", "manifest_version", "seed", "event_count"],
+      "properties": {
+        "format": { "const": "simrec-v1" },
+        "apk_sha256": { "type": "string" },
+        "manifest_version": { "type": "string" },
+        "seed": { "type": "integer", "minimum": 0 },
+        "event_count": { "type": "integer", "minimum": 0 }
+      },
+      "additionalProperties": true
+    },
+    "events": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["uptime_ns", "actor", "tool", "args", "ui_revision", "state_digest"],
+        "properties": {
+          "uptime_ns": { "type": "integer", "minimum": 0 },
+          "actor": { "type": "string", "enum": ["agent", "human", "system"] },
+          "tool": { "type": "string", "minLength": 1 },
+          "args": { "type": "object" },
+          "ui_revision": { "type": "integer", "minimum": 0 },
+          "state_digest": { "type": "integer" }
+        },
+        "additionalProperties": true
+      }
+    }
+  }
+}
