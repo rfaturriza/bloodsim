@@ -173,6 +173,15 @@ fn validate_timeout_ms_arg(raw: str) -> (bool, u64) {
     (true, val)
 }
 
+fn apk_arg_or_demo() -> str needs { std.sys.Env } {
+    let a = std.sys.Env.arg(1u64) ?? "--demo"
+    if a.len() == 0u64 || a.starts_with("-") {
+        "--demo"
+    } else {
+        a
+    }
+}
+
 fn find_flag_value(flag: str) -> str needs { std.sys.Env } {
     let i: u64 = 0u64
     while i < 24u64 {
@@ -1823,7 +1832,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random
             }
         }
     } else if cmd == "test" {
-        let path = std.sys.Env.arg(1u64) ?? "--demo"
+        let path = apk_arg_or_demo()
         provide { std.tasks.PoolTasks } {
             provide { std.Unsafe } {
                 provide { ffi_external.PosixExec } {
@@ -1838,7 +1847,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random
             }
         }
     } else if cmd == "adb" {
-        let path = std.sys.Env.arg(1u64) ?? "--demo"
+        let path = apk_arg_or_demo()
         let port = parse_u16_str(find_flag_value("--port"), 5037u16)
         let max_conns = parse_u64_str(find_flag_value("--max-conns"), 0u64)
         let tapk_path = find_flag_value("--test-apk")
@@ -1865,7 +1874,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random
         }
         mcp_adb.run_adb_server(mut ctrl, port, tapk_opt, max_conns)?
     } else if cmd == "serve" {
-        let path = std.sys.Env.arg(1u64) ?? "--demo"
+        let path = apk_arg_or_demo()
         let http_port = parse_u16_str(find_flag_value("--port"), 8088u16)
         let prod_port = parse_u16_str(find_flag_value("--producer-port"), 0u16)
         let max_req = parse_u64_str(find_flag_value("--max-requests"), 0u64)
@@ -1992,7 +2001,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random
             cmd_run_apk(path, cls_name, m_name, proto)?
         }
     } else if cmd == "serve-live" {
-        let path = std.sys.Env.arg(1u64) ?? "--demo"
+        let path = apk_arg_or_demo()
         let port = parse_u16_str(find_flag_value("--port"), 19881u16)
         let shm = find_flag_value("--shm")
         if shm.len() == 0u64 { shm = "/tmp/bloodsim_live.shm" }

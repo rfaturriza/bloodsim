@@ -71,7 +71,7 @@ This document states clearly **what `bloodsim` tests today, where each test runs
 
 `bloodsim` will remain in **`0.9.x-rc`** until all of the following real limitations are closed and verified:
 1. ~~**100% Green 3-OS CI (`phase4-verify.yml`)**~~ — **Cleared** (`linux-x86_64`, `macos-arm64`, and `windows-x86_64` all green).
-2. **Multi-Screen & Complex Real-APK Validation** — **In Progress (CI-Wired)**: Automated on-the-fly real APKs now verify 3-screen `CatalogActivity -> DetailActivity -> CheckoutActivity` (`Intent` extras + cross-screen CoW rewind + double `finish()`), `ConstraintLayout` + `CardView` + `RecyclerView` (`scrollToPosition`), Jetpack Compose `Column`/`Row`/`Card`/`LazyColumn`/`NavController`, plus real open-source Flutter 3.27+ (`Piwigo`) and React Native Hermes (`revtel/react-native-nfc-rewriter`) APK smoke checks (`scripts/oss-apk-smoke.py`); awaiting final CI green confirmation.
+2. ~~**Multi-Screen & Complex Real-APK Validation**~~ — **Cleared**: 3/3 OS CI (`linux-x86_64`, `macos-arm64`, `windows-x86_64`) and local Apple Silicon verification pass on-the-fly real APKs covering 3-screen `CatalogActivity -> DetailActivity -> CheckoutActivity` (`Intent` extras + cross-screen CoW rewind + double `finish()`), `ConstraintLayout` + `CardView` + `RecyclerView` (`scrollToPosition`), Jetpack Compose `Column`/`Row`/`Card`/`LazyColumn`/`NavController`, plus real open-source Flutter 3.27+ (`Piwigo`) and React Native Hermes (`revtel/react-native-nfc-rewriter`) APK smoke checks (`scripts/oss-apk-smoke.py`).
 3. **Live Package Manager Verification**: Publish `rfaturriza/homebrew-tap` and `scoop-bucket` with real release SHA-256 checksums and smoke-test clean installs on fresh macOS, Linux, and Windows hosts.
 
 ---
