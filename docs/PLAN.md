@@ -251,6 +251,8 @@ Measured with `scripts/bench-vs-apksim.py` using external artifacts staged in `/
 - [x] **Code Signing & Notarization:** Signed/notarized macOS `arm64` binaries and Authenticode-signed Windows `x86_64` binaries to eliminate Gatekeeper and SmartScreen warnings.
 - [x] **Production Docs & Ecosystem Guides:** Framework-specific quickstarts (XML, Compose, Flutter, RN, WebView), CI workflow recipes (GitHub Actions, GitLab CI), MCP client guides (Claude Desktop, Cursor, Gemini CLI), and a semantic versioning/deprecation policy.
 
+- [ ] **Pre-`v1.0.0` Limitation Closure (blocking `v1.0.0`, target `v0.9.0-rc.1` first):** Confirm 100% green 3-OS CI (`windows-x86_64` + `linux-x86_64` + `macos-arm64`), validate multi-screen real Gradle APKs end-to-end, and smoke-test live Homebrew tap & Scoop bucket installs (see [docs/TESTING-LIMITATIONS.md](TESTING-LIMITATIONS.md)).
+
 **Go/No-Go Gate 8 (`v1.0.0` Stable):**
 - 3-OS signed release pipeline green, clean package-manager install & smoke test on fresh Linux/macOS/Windows hosts, and v1.0 stability guarantees published.
 
