@@ -162,3 +162,51 @@ test "parallel test runner fails closed on real APK with zero UI nodes" {
         _ => assert false,
     }
 }
+
+
+test "phase1_cdp_websocket_framing_and_json_rpc" {
+    assert cdp_extract_ws_path_from_url("ws://127.0.0.1:9222/devtools/page/A1B2") == "/devtools/page/A1B2"
+    assert cdp_extract_ws_path_from_url("ws://127.0.0.1:9222/devtools/browser/lp-1") == "/devtools/browser/lp-1"
+    let rpc = cdp_build_rpc(1u32, "Runtime.evaluate", "{\"expression\":\"1+1\",\"returnByValue\":true}")
+    assert rpc.contains("\"id\":1") && rpc.contains("\"method\":\"Runtime.evaluate\"")
+
+    // Masked RFC 6455 client frame roundtrips cleanly through decoder
+    let masked = cdp_ws_encode_masked_text_frame(rpc, 0x12345678u32)
+    assert masked[0] == 0x81u8
+    assert (masked[1] & 0x80u8) == 0x80u8
+    match cdp_ws_decode_server_frame(masked) {
+        .Some((op, txt, consumed)) => {
+            assert op == 1u8
+            assert txt == rpc
+            assert consumed == masked.len()
+        },
+        .None => assert false,
+    }
+
+    // Medium-length (>= 126 bytes) unmasked server frame decodes cleanly
+    let long_val = "{\"id\":2,\"result\":{\"result\":{\"type\":\"string\",\"value\":\"BloodSim CDP Headless SPA Ready — 0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ\"}}}"
+    let lb = std.bytes.of_str(long_val)
+    let srv_frame: Vec<u8> = Vec.new()
+    srv_frame.push(0x81u8)
+    srv_frame.push(126u8)
+    srv_frame.push(((lb.len() >> 8u64) & 0xFFu64).to_u8())
+    srv_frame.push((lb.len() & 0xFFu64).to_u8())
+    let li: u64 = 0u64
+    while li < lb.len() {
+        srv_frame.push(lb[li])
+        li += 1u64
+    }
+    match cdp_ws_decode_server_frame(srv_frame) {
+        .Some((op2, txt2, consumed2)) => {
+            assert op2 == 1u8
+            assert consumed2 == srv_frame.len()
+            assert cdp_extract_json_str(txt2, "value").starts_with("BloodSim CDP Headless SPA Ready")
+        },
+        .None => assert false,
+    }
+
+    // Verify URL edge cases & JSON escaping deterministically (zero OS socket dependency)
+    assert cdp_extract_ws_path_from_url("/devtools/page/direct") == "/devtools/page/direct"
+    assert cdp_extract_ws_path_from_url("http://invalid") == ""
+    assert cdp_json_escape("a\"b\\c") == "a\\\"b\\\\c"
+}

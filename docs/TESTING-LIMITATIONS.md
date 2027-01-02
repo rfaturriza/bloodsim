@@ -39,7 +39,7 @@ This document states clearly **what `bloodsim` tests today, where each test runs
 - **Limitations:**
   - Real-APK boot is validated specifically against **Flutter 3.24.5 release `x86_64`**; Flutter 3.27+ wire decoding and `MethodChannel` mocks are unit-tested on synthetic wire packets and not yet validated on a live Flutter 3.27+ APK.
   - Software rasterization only — no hardware Vulkan/Impeller GPU acceleration.
-  - `PlatformViews`, camera/video/audio plugins, and real Android system-service plugins are not implemented.
+  - Camera/video/audio plugins and real Android system-service plugins are not implemented (`flutter/platform_views` `create`/`resize`/`touch`/`dispose` routed into `ExternalLayer` compositing with `<1 ms` CoW rewind is unit-tested in `bridge_tests.blood`).
   - Requires host font root auto-provisioning (`/tmp/bloodsim_android_root/etc/fonts.xml` + `Roboto-Regular.ttf`) for `SkFontMgr_Android`.
 
 ### React Native (0.74.5 Debug & Release HBC v96)
@@ -51,7 +51,7 @@ This document states clearly **what `bloodsim` tests today, where each test runs
 ### Android WebView & Non-Headless Human Takeover
 - **Verified:** `assets/*.html` (`file:///android_asset/...`), `loadData`/`loadDataWithBaseURL`, `WebSettings`, `WebViewClient`, `WebChromeClient`, `CookieManager`, real DEX `@JavascriptInterface` execution, and live non-headless Human Takeover in `bloodsim serve` (`GET /webview` iframe + synchronous `window.<obj>` `Proxy` → `POST /webview/bridge` + `POST /webview/sync`).
 - **Limitations:**
-  - **Headless mode (`bloodsim test`, `bloodsim run --mcp`) is NOT a full Chromium/V8 engine.** It uses a Pure-Blood HTML/DOM parser and `onclick` evaluator wired to DEX `@JavascriptInterface`. Complex client-side SPAs (bundled React/Vue/Angular apps loaded inside a WebView) require non-headless `bloodsim serve` (which uses the user's real browser engine) rather than headless DOM evaluation.
+  - **Headless mode (`bloodsim test`, `bloodsim run --mcp`) defaults to `blood-dom-headless` (not an embedded Chromium/V8 engine).** For complex client-side SPAs in headless mode, `packages/mcp-adb/webview_cdp.blood` provides a Pure-Blood RFC 6455 WebSocket + Chrome DevTools Protocol (CDP) client (`bloodsim cdp-probe`) that connects to a host Chrome/Chromium `--headless=new` or `lightpanda-io/browser` sidecar, or use non-headless `bloodsim serve`.
   - In `bloodsim serve`, remote HTTPS URLs that send `X-Frame-Options: DENY` or restrictive `Content-Security-Policy: frame-ancestors` cannot render inside the embedded takeover `<iframe>` and require opening in a standalone browser tab.
 
 ---

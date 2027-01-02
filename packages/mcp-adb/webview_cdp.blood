@@ -1,0 +1,482 @@
+// Pure-Blood Headless WebView Chrome DevTools Protocol (CDP) Client (`packages/mcp-adb`).
+// Connects over localhost TCP + RFC 6455 WebSocket to host Chrome/Chromium/Edge
+// (`--headless=new --remote-debugging-port=9222`) or `lightpanda-io/browser` sidecars.
+// Zero C/C++ dependencies, zero `std.Unsafe` (ADR-0005); falls back cleanly to
+// `blood-dom-headless` when no CDP endpoint is listening.
+namespace mcp_adb
+
+pub struct CdpEndpointInfo {
+    pub available: bool,
+    pub host: str,
+    pub port: u16,
+    pub ws_path: str,
+    pub browser_version: str,
+    pub error: str,
+}
+
+pub struct CdpEvalResult {
+    pub ok: bool,
+    pub value: str,
+    pub raw_json: str,
+    pub error: str,
+}
+
+fn cdp_find_sub(hay: str, needle: str) -> Option<u64> {
+    if needle.len() == 0u64 { return Option.Some(0u64) }
+    if needle.len() > hay.len() { return Option.None }
+    let limit = hay.len() - needle.len()
+    let i: u64 = 0u64
+    while i <= limit {
+        let j: u64 = 0u64
+        let matched = true
+        while j < needle.len() {
+            if hay.byte(i + j) != needle.byte(j) {
+                matched = false
+                break
+            }
+            j += 1u64
+        }
+        if matched { return Option.Some(i) }
+        i += 1u64
+    }
+    Option.None
+}
+
+fn cdp_bytes_to_str(b: Vec<u8>) -> str {
+    try { std.text.from_utf8(b)? } catch { _ => "" }
+}
+
+pub fn cdp_json_escape(s: str) -> str {
+    let out = "".clone()
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 34u8 {
+            out.push("\\\"")
+        } else if b == 92u8 {
+            out.push("\\\\")
+        } else if b == 10u8 {
+            out.push("\\n")
+        } else if b == 13u8 {
+            out.push("\\r")
+        } else if b == 9u8 {
+            out.push("\\t")
+        } else {
+            out.push(s[i..i + 1u64])
+        }
+        i += 1u64
+    }
+    out
+}
+
+pub fn cdp_extract_json_str(json: str, key: str) -> str {
+    let needle = "\"${key}\""
+    match cdp_find_sub(json, needle) {
+        .Some(pos) => {
+            let i = pos + needle.len()
+            while i < json.len() && (json.byte(i) == 32u8 || json.byte(i) == 9u8 || json.byte(i) == 58u8 || json.byte(i) == 10u8 || json.byte(i) == 13u8) {
+                i += 1u64
+            }
+            if i >= json.len() || json.byte(i) != 34u8 {
+                return ""
+            }
+            i += 1u64
+            let out = "".clone()
+            while i < json.len() {
+                let b = json.byte(i)
+                if b == 92u8 && i + 1u64 < json.len() {
+                    let nb = json.byte(i + 1u64)
+                    if nb == 110u8 {
+                        out.push("\n")
+                    } else if nb == 114u8 {
+                        out.push("\r")
+                    } else if nb == 116u8 {
+                        out.push("\t")
+                    } else {
+                        out.push(json[i + 1u64..i + 2u64])
+                    }
+                    i += 2u64
+                } else if b == 34u8 {
+                    return out
+                } else {
+                    out.push(json[i..i + 1u64])
+                    i += 1u64
+                }
+            }
+            out
+        },
+        .None => "",
+    }
+}
+
+pub fn cdp_extract_ws_path_from_url(ws_url: str) -> str {
+    // e.g. "ws://127.0.0.1:9222/devtools/page/ABC123" -> "/devtools/page/ABC123"
+    let start: u64 = if ws_url.starts_with("ws://") {
+        5u64
+    } else if ws_url.starts_with("wss://") {
+        6u64
+    } else if ws_url.starts_with("/") {
+        return ws_url.clone()
+    } else {
+        return ""
+    }
+    let i = start
+    while i < ws_url.len() {
+        if ws_url.byte(i) == 47u8 { // '/'
+            return ws_url[i..ws_url.len()].clone()
+        }
+        i += 1u64
+    }
+    "/"
+}
+
+pub fn cdp_build_rpc(req_id: u32, method: str, params_json: str) -> str {
+    let p = if params_json.len() > 0u64 { params_json } else { "{}" }
+    "{\"id\":${req_id},\"method\":\"${cdp_json_escape(method)}\",\"params\":${p}}"
+}
+
+// RFC 6455 §5.3 client-to-server masked text frame (FIN=1, opcode=0x1, MASK=1).
+pub fn cdp_ws_encode_masked_text_frame(payload: str, mask_seed: u32) -> Vec<u8> {
+    let pbytes = std.bytes.of_str(payload)
+    let plen = pbytes.len()
+    let frame: Vec<u8> = Vec.with_capacity(plen + 14u64)
+    frame.push(0x81u8)
+    if plen < 126u64 {
+        frame.push((0x80u64 | plen).to_u8())
+    } else if plen < 65536u64 {
+        frame.push(0xFEu8)
+        frame.push(((plen >> 8u64) & 0xFFu64).to_u8())
+        frame.push((plen & 0xFFu64).to_u8())
+    } else {
+        frame.push(0xFFu8)
+        frame.push(0u8)
+        frame.push(0u8)
+        frame.push(0u8)
+        frame.push(0u8)
+        frame.push(((plen >> 24u64) & 0xFFu64).to_u8())
+        frame.push(((plen >> 16u64) & 0xFFu64).to_u8())
+        frame.push(((plen >> 8u64) & 0xFFu64).to_u8())
+        frame.push((plen & 0xFFu64).to_u8())
+    }
+    let m0 = (mask_seed & 0xFFu32).to_u8()
+    let m1 = ((mask_seed >> 8u32) & 0xFFu32).to_u8()
+    let m2 = ((mask_seed >> 16u32) & 0xFFu32).to_u8()
+    let m3 = ((mask_seed >> 24u32) & 0xFFu32).to_u8()
+    frame.push(m0)
+    frame.push(m1)
+    frame.push(m2)
+    frame.push(m3)
+    let i: u64 = 0u64
+    while i < plen {
+        let mk = match i % 4u64 {
+            0u64 => m0,
+            1u64 => m1,
+            2u64 => m2,
+            _ => m3,
+        }
+        frame.push(pbytes[i] ^ mk)
+        i += 1u64
+    }
+    frame
+}
+
+// Decode a server-to-client WebSocket frame (returns opcode, text payload, total consumed bytes).
+pub fn cdp_ws_decode_server_frame(data: [u8]) -> Option<(u8, str, u64)> {
+    if data.len() < 2u64 {
+        return Option.None
+    }
+    let opcode = data[0] & 0x0Fu8
+    let masked = (data[1] & 0x80u8) != 0u8
+    let len_code = (data[1] & 0x7Fu8).to_u64()
+    let off: u64 = 2u64
+    let plen: u64 = if len_code < 126u64 {
+        len_code
+    } else if len_code == 126u64 {
+        if data.len() < 4u64 { return Option.None }
+        off = 4u64
+        (data[2].to_u64() << 8u64) | data[3].to_u64()
+    } else {
+        if data.len() < 10u64 { return Option.None }
+        off = 10u64
+        (data[6].to_u64() << 24u64) | (data[7].to_u64() << 16u64) | (data[8].to_u64() << 8u64) | data[9].to_u64()
+    }
+    if masked {
+        if data.len() < off + 4u64 + plen {
+            return Option.None
+        }
+        let m0 = data[off]
+        let m1 = data[off + 1u64]
+        let m2 = data[off + 2u64]
+        let m3 = data[off + 3u64]
+        let pstart = off + 4u64
+        let out: Vec<u8> = Vec.with_capacity(plen)
+        let i: u64 = 0u64
+        while i < plen {
+            let mk = match i % 4u64 {
+                0u64 => m0,
+                1u64 => m1,
+                2u64 => m2,
+                _ => m3,
+            }
+            out.push(data[pstart + i] ^ mk)
+            i += 1u64
+        }
+        let text = cdp_bytes_to_str(out)
+        return Option.Some((opcode, text, pstart + plen))
+    }
+    if data.len() < off + plen {
+        return Option.None
+    }
+    let out: Vec<u8> = Vec.with_capacity(plen)
+    let i: u64 = 0u64
+    while i < plen {
+        out.push(data[off + i])
+        i += 1u64
+    }
+    let text = cdp_bytes_to_str(out)
+    Option.Some((opcode, text, off + plen))
+}
+
+fn cdp_http_body(raw: str) -> str {
+    match cdp_find_sub(raw, "\r\n\r\n") {
+        .Some(pos) => raw[pos + 4u64..raw.len()].clone(),
+        .None => raw.clone(),
+    }
+}
+
+pub fn cdp_http_get(host: str, port: u16, path: str) -> Option<str> needs { std.sys.Net } {
+    let addr = "${host}:${port}"
+    let fd = try {
+        std.sys.Net.connect(std.sys.SocketAddr.parse(addr)?, .None)?
+    } catch {
+        _ => return Option.None,
+    }
+    defer { std.sys.Net.close_quiet(move fd) }
+    let req = "GET ${path} HTTP/1.1\r\nHost: ${host}:${port}\r\nConnection: close\r\n\r\n"
+    let sent = try {
+        let _ = std.sys.Net.send(fd, std.bytes.of_str(req))?
+        true
+    } catch {
+        _ => false,
+    }
+    if !sent {
+        return Option.None
+    }
+    let raw: Vec<u8> = Vec.new()
+    let loops: u32 = 0u32
+    while loops < 16u32 {
+        let chunk = std.bytes.Bytes.new()
+        let n = try {
+            std.sys.Net.recv_upto(fd, mut chunk, 32768u64)?
+        } catch {
+            _ => 0u64,
+        }
+        if n == 0u64 { break }
+        let cv = chunk.into_vec()
+        let ci: u64 = 0u64
+        while ci < n && ci < cv.len() {
+            raw.push(cv[ci])
+            ci += 1u64
+        }
+        if raw.len() >= 262144u64 { break }
+        loops += 1u32
+    }
+    if raw.len() == 0u64 {
+        return Option.None
+    }
+    Option.Some(cdp_http_body(cdp_bytes_to_str(raw)))
+}
+
+pub fn cdp_probe(host: str, port: u16) -> CdpEndpointInfo needs { std.sys.Net } {
+    let ver_str = ""
+    let ws_path = ""
+    match cdp_http_get(host, port, "/json/version") {
+        .Some(vbody) => {
+            ver_str = cdp_extract_json_str(vbody, "Browser")
+            let vws = cdp_extract_json_str(vbody, "webSocketDebuggerUrl")
+            if vws.len() > 0u64 {
+                ws_path = cdp_extract_ws_path_from_url(vws).clone()
+            }
+        },
+        .None => {},
+    }
+    match cdp_http_get(host, port, "/json/list") {
+        .Some(lbody) => {
+            let pws = cdp_extract_json_str(lbody, "webSocketDebuggerUrl")
+            if pws.len() > 0u64 {
+                ws_path = cdp_extract_ws_path_from_url(pws).clone()
+            }
+        },
+        .None => {},
+    }
+    if ws_path.len() > 0u64 {
+        return CdpEndpointInfo {
+            available: true,
+            host: host.clone(),
+            port: port,
+            ws_path: ws_path,
+            browser_version: if ver_str.len() > 0u64 { ver_str } else { "cdp-compatible" },
+            error: "",
+        }
+    }
+    CdpEndpointInfo {
+        available: false,
+        host: host.clone(),
+        port: port,
+        ws_path: "",
+        browser_version: "",
+        error: "No CDP endpoint listening at http://${host}:${port} (start Chrome/Chromium with --headless=new --remote-debugging-port=${port} or lightpanda)",
+    }
+}
+
+pub fn cdp_ws_call(
+    host: str,
+    port: u16,
+    ws_path: str,
+    method: str,
+    params_json: str,
+    req_id: u32,
+) -> CdpEvalResult needs { std.sys.Net } {
+    let addr = "${host}:${port}"
+    let fd = try {
+        std.sys.Net.connect(std.sys.SocketAddr.parse(addr)?, .None)?
+    } catch {
+        _ => return CdpEvalResult { ok: false, value: "", raw_json: "", error: "TCP connect failed to ${addr}" },
+    }
+    defer { std.sys.Net.close_quiet(move fd) }
+
+    let hs = "GET ${ws_path} HTTP/1.1\r\nHost: ${host}:${port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: Ymxvb2RzaW1jZHBjbGllbnQ=\r\nSec-WebSocket-Version: 13\r\n\r\n"
+    let hs_ok = try {
+        let _ = std.sys.Net.send(fd, std.bytes.of_str(hs))?
+        true
+    } catch {
+        _ => false,
+    }
+    if !hs_ok {
+        return CdpEvalResult { ok: false, value: "", raw_json: "", error: "WebSocket handshake send failed" }
+    }
+    let hbuf = std.bytes.Bytes.new()
+    let hn = try {
+        std.sys.Net.recv_upto(fd, mut hbuf, 8192u64)?
+    } catch {
+        _ => 0u64,
+    }
+    if hn == 0u64 {
+        return CdpEvalResult { ok: false, value: "", raw_json: "", error: "Empty WebSocket handshake response" }
+    }
+    let hstr = cdp_bytes_to_str(hbuf.into_vec())
+    if !hstr.contains(" 101 ") {
+        return CdpEvalResult { ok: false, value: "", raw_json: hstr, error: "WebSocket upgrade rejected" }
+    }
+
+    let rpc = cdp_build_rpc(req_id, method, params_json)
+    let frame = cdp_ws_encode_masked_text_frame(rpc, 0x4253494Du32 ^ req_id)
+    let send_ok = try {
+        let _ = std.sys.Net.send(fd, std.bytes.Bytes.from_vec(move frame))?
+        true
+    } catch {
+        _ => false,
+    }
+    if !send_ok {
+        return CdpEvalResult { ok: false, value: "", raw_json: "", error: "CDP frame send failed" }
+    }
+
+    let acc: Vec<u8> = Vec.new()
+    let id_needle = "\"id\":${req_id}"
+    let reads: u32 = 0u32
+    while reads < 32u32 {
+        let chunk = std.bytes.Bytes.new()
+        let rn = try {
+            std.sys.Net.recv_upto(fd, mut chunk, 65536u64)?
+        } catch {
+            _ => 0u64,
+        }
+        if rn == 0u64 { break }
+        let cv = chunk.into_vec()
+        let ci: u64 = 0u64
+        while ci < rn && ci < cv.len() {
+            acc.push(cv[ci])
+            ci += 1u64
+        }
+        // Drain complete frames from accumulator
+        let offset: u64 = 0u64
+        while offset < acc.len() {
+            let sub: Vec<u8> = Vec.with_capacity(acc.len() - offset)
+            let si = offset
+            while si < acc.len() {
+                sub.push(acc[si])
+                si += 1u64
+            }
+            match cdp_ws_decode_server_frame(sub) {
+                .Some((op, payload, consumed)) => {
+                    offset += consumed
+                    if op == 1u8 && payload.contains(id_needle) {
+                        let val = cdp_extract_json_str(payload, "value")
+                        let data_val = if val.len() > 0u64 { val } else { cdp_extract_json_str(payload, "data") }
+                        return CdpEvalResult {
+                            ok: !payload.contains("\"error\":"),
+                            value: data_val,
+                            raw_json: payload,
+                            error: if payload.contains("\"error\":") { cdp_extract_json_str(payload, "message") } else { "" },
+                        }
+                    }
+                },
+                .None => break,
+            }
+        }
+        if offset > 0u64 {
+            let rem: Vec<u8> = Vec.new()
+            let ri = offset
+            while ri < acc.len() {
+                rem.push(acc[ri])
+                ri += 1u64
+            }
+            acc = rem
+        }
+        reads += 1u32
+    }
+    CdpEvalResult { ok: false, value: "", raw_json: "", error: "Timed out waiting for CDP response id=${req_id}" }
+}
+
+pub fn cdp_navigate(host: str, port: u16, ws_path: str, url: str) -> CdpEvalResult needs { std.sys.Net } {
+    cdp_ws_call(host, port, ws_path, "Page.navigate", "{\"url\":\"${cdp_json_escape(url)}\"}", 1u32)
+}
+
+pub fn cdp_eval_js(host: str, port: u16, ws_path: str, expr: str) -> CdpEvalResult needs { std.sys.Net } {
+    cdp_ws_call(host, port, ws_path, "Runtime.evaluate", "{\"expression\":\"${cdp_json_escape(expr)}\",\"returnByValue\":true}", 2u32)
+}
+
+pub fn cdp_capture_screenshot_b64(host: str, port: u16, ws_path: str) -> CdpEvalResult needs { std.sys.Net } {
+    cdp_ws_call(host, port, ws_path, "Page.captureScreenshot", "{\"format\":\"png\"}", 3u32)
+}
+
+pub fn cdp_dispatch_click(host: str, port: u16, ws_path: str, x: i32, y: i32) -> CdpEvalResult needs { std.sys.Net } {
+    let _ = cdp_ws_call(host, port, ws_path, "Input.dispatchMouseEvent", "{\"type\":\"mousePressed\",\"x\":${x},\"y\":${y},\"button\":\"left\",\"clickCount\":1}", 4u32)
+    cdp_ws_call(host, port, ws_path, "Input.dispatchMouseEvent", "{\"type\":\"mouseReleased\",\"x\":${x},\"y\":${y},\"button\":\"left\",\"clickCount\":1}", 5u32)
+}
+
+pub fn cdp_sync_webview_session(mut s: aosp_bridge.SimSession, host: str, port: u16) -> bool needs { std.sys.Net } {
+    let ep = cdp_probe(host, port)
+    if !ep.available {
+        return false
+    }
+    let target_url = if s.webview.current_url.len() > 0u64 && s.webview.current_url != "about:blank" {
+        s.webview.current_url.clone()
+    } else if s.webview.html.len() > 0u64 {
+        "data:text/html;charset=utf-8,${s.webview.html}"
+    } else {
+        "about:blank"
+    }
+    let nav = cdp_navigate(host, port, ep.ws_path, target_url)
+    if !nav.ok {
+        return false
+    }
+    let title_res = cdp_eval_js(host, port, ep.ws_path, "document.title")
+    if title_res.ok && title_res.value.len() > 0u64 {
+        s.webview.title = title_res.value
+    }
+    s.webview.backend = "cdp-headless"
+    s.webview.active = true
+    s.webview.revision += 1u64
+    true
+}

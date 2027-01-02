@@ -937,3 +937,61 @@ test "phase6_hbc_vm_string_and_equality_builtins" {
     assert hbc_val_to_i64(HbcVal.Bool(true)) == 1i64
     assert hbc_val_to_i64(HbcVal.Int(99i64)) == 99i64
 }
+
+
+test "phase1_flutter_platform_views_lifecycle_and_cow_rewind" {
+    provide { std.sys.MemFs() } {
+        let s = open_session("com.bloodsim.flutterpv", 1700000000000000000u64)?
+        defer { close_session(move s) }
+
+        let (ok_c, r_c) = session_invoke_method_channel(
+            mut s,
+            "flutter/platform_views",
+            "create",
+            "{\"id\":7,\"viewType\":\"com.example/map_view\",\"x\":10,\"y\":80,\"width\":200,\"height\":120}",
+        )
+        assert ok_c && r_c.contains("\"view_id\":7") && r_c.contains("\"layer_id\":9007")
+        assert s.phase6.platform_views.len() == 1u64
+        assert s.render.external_layers.len() == 1u64
+        assert s.render.external_layers[0].layer_id == 9007u32
+        assert s.render.external_layers[0].source == "platform_view"
+        assert s.views.len() == 1u64 && s.views[0].test_tag == "pv_7"
+
+        let (ok_r, r_r) = session_invoke_method_channel(
+            mut s,
+            "flutter/platform_views",
+            "resize",
+            "{\"id\":7,\"width\":240,\"height\":160}",
+        )
+        assert ok_r && r_r.contains("\"width\":240")
+        assert s.views[0].right == 250 && s.views[0].bottom == 240
+        assert s.render.external_layers[0].width == 240u32
+
+        let (ok_t, r_t) = session_invoke_method_channel(
+            mut s,
+            "flutter/platform_views",
+            "touch",
+            "{\"id\":7,\"x\":55,\"y\":110}",
+        )
+        assert ok_t && r_t.contains("\"touch_count\":1")
+        assert s.phase6.platform_views[0].touch_count == 1u32
+
+        let cp = session_checkpoint_create(mut s, "pv_active")?
+        let (ok_d, r_d) = session_invoke_method_channel(
+            mut s,
+            "flutter/platform_views",
+            "dispose",
+            "{\"id\":7}",
+        )
+        assert ok_d && r_d.contains("\"disposed\":7")
+        assert s.phase6.platform_views.len() == 0u64
+        assert s.render.external_layers.len() == 0u64
+        assert s.views.len() == 0u64
+
+        session_checkpoint_rewind(mut s, cp)?
+        assert s.phase6.platform_views.len() == 1u64
+        assert s.phase6.platform_views[0].touch_count == 1u32
+        assert s.render.external_layers.len() == 1u64
+        assert s.views.len() == 1u64 && s.views[0].test_tag == "pv_7"
+    }
+}

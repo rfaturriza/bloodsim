@@ -57,6 +57,22 @@ pub struct LiveDataEntry {
     pub observers: Vec<u32>,
 }
 
+pub struct PlatformViewRecord {
+    pub view_id: i32,
+    pub view_type: str,
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub z_order: i32,
+    pub layer_id: u32,
+    pub node_id: u32,
+    pub params_json: str,
+    pub touch_count: u32,
+    pub last_touch_x: i32,
+    pub last_touch_y: i32,
+}
+
 pub struct Phase6State {
     pub intents: Vec<IntentRecord>,
     pub next_intent_ref: u32,
@@ -72,6 +88,7 @@ pub struct Phase6State {
     pub flutter_method_calls: Vec<MethodChannelCall>,
     pub viewmodels: Vec<(str, u32)>,
     pub livedata: Vec<LiveDataEntry>,
+    pub platform_views: Vec<PlatformViewRecord>,
 }
 
 pub fn new_phase6_state() -> Phase6State {
@@ -90,6 +107,7 @@ pub fn new_phase6_state() -> Phase6State {
         flutter_method_calls: Vec.new(),
         viewmodels: Vec.new(),
         livedata: Vec.new(),
+        platform_views: Vec.new(),
     }
 }
 
@@ -223,6 +241,7 @@ pub fn clone_phase6_state(p: Phase6State) -> Phase6State {
         flutter_method_calls: calls,
         viewmodels: clone_str_u32_pairs(p.viewmodels),
         livedata: clone_livedata_entries(p.livedata),
+        platform_views: clone_platform_views(p.platform_views),
     }
 }
 
@@ -260,6 +279,301 @@ fn clone_livedata_entries(src: [LiveDataEntry]) -> Vec<LiveDataEntry> {
         i += 1u64
     }
     out
+}
+
+fn clone_platform_views(src: [PlatformViewRecord]) -> Vec<PlatformViewRecord> {
+    let out: Vec<PlatformViewRecord> = Vec.with_capacity(src.len())
+    let i: u64 = 0u64
+    while i < src.len() {
+        let pv = src[i]
+        out.push(PlatformViewRecord {
+            view_id: pv.view_id,
+            view_type: pv.view_type.clone(),
+            x: pv.x,
+            y: pv.y,
+            width: pv.width,
+            height: pv.height,
+            z_order: pv.z_order,
+            layer_id: pv.layer_id,
+            node_id: pv.node_id,
+            params_json: pv.params_json.clone(),
+            touch_count: pv.touch_count,
+            last_touch_x: pv.last_touch_x,
+            last_touch_y: pv.last_touch_y,
+        })
+        i += 1u64
+    }
+    out
+}
+
+fn pv_find_sub(hay: str, needle: str) -> Option<u64> {
+    if needle.len() == 0u64 { return Option.Some(0u64) }
+    if needle.len() > hay.len() { return Option.None }
+    let limit = hay.len() - needle.len()
+    let i: u64 = 0u64
+    while i <= limit {
+        let j: u64 = 0u64
+        let matched = true
+        while j < needle.len() {
+            if hay.byte(i + j) != needle.byte(j) {
+                matched = false
+                break
+            }
+            j += 1u64
+        }
+        if matched { return Option.Some(i) }
+        i += 1u64
+    }
+    Option.None
+}
+
+fn pv_json_str(json: str, key: str) -> str {
+    let needle = "\"${key}\""
+    match pv_find_sub(json, needle) {
+        .Some(pos) => {
+            let i = pos + needle.len()
+            while i < json.len() && (json.byte(i) == 32u8 || json.byte(i) == 58u8 || json.byte(i) == 9u8) {
+                i += 1u64
+            }
+            if i >= json.len() || json.byte(i) != 34u8 { return "" }
+            i += 1u64
+            let start = i
+            while i < json.len() && json.byte(i) != 34u8 {
+                i += 1u64
+            }
+            json[start..i]
+        },
+        .None => "",
+    }
+}
+
+fn pv_json_i32(json: str, key: str, default_val: i32) -> i32 {
+    let needle = "\"${key}\""
+    match pv_find_sub(json, needle) {
+        .Some(pos) => {
+            let i = pos + needle.len()
+            while i < json.len() && (json.byte(i) == 32u8 || json.byte(i) == 58u8 || json.byte(i) == 9u8) {
+                i += 1u64
+            }
+            if i >= json.len() { return default_val }
+            let neg = false
+            if json.byte(i) == 45u8 {
+                neg = true
+                i += 1u64
+            }
+            let acc: i32 = 0
+            let any = false
+            while i < json.len() {
+                let b = json.byte(i)
+                if b >= 48u8 && b <= 57u8 {
+                    acc = acc * 10 + (b - 48u8).to_i32()
+                    any = true
+                    i += 1u64
+                } else {
+                    break
+                }
+            }
+            if !any { default_val } else if neg { -acc } else { acc }
+        },
+        .None => default_val,
+    }
+}
+
+fn pv_build_rgba(w: u32, h: u32, r: u8, g: u8, b: u8) -> Vec<u8> {
+    let n = w.to_u64() * h.to_u64()
+    let cap = if n > 262144u64 { 262144u64 } else { n }
+    let out: Vec<u8> = Vec.with_capacity(cap * 4u64)
+    let i: u64 = 0u64
+    while i < cap {
+        out.push(r)
+        out.push(g)
+        out.push(b)
+        out.push(255u8)
+        i += 1u64
+    }
+    out
+}
+
+pub fn session_platform_view_dispatch(mut s: SimSession, method: str, args_json: str) -> (bool, str) {
+    if method == "create" {
+        let vid = pv_json_i32(args_json, "id", 0)
+        let vtype = pv_json_str(args_json, "viewType")
+        if vtype.len() == 0u64 { vtype = "android.view.View" }
+        let px = pv_json_i32(args_json, "x", 0)
+        let py = pv_json_i32(args_json, "y", 64)
+        let pw_i = pv_json_i32(args_json, "width", 360)
+        let ph_i = pv_json_i32(args_json, "height", 200)
+        let pw = if pw_i <= 0 { 1u32 } else { pw_i.to_u32() }
+        let ph = if ph_i <= 0 { 1u32 } else { ph_i.to_u32() }
+        let lid = 9000u32 + (if vid < 0 { 0u32 } else { vid.to_u32() })
+        let z = 50 + vid
+        let nid = s.next_node_id
+        s.next_node_id += 1u32
+        let wid = if s.windows.len() > 0u64 { s.windows[0].window_id } else { 1u32 }
+        s.views.push(ViewNode {
+            node_id: nid,
+            window_id: wid,
+            source: "platform_view",
+            role: "platform_view",
+            text: vtype.clone(),
+            content_desc: "PlatformView:${vtype}",
+            test_tag: "pv_${vid}",
+            left: px,
+            top: py,
+            right: px + pw.to_i32(),
+            bottom: py + ph.to_i32(),
+            enabled: true,
+            clickable: true,
+            focused: false,
+            checked: -1,
+        })
+        let rgba = if (vtype.contains("WebView") || vtype.contains("webview")) && s.webview.active {
+            webview_render_layer(s.webview, lid).rgba
+        } else {
+            pv_build_rgba(pw, ph, 38u8, 66u8, 112u8)
+        }
+        render_pipeline.rp_set_external_layer(mut s.render, render_pipeline.ExternalLayer {
+            layer_id: lid,
+            source: "platform_view",
+            x: px,
+            y: py,
+            width: pw,
+            height: ph,
+            z_order: z,
+            opacity: 255u8,
+            rgba: rgba,
+        })
+        s.phase6.platform_views.push(PlatformViewRecord {
+            view_id: vid,
+            view_type: vtype.clone(),
+            x: px,
+            y: py,
+            width: pw,
+            height: ph,
+            z_order: z,
+            layer_id: lid,
+            node_id: nid,
+            params_json: args_json.clone(),
+            touch_count: 0u32,
+            last_touch_x: 0,
+            last_touch_y: 0,
+        })
+        s.ui_revision += 1u64
+        return (true, "{\"ok\":true,\"view_id\":${vid},\"layer_id\":${lid},\"view_type\":\"${vtype}\"}")
+    }
+    if method == "resize" {
+        let vid = pv_json_i32(args_json, "id", 0)
+        let nw_i = pv_json_i32(args_json, "width", 360)
+        let nh_i = pv_json_i32(args_json, "height", 200)
+        let nw = if nw_i <= 0 { 1u32 } else { nw_i.to_u32() }
+        let nh = if nh_i <= 0 { 1u32 } else { nh_i.to_u32() }
+        let i: u64 = 0u64
+        while i < s.phase6.platform_views.len() {
+            if s.phase6.platform_views[i].view_id == vid {
+                s.phase6.platform_views[i].width = nw
+                s.phase6.platform_views[i].height = nh
+                let px = pv_json_i32(args_json, "x", s.phase6.platform_views[i].x)
+                let py = pv_json_i32(args_json, "y", s.phase6.platform_views[i].y)
+                s.phase6.platform_views[i].x = px
+                s.phase6.platform_views[i].y = py
+                let lid = s.phase6.platform_views[i].layer_id
+                let nid = s.phase6.platform_views[i].node_id
+                let z = s.phase6.platform_views[i].z_order
+                let vi: u64 = 0u64
+                while vi < s.views.len() {
+                    if s.views[vi].node_id == nid {
+                        s.views[vi].left = px
+                        s.views[vi].top = py
+                        s.views[vi].right = px + nw.to_i32()
+                        s.views[vi].bottom = py + nh.to_i32()
+                    }
+                    vi += 1u64
+                }
+                render_pipeline.rp_set_external_layer(mut s.render, render_pipeline.ExternalLayer {
+                    layer_id: lid,
+                    source: "platform_view",
+                    x: px,
+                    y: py,
+                    width: nw,
+                    height: nh,
+                    z_order: z,
+                    opacity: 255u8,
+                    rgba: pv_build_rgba(nw, nh, 38u8, 66u8, 112u8),
+                })
+                s.ui_revision += 1u64
+                return (true, "{\"ok\":true,\"view_id\":${vid},\"width\":${nw},\"height\":${nh}}")
+            }
+            i += 1u64
+        }
+        return (false, "{\"error\":\"PlatformViewNotFound\",\"view_id\":${vid}}")
+    }
+    if method == "touch" {
+        let vid = pv_json_i32(args_json, "id", 0)
+        let tx = pv_json_i32(args_json, "x", 0)
+        let ty = pv_json_i32(args_json, "y", 0)
+        let i: u64 = 0u64
+        while i < s.phase6.platform_views.len() {
+            if s.phase6.platform_views[i].view_id == vid {
+                s.phase6.platform_views[i].touch_count += 1u32
+                s.phase6.platform_views[i].last_touch_x = tx
+                s.phase6.platform_views[i].last_touch_y = ty
+                let cnt = s.phase6.platform_views[i].touch_count
+                return (true, "{\"ok\":true,\"view_id\":${vid},\"touch_count\":${cnt}}")
+            }
+            i += 1u64
+        }
+        return (false, "{\"error\":\"PlatformViewNotFound\",\"view_id\":${vid}}")
+    }
+    if method == "dispose" {
+        let vid = pv_json_i32(args_json, "id", 0)
+        let kept_pvs: Vec<PlatformViewRecord> = Vec.new()
+        let found = false
+        let rm_lid: u32 = 0u32
+        let rm_nid: u32 = 0u32
+        let i: u64 = 0u64
+        while i < s.phase6.platform_views.len() {
+            let pv = s.phase6.platform_views[i]
+            if pv.view_id == vid {
+                found = true
+                rm_lid = pv.layer_id
+                rm_nid = pv.node_id
+            } else {
+                kept_pvs.push(PlatformViewRecord {
+                    view_id: pv.view_id,
+                    view_type: pv.view_type.clone(),
+                    x: pv.x,
+                    y: pv.y,
+                    width: pv.width,
+                    height: pv.height,
+                    z_order: pv.z_order,
+                    layer_id: pv.layer_id,
+                    node_id: pv.node_id,
+                    params_json: pv.params_json.clone(),
+                    touch_count: pv.touch_count,
+                    last_touch_x: pv.last_touch_x,
+                    last_touch_y: pv.last_touch_y,
+                })
+            }
+            i += 1u64
+        }
+        if found {
+            s.phase6.platform_views = kept_pvs
+            render_pipeline.rp_remove_external_layer(mut s.render, rm_lid)
+            let kept_views: Vec<ViewNode> = Vec.new()
+            let vi: u64 = 0u64
+            while vi < s.views.len() {
+                if s.views[vi].node_id != rm_nid {
+                    kept_views.push(clone_view_node(s.views[vi]))
+                }
+                vi += 1u64
+            }
+            s.views = kept_views
+            s.ui_revision += 1u64
+            return (true, "{\"ok\":true,\"disposed\":${vid}}")
+        }
+        return (false, "{\"error\":\"PlatformViewNotFound\",\"view_id\":${vid}}")
+    }
+    (false, "{\"error\":\"UnsupportedPlatformViewMethod\",\"method\":\"${method}\"}")
 }
 
 pub fn session_viewmodel_lookup(s: SimSession, cls_name: str) -> Option<u32> {
@@ -793,6 +1107,16 @@ pub fn session_invoke_method_channel(
             return (true, resp)
         }
         i += 1u64
+    }
+    if channel == "flutter/platform_views" {
+        let (pv_ok, pv_resp) = session_platform_view_dispatch(mut s, method, args_json)
+        s.phase6.flutter_method_calls.push(MethodChannelCall {
+            channel: channel.clone(),
+            method: method.clone(),
+            args_json: args_json.clone(),
+            handled: pv_ok,
+        })
+        return (pv_ok, pv_resp)
     }
     s.phase6.flutter_method_calls.push(MethodChannelCall {
         channel: channel.clone(),

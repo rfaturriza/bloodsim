@@ -1793,6 +1793,14 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random
                 cmd_webview_probe()?
             }
         }
+    } else if cmd == "cdp-probe" {
+        let host = find_flag_value("--host")
+        if host.len() == 0u64 { host = "127.0.0.1" }
+        let port = parse_u16_str(find_flag_value("--port"), 9222u16)
+        let ep = mcp_adb.cdp_probe(host, port)
+        let avail_s = if ep.available { "true" } else { "false" }
+        std.sys.Stdio.write_out("{\"available\":${avail_s},\"host\":\"${mcp_adb.cdp_json_escape(ep.host)}\",\"port\":${ep.port},\"ws_path\":\"${mcp_adb.cdp_json_escape(ep.ws_path)}\",\"browser_version\":\"${mcp_adb.cdp_json_escape(ep.browser_version)}\",\"error\":\"${mcp_adb.cdp_json_escape(ep.error)}\"}\n")?
+        if ep.available { 0u8 } else { 1u8 }
     } else if cmd == "bench-snapshot" {
         run_bench_snapshot()?
     } else if cmd == "bench-tier2" {
@@ -2078,7 +2086,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random
             0u8
         }
     } else {
-        std.sys.Stdio.write_out("usage: bloodsim [--version | setup | render-probe | gles-probe [--egl <p> --gles <p> --gpu auto|hardware|swiftshader --verify-pixels] | webview-probe [--webview <p>] | win64-elf-probe | compat <apk> [--json] | elf-verify <apk> | bench-snapshot | bench-tier2 [--cache-dir <d>] | test <apk|--demo> [--parallel auto|N] [--repeat K] [--har <h>] | adb <apk|--demo> --port <p> | serve <apk|--demo> --port <p> | conformance | info <apk> | exec-dex | run <apk|--demo> [--mcp|--window] | serve-live | attach | replay]\n")?
+        std.sys.Stdio.write_out("usage: bloodsim [--version | setup | render-probe | gles-probe [--egl <p> --gles <p> --gpu auto|hardware|swiftshader --verify-pixels] | webview-probe [--webview <p>] | cdp-probe [--host 127.0.0.1 --port 9222] | win64-elf-probe | compat <apk> [--json] | elf-verify <apk> | bench-snapshot | bench-tier2 [--cache-dir <d>] | test <apk|--demo> [--parallel auto|N] [--repeat K] [--har <h>] | adb <apk|--demo> --port <p> | serve <apk|--demo> --port <p> | conformance | info <apk> | exec-dex | run <apk|--demo> [--mcp|--window] | serve-live | attach | replay]\n")?
         2u8
     }
 }

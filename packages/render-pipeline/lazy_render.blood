@@ -87,6 +87,18 @@ pub fn rp_clear_external_layers_by_source(mut rp: RenderPipeline, source: str) {
     rp.external_layers = kept
 }
 
+pub fn rp_remove_external_layer(mut rp: RenderPipeline, layer_id: u32) {
+    let kept: Vec<ExternalLayer> = Vec.new()
+    let i: u64 = 0u64
+    while i < rp.external_layers.len() {
+        if rp.external_layers[i].layer_id != layer_id {
+            kept.push(clone_external_layer(rp.external_layers[i]))
+        }
+        i += 1u64
+    }
+    rp.external_layers = kept
+}
+
 pub fn rp_resize(mut rp: RenderPipeline, width: u32, height: u32) {
     rp.width = width
     rp.height = height
