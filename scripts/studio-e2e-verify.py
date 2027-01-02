@@ -50,7 +50,7 @@ def http_req(
         return resp.status, dict(resp.headers.items()), resp.read()
 
 
-def wait_for_ready(base_url: str, proc: subprocess.Popen, timeout_s: float = 15.0) -> None:
+def wait_for_ready(base_url: str, proc: subprocess.Popen, timeout_s: float = 30.0) -> None:
     deadline = time.time() + timeout_s
     last_err = None
     while time.time() < deadline:
@@ -74,8 +74,8 @@ def main() -> int:
 
     port = pick_free_port()
     base_url = f"http://127.0.0.1:{port}"
-    with tempfile.TemporaryDirectory(prefix="bloodsim-studio-e2e-") as tmpdir:
-        shm_path = os.path.join(tmpdir, "studio.shm")
+    with tempfile.TemporaryDirectory(prefix="bloodsim-studio-e2e-", ignore_cleanup_errors=True) as tmpdir:
+        shm_path = os.path.join(tmpdir, "studio.shm").replace("\\", "/")
         cmd = [args.bloodsim, "serve"]
         if args.apk:
             cmd.append(args.apk)

@@ -61,6 +61,8 @@ jobs:
           python3 scripts/studio-e2e-verify.py --bloodsim /tmp/bloodsim
           python3 scripts/ui-trace-diff.py --self-test
           python3 scripts/ui-trace-diff.py --bloodsim /tmp/bloodsim
+          python3 scripts/fuzz-corpus-verify.py --bloodsim /tmp/bloodsim
+          python3 scripts/perf-gate.py --bloodsim /tmp/bloodsim
           python3 scripts/bench.py --bloodsim /tmp/bloodsim --runs 1
 
   macos-arm64:
@@ -121,6 +123,8 @@ jobs:
           python3 scripts/studio-e2e-verify.py --bloodsim /tmp/bloodsim
           python3 scripts/ui-trace-diff.py --self-test
           python3 scripts/ui-trace-diff.py --bloodsim /tmp/bloodsim
+          python3 scripts/fuzz-corpus-verify.py --bloodsim /tmp/bloodsim
+          python3 scripts/perf-gate.py --bloodsim /tmp/bloodsim
           python3 scripts/bench.py --bloodsim /tmp/bloodsim --runs 1
 
   windows-x86_64:
@@ -239,6 +243,10 @@ jobs:
           python scripts/ui-trace-diff.py --self-test
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python scripts/ui-trace-diff.py --bloodsim $bin
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/fuzz-corpus-verify.py --bloodsim $bin
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/perf-gate.py --bloodsim $bin
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python scripts/bench.py --bloodsim $bin --runs 1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

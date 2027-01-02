@@ -1,0 +1,64 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/rfaturriza/bloodsim/docs/schemas/mcp-tools-v1.schema.json",
+  "title": "BloodSim MCP Tools & Semantics UI Tree Contract (v1)",
+  "type": "object",
+  "properties": {
+    "protocol_version": {
+      "const": "2026-07-28"
+    },
+    "tool_names": {
+      "type": "array",
+      "minItems": 17,
+      "items": {
+        "type": "string",
+        "enum": [
+          "session_status",
+          "ui_tree",
+          "screenshot",
+          "tap",
+          "swipe",
+          "type_text",
+          "press_key",
+          "wait_for",
+          "advance_clock",
+          "checkpoint_create",
+          "checkpoint_rewind",
+          "config_set",
+          "logcat",
+          "recording_export",
+          "set_network_mode",
+          "app_restart",
+          "intent_launch"
+        ]
+      }
+    },
+    "ui_tree": {
+      "type": "object",
+      "required": ["ui_revision", "nodes"],
+      "properties": {
+        "ui_revision": { "type": "integer", "minimum": 0 },
+        "active_activity": { "type": "string" },
+        "nodes": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["node_id", "source", "role", "text", "test_tag", "clickable"],
+            "properties": {
+              "node_id": { "type": "integer", "minimum": 0 },
+              "window_id": { "type": "integer", "minimum": 0 },
+              "source": { "type": "string" },
+              "role": { "type": "string" },
+              "text": { "type": "string" },
+              "content_desc": { "type": "string" },
+              "test_tag": { "type": "string" },
+              "clickable": { "type": "boolean" },
+              "enabled": { "type": "boolean" },
+              "focused": { "type": "boolean" }
+            }
+          }
+        }
+      }
+    }
+  }
+}

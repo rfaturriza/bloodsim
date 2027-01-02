@@ -1,0 +1,49 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/rfaturriza/bloodsim/docs/schemas/cli-json-v1.schema.json",
+  "title": "BloodSim CLI --json Output Contracts (v1)",
+  "type": "object",
+  "properties": {
+    "compat": {
+      "type": "object",
+      "required": ["compatible", "dex_count", "predicted_mode"],
+      "properties": {
+        "compatible": { "type": "boolean" },
+        "dex_count": { "type": "integer", "minimum": 0 },
+        "predicted_mode": {
+          "type": "string",
+          "enum": ["ModeA_Deterministic", "ModeB_MultiThread"]
+        },
+        "has_rn_bundle": { "type": "boolean" },
+        "has_flutter_so": { "type": "boolean" }
+      },
+      "additionalProperties": true
+    },
+    "elf_verify": {
+      "type": "object",
+      "required": ["status", "libs_loaded", "vm_mode"],
+      "properties": {
+        "status": { "type": "string", "enum": ["ok", "error"] },
+        "libs_loaded": { "type": "integer", "minimum": 0 },
+        "vm_mode": {
+          "type": "string",
+          "enum": ["ModeA_Deterministic", "ModeB_MultiThread"]
+        }
+      },
+      "additionalProperties": true
+    },
+    "studio_state": {
+      "type": "object",
+      "required": ["magic", "width", "height", "lease", "simrec_count", "checkpoints"],
+      "properties": {
+        "magic": { "const": "BSIMFB01" },
+        "width": { "type": "integer", "minimum": 1 },
+        "height": { "type": "integer", "minimum": 1 },
+        "lease": { "type": "string", "enum": ["AgentOwned", "HumanPaused", "HumanTakeover"] },
+        "simrec_count": { "type": "integer", "minimum": 0 },
+        "checkpoints": { "type": "array" }
+      },
+      "additionalProperties": true
+    }
+  }
+}

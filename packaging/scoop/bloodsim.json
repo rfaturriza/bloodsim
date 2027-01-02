@@ -1,0 +1,26 @@
+{
+  "version": "1.0.0",
+  "description": "Zero-JVM, deterministic, cross-platform Android APK simulator written in Pure Blood",
+  "homepage": "https://github.com/rfaturriza/bloodsim",
+  "license": "Apache-2.0",
+  "architecture": {
+    "64bit": {
+      "url": "https://github.com/rfaturriza/bloodsim/releases/download/v1.0.0/bloodsim-v1.0.0-windows-x86_64.zip",
+      "hash": "REPLACE_WITH_WINDOWS_X86_64_SHA256"
+    }
+  },
+  "bin": "bloodsim.exe",
+  "checkver": {
+    "github": "https://github.com/rfaturriza/bloodsim"
+  },
+  "autoupdate": {
+    "architecture": {
+      "64bit": {
+        "url": "https://github.com/rfaturriza/bloodsim/releases/download/v$version/bloodsim-v$version-windows-x86_64.zip",
+        "hash": {
+          "url": "$url.sha256"
+        }
+      }
+    }
+  }
+}

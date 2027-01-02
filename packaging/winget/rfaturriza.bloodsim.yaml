@@ -1,0 +1,29 @@
+PackageIdentifier: rfaturriza.bloodsim
+PackageVersion: 1.0.0
+PackageLocale: en-US
+Publisher: Rizky Faturriza
+PublisherUrl: https://github.com/rfaturriza/bloodsim
+PackageName: bloodsim
+PackageUrl: https://github.com/rfaturriza/bloodsim
+License: Apache-2.0
+LicenseUrl: https://github.com/rfaturriza/bloodsim/blob/main/LICENSE
+ShortDescription: Zero-JVM, deterministic, cross-platform Android APK simulator written in Pure Blood.
+Moniker: bloodsim
+Tags:
+  - android
+  - simulator
+  - emulator
+  - mcp
+  - testing
+  - ci
+Installers:
+  - Architecture: x64
+    InstallerType: zip
+    NestedInstallerType: portable
+    NestedInstallerFiles:
+      - RelativeFilePath: bloodsim.exe
+        PortableCommandAlias: bloodsim
+    InstallerUrl: https://github.com/rfaturriza/bloodsim/releases/download/v1.0.0/bloodsim-v1.0.0-windows-x86_64.zip
+    InstallerSha256: REPLACE_WITH_WINDOWS_X86_64_SHA256
+ManifestType: singleton
+ManifestVersion: 1.6.0

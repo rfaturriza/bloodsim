@@ -236,7 +236,7 @@ def main() -> int:
         print("error: --bloodsim is required unless --self-test is set", file=sys.stderr)
         return 2
 
-    with tempfile.TemporaryDirectory(prefix="bloodsim-trace-diff-") as tmpdir:
+    with tempfile.TemporaryDirectory(prefix="bloodsim-trace-diff-", ignore_cleanup_errors=True) as tmpdir:
         simrec_path = args.simrec
         ui_tree: dict = {}
         if not simrec_path:

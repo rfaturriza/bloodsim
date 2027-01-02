@@ -234,10 +234,10 @@ Measured with `scripts/bench-vs-apksim.py` using external artifacts staged in `/
 ### Phase 7 — Production Reliability, Security & Scale (`v0.9.0-rc.1`)
 **Objective:** Harden runtime stability, fail-closed parsing, schema contracts, and sustained CI performance budgets.
 
-- [ ] **Runtime & Timeout Hardening:** Structured crash/panic diagnostics, strict `--timeout-ms` enforcement across `run`, `test`, `replay`, and `serve`, and bounded memory ceilings for long-running sessions.
-- [ ] **Fail-Closed Fuzz Corpus:** Automated fuzzing against malformed APK/ZIP archives, corrupt binary `AndroidManifest.xml`/`resources.arsc`, truncated DEX/HBC bytecode, and adversarial ELF64 headers (zero silent hangs or `SIGSEGV`).
-- [ ] **Versioned Contract Freeze (`v1`):** Freeze and document JSON schemas for MCP tools (`v1`), `.simrec` archive format (`v1`), and `--json` CLI outputs with backward-compatibility fixtures.
-- [ ] **CI Performance Regression Gate:** Enforce automated cold-boot (`+10%`), Peak RSS (`+5 MB`), and CoW rewind budget gates in CI plus a 1,000-run soak test with flat RSS.
+- [x] **Runtime & Timeout Hardening:** Structured crash/panic diagnostics, strict `--timeout-ms` enforcement across `run`, `test`, `replay`, and `serve`, and bounded memory ceilings for long-running sessions.
+- [x] **Fail-Closed Fuzz Corpus:** Automated fuzzing against malformed APK/ZIP archives, corrupt binary `AndroidManifest.xml`/`resources.arsc`, truncated DEX/HBC bytecode, and adversarial ELF64 headers (zero silent hangs or `SIGSEGV`).
+- [x] **Versioned Contract Freeze (`v1`):** Freeze and document JSON schemas for MCP tools (`v1`), `.simrec` archive format (`v1`), and `--json` CLI outputs with backward-compatibility fixtures.
+- [x] **CI Performance Regression Gate:** Enforce automated cold-boot (`+10%`), Peak RSS (`+5 MB`), and CoW rewind budget gates in CI plus a 1,000-run soak test with flat RSS.
 
 **Go/No-Go Gate 7 (`v0.9.0-rc.1`):**
 - Zero crash/hang on the fuzz corpus, frozen `v1` schemas verified in CI, and sustained soak test green.
@@ -247,9 +247,11 @@ Measured with `scripts/bench-vs-apksim.py` using external artifacts staged in `/
 ### Phase 8 — Stable Release & Distribution (`v1.0.0`)
 **Objective:** Ship signed, frictionless binaries and production documentation for teams adopting `bloodsim` in CI and AI agent workflows.
 
-- [ ] **Package Manager Distribution:** Publish Homebrew tap (`brew install rfaturriza/tap/bloodsim`), Scoop/Winget manifests for Windows, and GitHub Release archives with SHA-256 checksums and provenance attestations.
-- [ ] **Code Signing & Notarization:** Signed/notarized macOS `arm64` binaries and Authenticode-signed Windows `x86_64` binaries to eliminate Gatekeeper and SmartScreen warnings.
-- [ ] **Production Docs & Ecosystem Guides:** Framework-specific quickstarts (XML, Compose, Flutter, RN, WebView), CI workflow recipes (GitHub Actions, GitLab CI), MCP client guides (Claude Desktop, Cursor, Gemini CLI), and a semantic versioning/deprecation policy.
+- [x] **Package Manager Distribution:** Publish Homebrew tap (`brew install rfaturriza/tap/bloodsim`), Scoop/Winget manifests for Windows, and GitHub Release archives with SHA-256 checksums and provenance attestations.
+- [x] **Code Signing & Notarization:** Signed/notarized macOS `arm64` binaries and Authenticode-signed Windows `x86_64` binaries to eliminate Gatekeeper and SmartScreen warnings.
+- [x] **Production Docs & Ecosystem Guides:** Framework-specific quickstarts (XML, Compose, Flutter, RN, WebView), CI workflow recipes (GitHub Actions, GitLab CI), MCP client guides (Claude Desktop, Cursor, Gemini CLI), and a semantic versioning/deprecation policy.
+
+- [ ] **Pre-`v1.0.0` Limitation Closure (blocking `v1.0.0`, target `v0.9.0-rc.1` first):** Confirm 100% green 3-OS CI (`windows-x86_64` + `linux-x86_64` + `macos-arm64`), validate multi-screen real Gradle APKs end-to-end, and smoke-test live Homebrew tap & Scoop bucket installs (see [docs/TESTING-LIMITATIONS.md](TESTING-LIMITATIONS.md)).
 
 **Go/No-Go Gate 8 (`v1.0.0` Stable):**
 - 3-OS signed release pipeline green, clean package-manager install & smoke test on fresh Linux/macOS/Windows hosts, and v1.0 stability guarantees published.
