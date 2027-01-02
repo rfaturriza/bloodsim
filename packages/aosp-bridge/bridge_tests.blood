@@ -995,3 +995,58 @@ test "phase1_flutter_platform_views_lifecycle_and_cow_rewind" {
         assert s.views.len() == 1u64 && s.views[0].test_tag == "pv_7"
     }
 }
+
+test "phase3_jsi_host_bridge_turbomodule_and_fabric_mount" {
+    provide { std.sys.MemFs() } {
+        let s = open_session("com.example.rn", 1700000000000000000u64)?
+        defer { close_session(move s) }
+
+    let rt = jsi_runtime_new(false)
+    assert rt.mode == "hbc_vm_fallback"
+    let rt_nat = jsi_runtime_new(true)
+    assert rt_nat.mode == "native_hermes"
+
+    let fid = jsi_create_host_function(mut rt, "nativeFlush", 0u32)
+    assert fid > 0u32
+    assert jsi_find_host_function(rt, "nativeFlush") == fid
+    let ev_fn = jsi_evaluate_javascript(mut rt, mut s, "nativeFlush()", "index.android.bundle")
+    assert jsi_value_to_str(ev_fn) == "[HostFunction#${fid}]"
+    assert rt.host_functions[0].call_count == 1u64
+
+    let oid = jsi_create_host_object(mut rt, "AppConfig")
+    assert jsi_host_object_set(mut rt, oid, "theme", JsiValue.Str("dark"))
+    assert jsi_value_to_str(jsi_host_object_get(rt, oid, "theme")) == "dark"
+
+    assert jsi_register_turbo_module(mut rt, "PlatformConstants")
+    let tm_res = jsi_invoke_turbo_module(mut rt, mut s, "PlatformConstants", "getConstants", "")
+    assert jsi_value_to_str(tm_res).contains("android")
+
+    let (mw, mh) = fabric_measure_text("Hello Fabric World", 16, 100)
+    assert mw == 100 && mh > 20
+
+    let _ = fabric_shadow_upsert(mut rt, FabricShadowNode {
+        tag: 42,
+        parent_tag: 1,
+        component: "RCTText",
+        test_id: "fabric_title",
+        text: "Hello Fabric",
+        x: 16,
+        y: 80,
+        width: 200,
+        height: 36,
+        clickable: false,
+        mounted: false,
+    })
+    let mounted = fabric_commit_and_mount(mut rt, mut s)
+    assert mounted == 1u64
+    assert rt.fabric_commit_count == 1u64
+    assert s.rn_active
+    assert s.views.len() == 1u64
+    assert s.views[0].source == "react_native_fabric"
+    assert s.views[0].test_tag == "fabric_title"
+
+    assert fabric_unmount(mut rt, mut s, 42)
+    assert rt.fabric_nodes.len() == 0u64
+    assert s.views.len() == 0u64
+}
+}

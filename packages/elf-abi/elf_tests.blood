@@ -218,3 +218,18 @@ test "React Native Bionic/POSIX/fortify shims are supported in is_supported_bion
     assert is_supported_bionic_symbol("sigaltstack")
     assert !is_supported_bionic_symbol("JSContextGroupCreate")
 }
+
+test "Phase 3 libhermes.so ICU, POSIX, and JSI C-API shims are supported" {
+    assert is_supported_bionic_symbol("u_errorName")
+    assert is_supported_bionic_symbol("ucnv_open")
+    assert is_supported_bionic_symbol("ucol_strcoll")
+    assert is_supported_bionic_symbol("unorm2_normalize")
+    assert is_supported_bionic_symbol("pthread_rwlock_tryrdlock")
+    assert is_supported_bionic_symbol("getentropy")
+    assert is_supported_bionic_symbol("aligned_alloc")
+    assert is_supported_bionic_symbol("hermes_create_runtime")
+    assert is_supported_bionic_symbol("hermes_evaluate_javascript")
+    assert is_supported_bionic_symbol("hermes_abi_get_vtable")
+    assert is_supported_bionic_symbol("JSValueMakeFromJSONString")
+    assert is_supported_bionic_symbol("JSValueCreateJSONString")
+}

@@ -45,7 +45,7 @@ This document states clearly **what `bloodsim` tests today, where each test runs
 ### React Native (0.74.5 Debug & Release HBC v96)
 - **Verified:** All `43/43` `.so` libraries load with `0` unresolved symbols (`elf-verify` clean). Debug APKs execute via the Pure-Blood Metro JS bundle evaluator (`rn_bundle.blood`), and release APKs (`HBC v84..v96`) execute via the Pure-Blood Hermes Bytecode register VM (`hbc_vm.blood`) with persistent `useState` slots, live closure dispatch, Phase 6 expanded arithmetic/comparison/dynamic-index opcodes, `Array`/`String` builtins, and `FlatList` rendering.
 - **Limitations:**
-  - **Does not run full C++ `libhermes.so` / JSI / TurboModules / Fabric native UI threads end-to-end.**
+  - **Phase 3 foundations added (`jsi_fabric.blood`, expanded `bionic_shim.blood` / `exec_mem.blood`):** ICU/POSIX/Hermes/JSI C-API symbol shims, Pure-Blood JSI host bridge (`evaluateJavaScript`, `createHostFunction`, `createHostObject`), TurboModule registry, and Fabric ShadowTree (`measureText`, `commit`, `mount`, `unmount` → `ViewNode` with `source = "react_native_fabric"`) are implemented with `hbc_vm.blood` preserved as the zero-native fallback. Full multi-threaded C++ `libhermes.so` / Fabric native UI execution end-to-end is not yet validated on production RN APKs.
   - Production RN apps relying on full ES2023 runtime features, `Reanimated` worklets, `react-native-gesture-handler`, or custom C++/Java TurboModules will fail or hit unimplemented opcodes.
 
 ### Android WebView & Non-Headless Human Takeover

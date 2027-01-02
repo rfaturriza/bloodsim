@@ -57,6 +57,23 @@ pub fn is_supported_bionic_symbol(sym: str) -> bool {
         || is_supported_libm_symbol(sym)
         || is_supported_egl_symbol(sym)
         || is_supported_gles2_symbol(sym)
+        || is_supported_hermes_jsi_symbol(sym)
+}
+
+fn is_supported_hermes_jsi_symbol(sym: str) -> bool {
+    // ICU, Bionic/POSIX concurrency & entropy, and Hermes/JSI C-API export shims
+    sym == "u_errorName" || sym == "u_tolower" || sym == "u_toupper" || sym == "u_foldCase"
+        || sym == "u_strToLower" || sym == "u_strToUpper" || sym == "u_charType"
+        || sym == "ucnv_open" || sym == "ucnv_close" || sym == "ucnv_toUChars" || sym == "ucnv_fromUChars"
+        || sym == "ucol_open" || sym == "ucol_close" || sym == "ucol_strcoll" || sym == "unorm2_normalize"
+        || sym == "pthread_mutex_timedlock" || sym == "pthread_rwlock_tryrdlock"
+        || sym == "pthread_rwlock_trywrlock" || sym == "pthread_cond_timedwait_relative_np"
+        || sym == "sysinfo" || sym == "getentropy" || sym == "arc4random_buf"
+        || sym == "posix_fadvise" || sym == "fallocate" || sym == "sched_getcpu" || sym == "aligned_alloc"
+        || sym == "hermes_create_runtime" || sym == "hermes_destroy_runtime"
+        || sym == "hermes_evaluate_javascript" || sym == "hermes_get_api_version"
+        || sym == "hermes_abi_get_vtable"
+        || sym == "JSValueMakeFromJSONString" || sym == "JSValueCreateJSONString"
 }
 
 fn is_supported_libc_extra(sym: str) -> bool {

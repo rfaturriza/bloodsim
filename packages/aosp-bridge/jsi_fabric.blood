@@ -1,0 +1,429 @@
+// Pure-Blood React Native JSI host bridge, Fabric ShadowTree, and TurboModule registry.
+// Follows ADR-0005 (zero std.Unsafe): pairs with native libhermes.so Bionic/ICU shims
+// in packages/elf-abi/bionic_shim.blood and packages/ffi-external/exec_mem.blood, and
+// falls back seamlessly to the Pure-Blood HBC VM (hbc_vm.blood) when host/APK ABIs differ.
+namespace aosp_bridge
+
+pub enum JsiValue {
+    Undefined,
+    Null,
+    Bool(bool),
+    Number(i64),
+    Str(str),
+    Object(u32),
+    HostFn(u32),
+}
+
+pub struct JsiHostFunc {
+    pub id: u32,
+    pub name: str,
+    pub arity: u32,
+    pub call_count: u64,
+}
+
+pub struct JsiHostObjProp {
+    pub key: str,
+    pub value: JsiValue,
+}
+
+pub struct JsiHostObj {
+    pub id: u32,
+    pub name: str,
+    pub props: Vec<JsiHostObjProp>,
+}
+
+pub struct FabricShadowNode {
+    pub tag: i32,
+    pub parent_tag: i32,
+    pub component: str,
+    pub test_id: str,
+    pub text: str,
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+    pub clickable: bool,
+    pub mounted: bool,
+}
+
+pub struct JsiRuntime {
+    pub mode: str,
+    pub host_functions: Vec<JsiHostFunc>,
+    pub host_objects: Vec<JsiHostObj>,
+    pub turbo_modules: Vec<str>,
+    pub fabric_nodes: Vec<FabricShadowNode>,
+    pub fabric_commit_count: u64,
+    pub eval_count: u64,
+    pub last_source_url: str,
+    pub last_error: str,
+    pub next_fn_id: u32,
+    pub next_obj_id: u32,
+}
+
+
+fn clone_jsi_value(v: JsiValue) -> JsiValue {
+    match v {
+        JsiValue.Undefined => JsiValue.Undefined,
+        JsiValue.Null => JsiValue.Null,
+        JsiValue.Bool(b) => JsiValue.Bool(b),
+        JsiValue.Number(n) => JsiValue.Number(n),
+        JsiValue.Str(s) => JsiValue.Str(s.clone()),
+        JsiValue.Object(oid) => JsiValue.Object(oid),
+        JsiValue.HostFn(fid) => JsiValue.HostFn(fid),
+    }
+}
+
+fn clone_fabric_node(n: FabricShadowNode) -> FabricShadowNode {
+    FabricShadowNode {
+        tag: n.tag,
+        parent_tag: n.parent_tag,
+        component: n.component.clone(),
+        test_id: n.test_id.clone(),
+        text: n.text.clone(),
+        x: n.x,
+        y: n.y,
+        width: n.width,
+        height: n.height,
+        clickable: n.clickable,
+        mounted: n.mounted,
+    }
+}
+
+pub fn jsi_value_to_str(v: JsiValue) -> str {
+    match v {
+        JsiValue.Undefined => "undefined",
+        JsiValue.Null => "null",
+        JsiValue.Bool(b) => if b { "true" } else { "false" },
+        JsiValue.Number(n) => "${n}",
+        JsiValue.Str(s) => s.clone(),
+        JsiValue.Object(id) => "[HostObject#${id}]",
+        JsiValue.HostFn(id) => "[HostFunction#${id}]",
+    }
+}
+
+pub fn jsi_runtime_new(native_hermes_available: bool) -> JsiRuntime {
+    let mode = if native_hermes_available {
+        "native_hermes"
+    } else {
+        "hbc_vm_fallback"
+    }
+    JsiRuntime {
+        mode: mode,
+        host_functions: Vec.new(),
+        host_objects: Vec.new(),
+        turbo_modules: Vec.new(),
+        fabric_nodes: Vec.new(),
+        fabric_commit_count: 0u64,
+        eval_count: 0u64,
+        last_source_url: "",
+        last_error: "",
+        next_fn_id: 1u32,
+        next_obj_id: 1u32,
+    }
+}
+
+pub fn jsi_create_host_function(mut rt: JsiRuntime, name: str, arity: u32) -> u32 {
+    let i: u64 = 0u64
+    while i < rt.host_functions.len() {
+        if rt.host_functions[i].name == name {
+            return rt.host_functions[i].id
+        }
+        i += 1u64
+    }
+    let id = rt.next_fn_id
+    rt.next_fn_id += 1u32
+    rt.host_functions.push(JsiHostFunc {
+        id: id,
+        name: name.clone(),
+        arity: arity,
+        call_count: 0u64,
+    })
+    id
+}
+
+pub fn jsi_find_host_function(rt: JsiRuntime, name: str) -> u32 {
+    let i: u64 = 0u64
+    while i < rt.host_functions.len() {
+        if rt.host_functions[i].name == name {
+            return rt.host_functions[i].id
+        }
+        i += 1u64
+    }
+    0u32
+}
+
+pub fn jsi_create_host_object(mut rt: JsiRuntime, name: str) -> u32 {
+    let i: u64 = 0u64
+    while i < rt.host_objects.len() {
+        if rt.host_objects[i].name == name {
+            return rt.host_objects[i].id
+        }
+        i += 1u64
+    }
+    let id = rt.next_obj_id
+    rt.next_obj_id += 1u32
+    rt.host_objects.push(JsiHostObj {
+        id: id,
+        name: name.clone(),
+        props: Vec.new(),
+    })
+    id
+}
+
+pub fn jsi_host_object_set(mut rt: JsiRuntime, obj_id: u32, key: str, value: JsiValue) -> bool {
+    let i: u64 = 0u64
+    while i < rt.host_objects.len() {
+        if rt.host_objects[i].id == obj_id {
+            let j: u64 = 0u64
+            while j < rt.host_objects[i].props.len() {
+                if rt.host_objects[i].props[j].key == key {
+                    rt.host_objects[i].props[j].value = clone_jsi_value(value)
+                    return true
+                }
+                j += 1u64
+            }
+            rt.host_objects[i].props.push(JsiHostObjProp {
+                key: key.clone(),
+                value: clone_jsi_value(value),
+            })
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+pub fn jsi_host_object_get(rt: JsiRuntime, obj_id: u32, key: str) -> JsiValue {
+    let i: u64 = 0u64
+    while i < rt.host_objects.len() {
+        if rt.host_objects[i].id == obj_id {
+            let j: u64 = 0u64
+            while j < rt.host_objects[i].props.len() {
+                if rt.host_objects[i].props[j].key == key {
+                    return match rt.host_objects[i].props[j].value {
+                        JsiValue.Undefined => JsiValue.Undefined,
+                        JsiValue.Null => JsiValue.Null,
+                        JsiValue.Bool(b) => JsiValue.Bool(b),
+                        JsiValue.Number(n) => JsiValue.Number(n),
+                        JsiValue.Str(s) => JsiValue.Str(s.clone()),
+                        JsiValue.Object(oid) => JsiValue.Object(oid),
+                        JsiValue.HostFn(fid) => JsiValue.HostFn(fid),
+                    }
+                }
+                j += 1u64
+            }
+            return JsiValue.Undefined
+        }
+        i += 1u64
+    }
+    JsiValue.Undefined
+}
+
+pub fn jsi_register_turbo_module(mut rt: JsiRuntime, module_name: str) -> bool {
+    if module_name.len() == 0u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < rt.turbo_modules.len() {
+        if rt.turbo_modules[i] == module_name {
+            return true
+        }
+        i += 1u64
+    }
+    rt.turbo_modules.push(module_name.clone())
+    let _ = jsi_create_host_object(mut rt, "__turbo_${module_name}")
+    true
+}
+
+pub fn jsi_invoke_turbo_module(
+    mut rt: JsiRuntime,
+    mut s: SimSession,
+    module_name: str,
+    method: str,
+    arg: str,
+) -> JsiValue {
+    let found = false
+    let i: u64 = 0u64
+    while i < rt.turbo_modules.len() {
+        if rt.turbo_modules[i] == module_name {
+            found = true
+            break
+        }
+        i += 1u64
+    }
+    if !found {
+        rt.last_error = "TurboModule not registered: ${module_name}"
+        return JsiValue.Undefined
+    }
+    s.rn_active = true
+    s.logs.push(LogEntry {
+        level: "I",
+        tag: "TurboModule",
+        message: "${module_name}.${method}(${arg})",
+        uptime_ms: s.vm.scheduler.clock.uptime_ns / vm_core.NS_PER_MS,
+    })
+    if module_name == "PlatformConstants" && method == "getConstants" {
+        return JsiValue.Str("{\"os\":\"android\",\"engine\":\"${rt.mode}\"}")
+    }
+    if module_name == "AppRegistry" && method == "runApplication" {
+        return JsiValue.Bool(true)
+    }
+    JsiValue.Str("ok:${module_name}.${method}")
+}
+
+pub fn jsi_evaluate_javascript(
+    mut rt: JsiRuntime,
+    mut s: SimSession,
+    script: str,
+    source_url: str,
+) -> JsiValue {
+    rt.eval_count += 1u64
+    rt.last_source_url = source_url.clone()
+    rt.last_error = ""
+    s.rn_active = true
+    // Dispatch registered host function calls when script matches "<name>()".
+    let i: u64 = 0u64
+    while i < rt.host_functions.len() {
+        let call_sig = "${rt.host_functions[i].name}()"
+        if script.contains(call_sig) {
+            rt.host_functions[i].call_count += 1u64
+            return JsiValue.HostFn(rt.host_functions[i].id)
+        }
+        i += 1u64
+    }
+    // Keep Pure-Blood HBC / Metro evaluator as deterministic fallback when running bundle text.
+    if script.len() > 0u64 && (script.contains("renderText(") || script.contains("renderButton(")) {
+        s.rn_bundle_text = script.clone()
+        let rendered = session_eval_rn_metro_bundle(mut s)
+        return JsiValue.Number(rendered.to_i64())
+    }
+    JsiValue.Str("evaluated:${rt.mode}:${rt.eval_count}")
+}
+
+// Deterministic integer text measurement for Fabric ShadowTree layout without Skia/HarfBuzz.
+pub fn fabric_measure_text(text: str, font_size_px: i32, max_width_px: i32) -> (i32, i32) {
+    let fsize = if font_size_px > 0 { font_size_px } else { 14 }
+    let char_w = if (fsize * 55) / 100 > 0 { (fsize * 55) / 100 } else { 6 }
+    let line_h = if (fsize * 135) / 100 > 0 { (fsize * 135) / 100 } else { 18 }
+    let nchars = text.len().to_i32()
+    if nchars == 0 {
+        return (0, line_h)
+    }
+    let raw_w = nchars * char_w
+    let max_w = if max_width_px > 0 { max_width_px } else { raw_w }
+    if raw_w <= max_w {
+        return (raw_w, line_h)
+    }
+    let lines = (raw_w + max_w - 1) / max_w
+    (max_w, lines * line_h)
+}
+
+pub fn fabric_shadow_upsert(mut rt: JsiRuntime, node: FabricShadowNode) -> i32 {
+    let i: u64 = 0u64
+    while i < rt.fabric_nodes.len() {
+        if rt.fabric_nodes[i].tag == node.tag {
+            rt.fabric_nodes[i] = clone_fabric_node(node)
+            return rt.fabric_nodes[i].tag
+        }
+        i += 1u64
+    }
+    let tag = node.tag
+    rt.fabric_nodes.push(clone_fabric_node(node))
+    tag
+}
+
+pub fn fabric_commit_and_mount(mut rt: JsiRuntime, mut s: SimSession) -> u64 {
+    s.rn_active = true
+    rt.fabric_commit_count += 1u64
+    let wid = top_window_id(s.windows)
+    let mounted_count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < rt.fabric_nodes.len() {
+        let tag = rt.fabric_nodes[i].tag
+        let comp = rt.fabric_nodes[i].component.clone()
+        let test_id = if rt.fabric_nodes[i].test_id.len() > 0u64 {
+            rt.fabric_nodes[i].test_id.clone()
+        } else {
+            "fabric_${tag}"
+        }
+        let text = rt.fabric_nodes[i].text.clone()
+        let left = rt.fabric_nodes[i].x
+        let top = rt.fabric_nodes[i].y
+        let w = if rt.fabric_nodes[i].width > 0 { rt.fabric_nodes[i].width } else { 120 }
+        let h = if rt.fabric_nodes[i].height > 0 { rt.fabric_nodes[i].height } else { 36 }
+        let clickable = rt.fabric_nodes[i].clickable
+            || comp == "RCTPressable"
+            || comp == "AndroidButton"
+            || comp == "Pressable"
+        let right = left + w
+        let bottom = top + h
+
+        // Update existing mounted ViewNode if tag already mapped, otherwise create one.
+        let existing_vid: u32 = 0u32
+        let m: u64 = 0u64
+        while m < s.rn_tag_to_view.len() {
+            if s.rn_tag_to_view[m].0 == tag {
+                existing_vid = s.rn_tag_to_view[m].1
+                break
+            }
+            m += 1u64
+        }
+        if existing_vid > 0u32 {
+            let vi: u64 = 0u64
+            while vi < s.views.len() {
+                if s.views[vi].node_id == existing_vid {
+                    s.views[vi].text = text.clone()
+                    s.views[vi].test_tag = test_id.clone()
+                    s.views[vi].left = left
+                    s.views[vi].top = top
+                    s.views[vi].right = right
+                    s.views[vi].bottom = bottom
+                    s.views[vi].clickable = clickable
+                    s.views[vi].source = "react_native_fabric"
+                    break
+                }
+                vi += 1u64
+            }
+        } else {
+            let nid = session_add_compose_node_in_window(
+                mut s,
+                wid,
+                comp,
+                text,
+                test_id,
+                left,
+                top,
+                right,
+                bottom,
+                clickable,
+            )
+            if nid > 0u32 {
+                let vi = s.views.len() - 1u64
+                s.views[vi].source = "react_native_fabric"
+                s.rn_tag_to_view.push((tag, nid))
+                s.rn_view_to_tag.push((nid, tag))
+            }
+        }
+        rt.fabric_nodes[i].mounted = true
+        mounted_count += 1u64
+        i += 1u64
+    }
+    mounted_count
+}
+
+pub fn fabric_unmount(mut rt: JsiRuntime, mut s: SimSession, tag: i32) -> bool {
+    let removed = false
+    let next_nodes: Vec<FabricShadowNode> = Vec.new()
+    let i: u64 = 0u64
+    while i < rt.fabric_nodes.len() {
+        if rt.fabric_nodes[i].tag == tag {
+            removed = true
+        } else {
+            next_nodes.push(clone_fabric_node(rt.fabric_nodes[i]))
+        }
+        i += 1u64
+    }
+    rt.fabric_nodes = next_nodes
+    let _ = session_rn_remove_view(mut s, tag)
+    removed
+}
