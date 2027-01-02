@@ -11,6 +11,15 @@ pub enum DrawCmd {
     DrawText { x: i32, y: i32, text: str, argb: u32, scale: i32 },
     DrawBitmap { bitmap_id: u32, x: i32, y: i32 },
     DrawPath { xs: Vec<i32>, ys: Vec<i32>, closed: bool, argb: u32, stroke_px: i32 },
+    DrawFilledPath { xs: Vec<i32>, ys: Vec<i32>, even_odd: bool, argb: u32 },
+    DrawLinearGradientRect { left: i32, top: i32, right: i32, bottom: i32, x0: i32, y0: i32, x1: i32, y1: i32, color0: u32, color1: u32 },
+    DrawRadialGradientCircle { cx: i32, cy: i32, radius: i32, color0: u32, color1: u32 },
+    DrawArc { left: i32, top: i32, right: i32, bottom: i32, start_deg: i32, sweep_deg: i32, use_center: bool, argb: u32, stroke_px: i32 },
+    Save,
+    Restore,
+    Translate { dx: i32, dy: i32 },
+    Scale { sx_fp: i32, sy_fp: i32 },
+    ClipRect { left: i32, top: i32, right: i32, bottom: i32 },
 }
 
 pub struct DisplayList {
@@ -83,6 +92,19 @@ pub fn clone_draw_cmd(c: DrawCmd) -> DrawCmd {
             DrawCmd.DrawBitmap { bitmap_id: id, x: x, y: y },
         .DrawPath { xs: xs, ys: ys, closed: cl, argb: a, stroke_px: s } =>
             DrawCmd.DrawPath { xs: clone_i32_vec(xs), ys: clone_i32_vec(ys), closed: cl, argb: a, stroke_px: s },
+        .DrawFilledPath { xs: xs, ys: ys, even_odd: eo, argb: a } =>
+            DrawCmd.DrawFilledPath { xs: clone_i32_vec(xs), ys: clone_i32_vec(ys), even_odd: eo, argb: a },
+        .DrawLinearGradientRect { left: l, top: t, right: r, bottom: b, x0: x0, y0: y0, x1: x1, y1: y1, color0: c0, color1: c1 } =>
+            DrawCmd.DrawLinearGradientRect { left: l, top: t, right: r, bottom: b, x0: x0, y0: y0, x1: x1, y1: y1, color0: c0, color1: c1 },
+        .DrawRadialGradientCircle { cx: cx, cy: cy, radius: rad, color0: c0, color1: c1 } =>
+            DrawCmd.DrawRadialGradientCircle { cx: cx, cy: cy, radius: rad, color0: c0, color1: c1 },
+        .DrawArc { left: l, top: t, right: r, bottom: b, start_deg: sd, sweep_deg: sw, use_center: uc, argb: a, stroke_px: s } =>
+            DrawCmd.DrawArc { left: l, top: t, right: r, bottom: b, start_deg: sd, sweep_deg: sw, use_center: uc, argb: a, stroke_px: s },
+        .Save => DrawCmd.Save,
+        .Restore => DrawCmd.Restore,
+        .Translate { dx: dx, dy: dy } => DrawCmd.Translate { dx: dx, dy: dy },
+        .Scale { sx_fp: sx, sy_fp: sy } => DrawCmd.Scale { sx_fp: sx, sy_fp: sy },
+        .ClipRect { left: l, top: t, right: r, bottom: b } => DrawCmd.ClipRect { left: l, top: t, right: r, bottom: b },
     }
 }
 

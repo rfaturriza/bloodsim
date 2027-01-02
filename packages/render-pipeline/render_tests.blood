@@ -137,3 +137,72 @@ test "Overlay show_layout_bounds draws magenta clip bounds and cyan corner ticks
 }
 
 
+
+
+test "phase2_bezier_gradient_transform_and_clip_stack_determinism" {
+    let qxs: Vec<i32> = [0]
+    let qys: Vec<i32> = [0]
+    flatten_quad_bezier(0, 0, 16, 32, 32, 0, 8, mut qxs, mut qys)
+    assert qxs.len() == 9u64 && qxs[8u64] == 32 && qys[8u64] == 0
+    assert qys[4u64] == 16
+
+    let cxs: Vec<i32> = [0]
+    let cys: Vec<i32> = [0]
+    flatten_cubic_bezier(0, 0, 0, 32, 32, 32, 32, 0, 8, mut cxs, mut cys)
+    assert cxs.len() == 9u64 && cxs[8u64] == 32 && cys[8u64] == 0
+    assert cys[4u64] > 20
+
+    let dl = empty_display_list(64u32, 64u32)
+    dl.commands.push(DrawCmd.Clear(0xFF000000u32))
+
+    dl.commands.push(DrawCmd.DrawLinearGradientRect {
+        left: 0, top: 0, right: 32, bottom: 16,
+        x0: 0, y0: 0, x1: 32, y1: 0,
+        color0: 0xFFFF0000u32, color1: 0xFF0000FFu32,
+    })
+
+    dl.commands.push(DrawCmd.DrawRadialGradientCircle {
+        cx: 48, cy: 16, radius: 12,
+        color0: 0xFFFFFFFFu32, color1: 0xFF000000u32,
+    })
+
+    dl.commands.push(DrawCmd.Save)
+    dl.commands.push(DrawCmd.Translate { dx: 10, dy: 20 })
+    dl.commands.push(DrawCmd.ClipRect { left: 0, top: 0, right: 10, bottom: 10 })
+    dl.commands.push(DrawCmd.DrawRect { left: 0, top: 0, right: 30, bottom: 30, argb: 0xFF00FF00u32, stroke_px: 0 })
+    dl.commands.push(DrawCmd.Restore)
+
+    dl.commands.push(DrawCmd.DrawFilledPath {
+        xs: [4, 24, 14],
+        ys: [56, 56, 36],
+        even_odd: true,
+        argb: 0xFFFFFF00u32,
+    })
+
+    dl.commands.push(DrawCmd.DrawArc {
+        left: 34, top: 34, right: 60, bottom: 60,
+        start_deg: 0, sweep_deg: 90, use_center: true,
+        argb: 0xFF00FFFFu32, stroke_px: 0,
+    })
+
+    let bm = new_bitmap_store()
+    let rgba1 = rasterize_display_list(dl, bm, Option.None)
+    let rgba2 = rasterize_display_list(dl, bm, Option.None)
+    assert pixels_fnv1a_digest(rgba1) == pixels_fnv1a_digest(rgba2)
+
+    let off_l = (4u64 * 64u64 + 1u64) * 4u64
+    let off_r = (4u64 * 64u64 + 30u64) * 4u64
+    assert rgba1[off_l] > 200u8 && rgba1[off_r + 2u64] > 200u8
+
+    let off_rc = (16u64 * 64u64 + 48u64) * 4u64
+    let off_re = (16u64 * 64u64 + 59u64) * 4u64
+    assert rgba1[off_rc] > rgba1[off_re]
+
+    let off_in = (25u64 * 64u64 + 15u64) * 4u64
+    let off_out = (25u64 * 64u64 + 25u64) * 4u64
+    assert rgba1[off_in + 1u64] == 255u8
+    assert rgba1[off_out + 1u64] == 0u8
+
+    let off_tri = (50u64 * 64u64 + 14u64) * 4u64
+    assert rgba1[off_tri] == 255u8 && rgba1[off_tri + 1u64] == 255u8 && rgba1[off_tri + 2u64] == 0u8
+}

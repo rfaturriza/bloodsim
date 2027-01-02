@@ -833,10 +833,10 @@ pub fn session_checkpoint_rewind(mut s: SimSession, cp_id: u32) needs { std.sys.
     s.db.set_clock_wall_ns(s.vm.scheduler.clock.wall_ns.to_i64())
     simfs_rewind(mut s.sim_fs, cp_id)
     simnet_rewind(mut s.sim_net, cp_id)
-    render_pipeline.rp_rewind(mut s.render, cp_id.to_u64(), Option.None)
     let i: u64 = 0u64
     while i < s.cp_meta.len() {
         if s.cp_meta[i].cp_id == cp_id {
+            render_pipeline.rp_rewind(mut s.render, i, Option.None)
             let meta_log_len = s.cp_meta[i].log_len
             while s.logs.len() > meta_log_len {
                 try { let _ = s.logs.pop()? } catch { std.NotFound => {} }
@@ -1697,6 +1697,46 @@ fn handle_native_call(
             }
             return vm_core.Val.Int(0)
         }
+        if (method_name == "nativeQuadTo" || method_name == "quadTo") && args.len() >= 5u64 {
+            let pid = vm_core.val_as_int(args[0]).to_u32()
+            let cx = std.f32.from_bits(vm_core.val_as_int(args[1]).to_u32()).to_i32()
+            let cy = std.f32.from_bits(vm_core.val_as_int(args[2]).to_u32()).to_i32()
+            let x1 = std.f32.from_bits(vm_core.val_as_int(args[3]).to_u32()).to_i32()
+            let y1 = std.f32.from_bits(vm_core.val_as_int(args[4]).to_u32()).to_i32()
+            let i: u64 = 0u64
+            while i < s.paths.len() {
+                if s.paths[i].id == pid {
+                    let n = s.paths[i].xs.len()
+                    let x0 = if n > 0u64 { s.paths[i].xs[n - 1u64] } else { 0 }
+                    let y0 = if n > 0u64 { s.paths[i].ys[n - 1u64] } else { 0 }
+                    render_pipeline.flatten_quad_bezier(x0, y0, cx, cy, x1, y1, 12, mut s.paths[i].xs, mut s.paths[i].ys)
+                    break
+                }
+                i += 1u64
+            }
+            return vm_core.Val.Int(0)
+        }
+        if (method_name == "nativeCubicTo" || method_name == "cubicTo") && args.len() >= 7u64 {
+            let pid = vm_core.val_as_int(args[0]).to_u32()
+            let c1x = std.f32.from_bits(vm_core.val_as_int(args[1]).to_u32()).to_i32()
+            let c1y = std.f32.from_bits(vm_core.val_as_int(args[2]).to_u32()).to_i32()
+            let c2x = std.f32.from_bits(vm_core.val_as_int(args[3]).to_u32()).to_i32()
+            let c2y = std.f32.from_bits(vm_core.val_as_int(args[4]).to_u32()).to_i32()
+            let x1 = std.f32.from_bits(vm_core.val_as_int(args[5]).to_u32()).to_i32()
+            let y1 = std.f32.from_bits(vm_core.val_as_int(args[6]).to_u32()).to_i32()
+            let i: u64 = 0u64
+            while i < s.paths.len() {
+                if s.paths[i].id == pid {
+                    let n = s.paths[i].xs.len()
+                    let x0 = if n > 0u64 { s.paths[i].xs[n - 1u64] } else { 0 }
+                    let y0 = if n > 0u64 { s.paths[i].ys[n - 1u64] } else { 0 }
+                    render_pipeline.flatten_cubic_bezier(x0, y0, c1x, c1y, c2x, c2y, x1, y1, 16, mut s.paths[i].xs, mut s.paths[i].ys)
+                    break
+                }
+                i += 1u64
+            }
+            return vm_core.Val.Int(0)
+        }
         if method_name == "nativeAddRect" && args.len() >= 5u64 {
             let pid = vm_core.val_as_int(args[0]).to_u32()
             let l = std.f32.from_bits(vm_core.val_as_int(args[1]).to_u32()).to_i32()
@@ -1851,6 +1891,116 @@ fn handle_native_call(
         }
         if method_name == "clearCustom" {
             s.custom_cmds.clear()
+            s.ui_revision += 1u64
+            return vm_core.Val.Int(0)
+        }
+        if method_name == "save" {
+            let cmd = render_pipeline.DrawCmd.Save
+            s.custom_cmds.push(render_pipeline.clone_draw_cmd(cmd))
+            render_pipeline.rp_push_cmd(mut s.render, cmd)
+            return vm_core.Val.Int(1)
+        }
+        if method_name == "restore" {
+            let cmd = render_pipeline.DrawCmd.Restore
+            s.custom_cmds.push(render_pipeline.clone_draw_cmd(cmd))
+            render_pipeline.rp_push_cmd(mut s.render, cmd)
+            return vm_core.Val.Int(0)
+        }
+        if method_name == "translate" && args.len() >= 2u64 {
+            let cmd = render_pipeline.DrawCmd.Translate {
+                dx: vm_core.val_as_int(args[0]),
+                dy: vm_core.val_as_int(args[1]),
+            }
+            s.custom_cmds.push(render_pipeline.clone_draw_cmd(cmd))
+            render_pipeline.rp_push_cmd(mut s.render, cmd)
+            return vm_core.Val.Int(0)
+        }
+        if method_name == "scale" && args.len() >= 2u64 {
+            let cmd = render_pipeline.DrawCmd.Scale {
+                sx_fp: vm_core.val_as_int(args[0]),
+                sy_fp: vm_core.val_as_int(args[1]),
+            }
+            s.custom_cmds.push(render_pipeline.clone_draw_cmd(cmd))
+            render_pipeline.rp_push_cmd(mut s.render, cmd)
+            return vm_core.Val.Int(0)
+        }
+        if method_name == "clipRect" && args.len() >= 4u64 {
+            let cmd = render_pipeline.DrawCmd.ClipRect {
+                left: vm_core.val_as_int(args[0]),
+                top: vm_core.val_as_int(args[1]),
+                right: vm_core.val_as_int(args[2]),
+                bottom: vm_core.val_as_int(args[3]),
+            }
+            s.custom_cmds.push(render_pipeline.clone_draw_cmd(cmd))
+            render_pipeline.rp_push_cmd(mut s.render, cmd)
+            return vm_core.Val.Int(1)
+        }
+        if method_name == "drawFilledPath" && args.len() >= 3u64 {
+            let pid = vm_core.val_as_int(args[0]).to_u32()
+            let argb = vm_core.val_as_int(args[1]).to_u32()
+            let even_odd = vm_core.val_as_int(args[2]) != 0
+            let i: u64 = 0u64
+            while i < s.paths.len() {
+                if s.paths[i].id == pid {
+                    let cmd = render_pipeline.DrawCmd.DrawFilledPath {
+                        xs: render_pipeline.clone_i32_vec(s.paths[i].xs),
+                        ys: render_pipeline.clone_i32_vec(s.paths[i].ys),
+                        even_odd: even_odd,
+                        argb: argb,
+                    }
+                    s.custom_cmds.push(render_pipeline.clone_draw_cmd(cmd))
+                    render_pipeline.rp_push_cmd(mut s.render, cmd)
+                }
+                i += 1u64
+            }
+            s.ui_revision += 1u64
+            return vm_core.Val.Int(0)
+        }
+        if method_name == "drawArc" && args.len() >= 8u64 {
+            let cmd = render_pipeline.DrawCmd.DrawArc {
+                left: vm_core.val_as_int(args[0]),
+                top: vm_core.val_as_int(args[1]),
+                right: vm_core.val_as_int(args[2]),
+                bottom: vm_core.val_as_int(args[3]),
+                start_deg: vm_core.val_as_int(args[4]),
+                sweep_deg: vm_core.val_as_int(args[5]),
+                use_center: vm_core.val_as_int(args[6]) != 0,
+                argb: vm_core.val_as_int(args[7]).to_u32(),
+                stroke_px: if args.len() >= 9u64 { vm_core.val_as_int(args[8]) } else { 0 },
+            }
+            s.custom_cmds.push(render_pipeline.clone_draw_cmd(cmd))
+            render_pipeline.rp_push_cmd(mut s.render, cmd)
+            s.ui_revision += 1u64
+            return vm_core.Val.Int(0)
+        }
+        if method_name == "drawLinearGradientRect" && args.len() >= 10u64 {
+            let cmd = render_pipeline.DrawCmd.DrawLinearGradientRect {
+                left: vm_core.val_as_int(args[0]),
+                top: vm_core.val_as_int(args[1]),
+                right: vm_core.val_as_int(args[2]),
+                bottom: vm_core.val_as_int(args[3]),
+                x0: vm_core.val_as_int(args[4]),
+                y0: vm_core.val_as_int(args[5]),
+                x1: vm_core.val_as_int(args[6]),
+                y1: vm_core.val_as_int(args[7]),
+                color0: vm_core.val_as_int(args[8]).to_u32(),
+                color1: vm_core.val_as_int(args[9]).to_u32(),
+            }
+            s.custom_cmds.push(render_pipeline.clone_draw_cmd(cmd))
+            render_pipeline.rp_push_cmd(mut s.render, cmd)
+            s.ui_revision += 1u64
+            return vm_core.Val.Int(0)
+        }
+        if method_name == "drawRadialGradientCircle" && args.len() >= 5u64 {
+            let cmd = render_pipeline.DrawCmd.DrawRadialGradientCircle {
+                cx: vm_core.val_as_int(args[0]),
+                cy: vm_core.val_as_int(args[1]),
+                radius: vm_core.val_as_int(args[2]),
+                color0: vm_core.val_as_int(args[3]).to_u32(),
+                color1: vm_core.val_as_int(args[4]).to_u32(),
+            }
+            s.custom_cmds.push(render_pipeline.clone_draw_cmd(cmd))
+            render_pipeline.rp_push_cmd(mut s.render, cmd)
             s.ui_revision += 1u64
             return vm_core.Val.Int(0)
         }
@@ -2869,6 +3019,73 @@ fn handle_native_call(
             return vm_core.Val.Int(0)
         }
     }
+    // ---------- Compose CanvasKt & DrawScope (Phase 2 2D Vector Bridge) ----------
+    if class_name == "Landroidx/compose/foundation/CanvasKt;" && method_name == "Canvas" && args.len() >= 2u64 {
+        ensure_compose_singletons(mut s)
+        let ds_cid = vm_core.vm_ensure_class_id(mut s.vm, "Landroidx/compose/ui/graphics/drawscope/DrawScope;", 0u8)
+        let ds_ref = vm_core.alloc_object(mut s.vm.heap, ds_cid, 1u64)
+        let on_draw_ref = vm_core.val_as_ref(args[1])
+        if on_draw_ref != vm_core.NULL_REF {
+            session_invoke_compose_fn1(mut s, on_draw_ref, ds_ref)?
+        }
+        return vm_core.Val.Int(0)
+    }
+    if class_name == "Landroidx/compose/ui/graphics/drawscope/DrawScope;" {
+        if method_name == "drawRect" && args.len() >= 6u64 {
+            let cmd = render_pipeline.DrawCmd.DrawRect {
+                left: vm_core.val_as_int(args[1]),
+                top: vm_core.val_as_int(args[2]),
+                right: vm_core.val_as_int(args[3]),
+                bottom: vm_core.val_as_int(args[4]),
+                argb: vm_core.val_as_int(args[5]).to_u32(),
+                stroke_px: 0,
+            }
+            s.custom_cmds.push(render_pipeline.clone_draw_cmd(cmd))
+            render_pipeline.rp_push_cmd(mut s.render, cmd)
+            return vm_core.Val.Int(0)
+        }
+        if method_name == "drawCircle" && args.len() >= 5u64 {
+            let cmd = render_pipeline.DrawCmd.DrawCircle {
+                cx: vm_core.val_as_int(args[1]),
+                cy: vm_core.val_as_int(args[2]),
+                radius: vm_core.val_as_int(args[3]),
+                argb: vm_core.val_as_int(args[4]).to_u32(),
+            }
+            s.custom_cmds.push(render_pipeline.clone_draw_cmd(cmd))
+            render_pipeline.rp_push_cmd(mut s.render, cmd)
+            return vm_core.Val.Int(0)
+        }
+        if method_name == "drawLine" && args.len() >= 6u64 {
+            let cmd = render_pipeline.DrawCmd.DrawLine {
+                x0: vm_core.val_as_int(args[1]),
+                y0: vm_core.val_as_int(args[2]),
+                x1: vm_core.val_as_int(args[3]),
+                y1: vm_core.val_as_int(args[4]),
+                argb: vm_core.val_as_int(args[5]).to_u32(),
+                stroke_px: 2,
+            }
+            s.custom_cmds.push(render_pipeline.clone_draw_cmd(cmd))
+            render_pipeline.rp_push_cmd(mut s.render, cmd)
+            return vm_core.Val.Int(0)
+        }
+        if method_name == "drawArc" && args.len() >= 9u64 {
+            let cmd = render_pipeline.DrawCmd.DrawArc {
+                left: vm_core.val_as_int(args[1]),
+                top: vm_core.val_as_int(args[2]),
+                right: vm_core.val_as_int(args[3]),
+                bottom: vm_core.val_as_int(args[4]),
+                start_deg: vm_core.val_as_int(args[5]),
+                sweep_deg: vm_core.val_as_int(args[6]),
+                use_center: vm_core.val_as_int(args[7]) != 0,
+                argb: vm_core.val_as_int(args[8]).to_u32(),
+                stroke_px: 0,
+            }
+            s.custom_cmds.push(render_pipeline.clone_draw_cmd(cmd))
+            render_pipeline.rp_push_cmd(mut s.render, cmd)
+            return vm_core.Val.Int(0)
+        }
+    }
+
     // ---------- androidx.lifecycle.ViewModel / ViewModelProvider / LiveData ----------
     if class_name == "Landroidx/lifecycle/ViewModel;" {
         return vm_core.Val.Int(0)

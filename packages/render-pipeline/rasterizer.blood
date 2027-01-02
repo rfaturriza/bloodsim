@@ -304,6 +304,418 @@ fn draw_layout_bounds_box(mut rgba: Vec<u8>, w: i32, h: i32, l: i32, t: i32, r: 
     }
 }
 
+
+// ---------- Phase 2: Bezier Flattening, Scanline Fill, Gradients, Arc, Transform & Clip Stack ----------
+
+@derive(Copy)
+struct RasterState {
+    clip_l: i32,
+    clip_t: i32,
+    clip_r: i32,
+    clip_b: i32,
+    tx: i32,
+    ty: i32,
+    sx_fp: i32,
+    sy_fp: i32,
+}
+
+fn default_raster_state(w: i32, h: i32) -> RasterState {
+    RasterState {
+        clip_l: 0,
+        clip_t: 0,
+        clip_r: w,
+        clip_b: h,
+        tx: 0,
+        ty: 0,
+        sx_fp: 256,
+        sy_fp: 256,
+    }
+}
+
+fn rs_x(st: RasterState, x: i32) -> i32 {
+    st.tx + ((x.to_i64() * st.sx_fp.to_i64()) / 256i64).to_i32()
+}
+
+fn rs_y(st: RasterState, y: i32) -> i32 {
+    st.ty + ((y.to_i64() * st.sy_fp.to_i64()) / 256i64).to_i32()
+}
+
+fn rs_is_identity(st: RasterState, w: i32, h: i32) -> bool {
+    st.tx == 0 && st.ty == 0 && st.sx_fp == 256 && st.sy_fp == 256
+        && st.clip_l == 0 && st.clip_t == 0 && st.clip_r == w && st.clip_b == h
+}
+
+fn put_px_clipped(mut rgba: Vec<u8>, w: i32, h: i32, st: RasterState, x: i32, y: i32, argb: u32) {
+    if x < st.clip_l || y < st.clip_t || x >= st.clip_r || y >= st.clip_b {
+        return
+    }
+    put_px_blend(mut rgba, w, h, x, y, argb)
+}
+
+fn fill_rect_clipped(mut rgba: Vec<u8>, w: i32, h: i32, st: RasterState, left: i32, top: i32, right: i32, bottom: i32, argb: u32) {
+    let x0 = if left < st.clip_l { st.clip_l } else { left }
+    let y0 = if top < st.clip_t { st.clip_t } else { top }
+    let x1 = if right > st.clip_r { st.clip_r } else { right }
+    let y1 = if bottom > st.clip_b { st.clip_b } else { bottom }
+    let y = y0
+    while y < y1 {
+        let x = x0
+        while x < x1 {
+            put_px_blend(mut rgba, w, h, x, y, argb)
+            x += 1
+        }
+        y += 1
+    }
+}
+
+fn lerp_argb(c0: u32, c1: u32, t_fp: i32) -> u32 {
+    let t = if t_fp < 0 { 0u32 } else if t_fp > 256 { 256u32 } else { t_fp.to_u32() }
+    let inv = 256u32 - t
+    let a0 = (c0 >> 24u32) & 0xFFu32
+    let r0 = (c0 >> 16u32) & 0xFFu32
+    let g0 = (c0 >> 8u32) & 0xFFu32
+    let b0 = c0 & 0xFFu32
+    let a1 = (c1 >> 24u32) & 0xFFu32
+    let r1 = (c1 >> 16u32) & 0xFFu32
+    let g1 = (c1 >> 8u32) & 0xFFu32
+    let b1 = c1 & 0xFFu32
+    let a = (a0 * inv + a1 * t) >> 8u32
+    let r = (r0 * inv + r1 * t) >> 8u32
+    let g = (g0 * inv + g1 * t) >> 8u32
+    let b = (b0 * inv + b1 * t) >> 8u32
+    (a << 24u32) | (r << 16u32) | (g << 8u32) | b
+}
+
+pub fn flatten_quad_bezier(
+    x0: i32,
+    y0: i32,
+    cx: i32,
+    cy: i32,
+    x1: i32,
+    y1: i32,
+    steps: i32,
+    mut xs: Vec<i32>,
+    mut ys: Vec<i32>,
+) {
+    let n = if steps < 2 { 2 } else if steps > 64 { 64 } else { steps }
+    let n64 = n.to_i64()
+    let denom = n64 * n64
+    let i: i32 = 1
+    while i <= n {
+        let t = i.to_i64()
+        let u = n64 - t
+        let w0 = u * u
+        let w1 = 2i64 * u * t
+        let w2 = t * t
+        let px = ((w0 * x0.to_i64() + w1 * cx.to_i64() + w2 * x1.to_i64()) / denom).to_i32()
+        let py = ((w0 * y0.to_i64() + w1 * cy.to_i64() + w2 * y1.to_i64()) / denom).to_i32()
+        xs.push(px)
+        ys.push(py)
+        i += 1
+    }
+}
+
+pub fn flatten_cubic_bezier(
+    x0: i32,
+    y0: i32,
+    c1x: i32,
+    c1y: i32,
+    c2x: i32,
+    c2y: i32,
+    x1: i32,
+    y1: i32,
+    steps: i32,
+    mut xs: Vec<i32>,
+    mut ys: Vec<i32>,
+) {
+    let n = if steps < 2 { 2 } else if steps > 64 { 64 } else { steps }
+    let n64 = n.to_i64()
+    let denom = n64 * n64 * n64
+    let i: i32 = 1
+    while i <= n {
+        let t = i.to_i64()
+        let u = n64 - t
+        let w0 = u * u * u
+        let w1 = 3i64 * u * u * t
+        let w2 = 3i64 * u * t * t
+        let w3 = t * t * t
+        let px = ((w0 * x0.to_i64() + w1 * c1x.to_i64() + w2 * c2x.to_i64() + w3 * x1.to_i64()) / denom).to_i32()
+        let py = ((w0 * y0.to_i64() + w1 * c1y.to_i64() + w2 * c2y.to_i64() + w3 * y1.to_i64()) / denom).to_i32()
+        xs.push(px)
+        ys.push(py)
+        i += 1
+    }
+}
+
+fn fill_polygon_scanline(
+    mut rgba: Vec<u8>,
+    w: i32,
+    h: i32,
+    st: RasterState,
+    xs: [i32],
+    ys: [i32],
+    even_odd: bool,
+    argb: u32,
+) {
+    let n = if xs.len() < ys.len() { xs.len() } else { ys.len() }
+    if n < 3u64 {
+        return
+    }
+    let min_y = st.clip_b
+    let max_y = st.clip_t
+    let txs: Vec<i32> = Vec.with_capacity(n)
+    let tys: Vec<i32> = Vec.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let px = rs_x(st, xs[i])
+        let py = rs_y(st, ys[i])
+        txs.push(px)
+        tys.push(py)
+        if py < min_y { min_y = py }
+        if py > max_y { max_y = py }
+        i += 1u64
+    }
+    let y0 = if min_y < st.clip_t { st.clip_t } else { min_y }
+    let y1 = if max_y >= st.clip_b { st.clip_b - 1 } else { max_y }
+    let y = y0
+    while y <= y1 {
+        let ix: Vec<i32> = Vec.new()
+        let iw: Vec<i32> = Vec.new()
+        let ei: u64 = 0u64
+        while ei < n {
+            let ej = if ei + 1u64 < n { ei + 1u64 } else { 0u64 }
+            let ay = tys[ei]
+            let by = tys[ej]
+            if (ay <= y && by > y) || (by <= y && ay > y) {
+                let ax = txs[ei].to_i64()
+                let bx = txs[ej].to_i64()
+                let dy = (by - ay).to_i64()
+                let x_hit = (ax + ((y - ay).to_i64() * (bx - ax)) / dy).to_i32()
+                let dir = if by > ay { 1 } else { -1 }
+                ix.push(x_hit)
+                iw.push(dir)
+            }
+            ei += 1u64
+        }
+        // Insertion sort intersections by x
+        let si: u64 = 1u64
+        while si < ix.len() {
+            let kx = ix[si]
+            let kw = iw[si]
+            let sj = si
+            while sj > 0u64 && ix[sj - 1u64] > kx {
+                ix[sj] = ix[sj - 1u64]
+                iw[sj] = iw[sj - 1u64]
+                sj -= 1u64
+            }
+            ix[sj] = kx
+            iw[sj] = kw
+            si += 1u64
+        }
+        if even_odd {
+            let k: u64 = 0u64
+            while k + 1u64 < ix.len() {
+                let xl = if ix[k] < st.clip_l { st.clip_l } else { ix[k] }
+                let xr = if ix[k + 1u64] >= st.clip_r { st.clip_r - 1 } else { ix[k + 1u64] }
+                let x = xl
+                while x <= xr {
+                    put_px_blend(mut rgba, w, h, x, y, argb)
+                    x += 1
+                }
+                k += 2u64
+            }
+        } else {
+            let winding: i32 = 0
+            let k: u64 = 0u64
+            while k + 1u64 < ix.len() {
+                winding += iw[k]
+                if winding != 0 {
+                    let xl = if ix[k] < st.clip_l { st.clip_l } else { ix[k] }
+                    let xr = if ix[k + 1u64] >= st.clip_r { st.clip_r - 1 } else { ix[k + 1u64] }
+                    let x = xl
+                    while x <= xr {
+                        put_px_blend(mut rgba, w, h, x, y, argb)
+                        x += 1
+                    }
+                }
+                k += 1u64
+            }
+        }
+        y += 1
+    }
+}
+
+fn fill_linear_gradient_rect(
+    mut rgba: Vec<u8>,
+    w: i32,
+    h: i32,
+    st: RasterState,
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    color0: u32,
+    color1: u32,
+) {
+    let rl = rs_x(st, left)
+    let rt = rs_y(st, top)
+    let rr = rs_x(st, right)
+    let rb = rs_y(st, bottom)
+    let gx0 = rs_x(st, x0).to_i64()
+    let gy0 = rs_y(st, y0).to_i64()
+    let gx1 = rs_x(st, x1).to_i64()
+    let gy1 = rs_y(st, y1).to_i64()
+    let dx = gx1 - gx0
+    let dy = gy1 - gy0
+    let len2 = dx * dx + dy * dy
+    let sx0 = if rl < st.clip_l { st.clip_l } else { rl }
+    let sy0 = if rt < st.clip_t { st.clip_t } else { rt }
+    let sx1 = if rr > st.clip_r { st.clip_r } else { rr }
+    let sy1 = if rb > st.clip_b { st.clip_b } else { rb }
+    let y = sy0
+    while y < sy1 {
+        let x = sx0
+        while x < sx1 {
+            let t_fp = if len2 <= 0i64 {
+                0
+            } else {
+                let dot = (x.to_i64() - gx0) * dx + (y.to_i64() - gy0) * dy
+                ((dot * 256i64) / len2).to_i32()
+            }
+            put_px_blend(mut rgba, w, h, x, y, lerp_argb(color0, color1, t_fp))
+            x += 1
+        }
+        y += 1
+    }
+}
+
+fn isqrt_u64(n: u64) -> u64 {
+    if n <= 1u64 { return n }
+    let x = n
+    let y = (x + 1u64) >> 1u64
+    let it: u32 = 0u32
+    while y < x && it < 32u32 {
+        x = y
+        y = (x + n / x) >> 1u64
+        it += 1u32
+    }
+    x
+}
+
+fn fill_radial_gradient_circle(
+    mut rgba: Vec<u8>,
+    w: i32,
+    h: i32,
+    st: RasterState,
+    cx: i32,
+    cy: i32,
+    radius: i32,
+    color0: u32,
+    color1: u32,
+) {
+    let rad = ((radius.to_i64() * st.sx_fp.to_i64()) / 256i64).to_i32()
+    if rad <= 0 { return }
+    let rcx = rs_x(st, cx)
+    let rcy = rs_y(st, cy)
+    let r2 = rad.to_i64() * rad.to_i64()
+    let y0 = if rcy - rad < st.clip_t { st.clip_t } else { rcy - rad }
+    let y1 = if rcy + rad >= st.clip_b { st.clip_b - 1 } else { rcy + rad }
+    let x0 = if rcx - rad < st.clip_l { st.clip_l } else { rcx - rad }
+    let x1 = if rcx + rad >= st.clip_r { st.clip_r - 1 } else { rcx + rad }
+    let y = y0
+    while y <= y1 {
+        let dy = (y - rcy).to_i64()
+        let x = x0
+        while x <= x1 {
+            let dx = (x - rcx).to_i64()
+            let d2 = dx * dx + dy * dy
+            if d2 <= r2 {
+                let dist = isqrt_u64(d2.to_u64()).to_i64()
+                let t_fp = ((dist * 256i64) / rad.to_i64()).to_i32()
+                put_px_blend(mut rgba, w, h, x, y, lerp_argb(color0, color1, t_fp))
+            }
+            x += 1
+        }
+        y += 1
+    }
+}
+
+// Deterministic degree sin/cos in 1024 fixed-point via Bhaskara I approximation (max err < 0.2%)
+fn sin_deg_fp1024(deg_in: i32) -> i32 {
+    let d = deg_in % 360
+    if d < 0 { d += 360 }
+    let sign: i32 = 1
+    if d >= 180 {
+        d -= 180
+        sign = -1
+    }
+    let x = d.to_i64()
+    let num = 4i64 * x * (180i64 - x) * 1024i64
+    let den = 40500i64 - x * (180i64 - x)
+    let val = if den > 0i64 { (num / den).to_i32() } else { 0 }
+    val * sign
+}
+
+fn cos_deg_fp1024(deg_in: i32) -> i32 {
+    sin_deg_fp1024(deg_in + 90)
+}
+
+fn draw_arc_impl(
+    mut rgba: Vec<u8>,
+    w: i32,
+    h: i32,
+    st: RasterState,
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+    start_deg: i32,
+    sweep_deg: i32,
+    use_center: bool,
+    argb: u32,
+    stroke_px: i32,
+) {
+    let rl = rs_x(st, left)
+    let rt = rs_y(st, top)
+    let rr = rs_x(st, right)
+    let rb = rs_y(st, bottom)
+    let rx = (rr - rl) / 2
+    let ry = (rb - rt) / 2
+    if rx <= 0 || ry <= 0 || sweep_deg == 0 { return }
+    let cx = rl + rx
+    let cy = rt + ry
+    let steps = 24
+    let xs: Vec<i32> = Vec.new()
+    let ys: Vec<i32> = Vec.new()
+    if use_center {
+        xs.push(cx)
+        ys.push(cy)
+    }
+    let i: i32 = 0
+    while i <= steps {
+        let ang = start_deg + (sweep_deg * i) / steps
+        let px = cx + (rx * cos_deg_fp1024(ang)) / 1024
+        let py = cy + (ry * sin_deg_fp1024(ang)) / 1024
+        xs.push(px)
+        ys.push(py)
+        i += 1
+    }
+    if use_center && stroke_px <= 0 {
+        let id_st = RasterState { clip_l: st.clip_l, clip_t: st.clip_t, clip_r: st.clip_r, clip_b: st.clip_b, tx: 0, ty: 0, sx_fp: 256, sy_fp: 256 }
+        fill_polygon_scanline(mut rgba, w, h, id_st, xs, ys, true, argb)
+    } else {
+        let p: u64 = 0u64
+        while p + 1u64 < xs.len() {
+            draw_line(mut rgba, w, h, xs[p], ys[p], xs[p + 1u64], ys[p + 1u64], argb, if stroke_px < 1 { 2 } else { stroke_px })
+            p += 1u64
+        }
+    }
+}
+
 pub fn rasterize_display_list(dl: DisplayList, bitmaps: BitmapStore, overlay: Option<OverlayState>) -> Vec<u8> {
     let w = dl.width.to_i32()
     let h = dl.height.to_i32()
@@ -315,46 +727,103 @@ pub fn rasterize_display_list(dl: DisplayList, bitmaps: BitmapStore, overlay: Op
         z += 1u64
     }
 
+    let state_stack: Vec<RasterState> = Vec.new()
+    let st = default_raster_state(w, h)
     let i: u64 = 0u64
     while i < dl.commands.len() {
         match dl.commands[i] {
             .Clear(argb) => {
-                fill_rect(mut rgba, w, h, 0, 0, w, h, argb)
+                fill_rect_clipped(mut rgba, w, h, st, st.clip_l, st.clip_t, st.clip_r, st.clip_b, argb)
             },
             .DrawRect { left: l, top: t, right: r, bottom: b, argb: a, stroke_px: s } => {
-                if s > 0 {
-                    stroke_rect(mut rgba, w, h, l, t, r, b, a, s)
+                if rs_is_identity(st, w, h) {
+                    if s > 0 {
+                        stroke_rect(mut rgba, w, h, l, t, r, b, a, s)
+                    } else {
+                        fill_rect(mut rgba, w, h, l, t, r, b, a)
+                    }
                 } else {
-                    fill_rect(mut rgba, w, h, l, t, r, b, a)
+                    let rl = rs_x(st, l)
+                    let rt = rs_y(st, t)
+                    let rr = rs_x(st, r)
+                    let rb = rs_y(st, b)
+                    if s > 0 {
+                        let th = if s < 1 { 1 } else { s }
+                        fill_rect_clipped(mut rgba, w, h, st, rl, rt, rr, rt + th, a)
+                        fill_rect_clipped(mut rgba, w, h, st, rl, rb - th, rr, rb, a)
+                        fill_rect_clipped(mut rgba, w, h, st, rl, rt, rl + th, rb, a)
+                        fill_rect_clipped(mut rgba, w, h, st, rr - th, rt, rr, rb, a)
+                    } else {
+                        fill_rect_clipped(mut rgba, w, h, st, rl, rt, rr, rb, a)
+                    }
                 }
             },
             .DrawRoundRect { left: l, top: t, right: r, bottom: b, radius: rad, argb: a } => {
-                fill_round_rect(mut rgba, w, h, l, t, r, b, rad, a)
+                fill_round_rect(mut rgba, w, h, rs_x(st, l), rs_y(st, t), rs_x(st, r), rs_y(st, b), rad, a)
             },
             .DrawCircle { cx: cx, cy: cy, radius: rad, argb: a } => {
-                fill_circle(mut rgba, w, h, cx, cy, rad, a)
+                let srad = ((rad.to_i64() * st.sx_fp.to_i64()) / 256i64).to_i32()
+                fill_circle(mut rgba, w, h, rs_x(st, cx), rs_y(st, cy), srad, a)
             },
             .DrawLine { x0: x0, y0: y0, x1: x1, y1: y1, argb: a, stroke_px: s } => {
-                draw_line(mut rgba, w, h, x0, y0, x1, y1, a, s)
+                draw_line(mut rgba, w, h, rs_x(st, x0), rs_y(st, y0), rs_x(st, x1), rs_y(st, y1), a, s)
             },
             .DrawText { x: x, y: y, text: txt, argb: a, scale: sc } => {
-                draw_text(mut rgba, w, h, x, y, txt, a, sc)
+                draw_text(mut rgba, w, h, rs_x(st, x), rs_y(st, y), txt, a, sc)
             },
             .DrawBitmap { bitmap_id: id, x: x, y: y } => {
-                blit_bitmap(mut rgba, w, h, bitmaps, id, x, y)
+                blit_bitmap(mut rgba, w, h, bitmaps, id, rs_x(st, x), rs_y(st, y))
             },
             .DrawPath { xs: xs, ys: ys, closed: cl, argb: a, stroke_px: s } => {
                 let n = if xs.len() < ys.len() { xs.len() } else { ys.len() }
                 if n >= 2u64 {
                     let p: u64 = 0u64
                     while p + 1u64 < n {
-                        draw_line(mut rgba, w, h, xs[p], ys[p], xs[p + 1u64], ys[p + 1u64], a, s)
+                        draw_line(mut rgba, w, h, rs_x(st, xs[p]), rs_y(st, ys[p]), rs_x(st, xs[p + 1u64]), rs_y(st, ys[p + 1u64]), a, s)
                         p += 1u64
                     }
                     if cl && n >= 3u64 {
-                        draw_line(mut rgba, w, h, xs[n - 1u64], ys[n - 1u64], xs[0u64], ys[0u64], a, s)
+                        draw_line(mut rgba, w, h, rs_x(st, xs[n - 1u64]), rs_y(st, ys[n - 1u64]), rs_x(st, xs[0u64]), rs_y(st, ys[0u64]), a, s)
                     }
                 }
+            },
+            .DrawFilledPath { xs: xs, ys: ys, even_odd: eo, argb: a } => {
+                fill_polygon_scanline(mut rgba, w, h, st, xs, ys, eo, a)
+            },
+            .DrawLinearGradientRect { left: l, top: t, right: r, bottom: b, x0: x0, y0: y0, x1: x1, y1: y1, color0: c0, color1: c1 } => {
+                fill_linear_gradient_rect(mut rgba, w, h, st, l, t, r, b, x0, y0, x1, y1, c0, c1)
+            },
+            .DrawRadialGradientCircle { cx: cx, cy: cy, radius: rad, color0: c0, color1: c1 } => {
+                fill_radial_gradient_circle(mut rgba, w, h, st, cx, cy, rad, c0, c1)
+            },
+            .DrawArc { left: l, top: t, right: r, bottom: b, start_deg: sd, sweep_deg: sw, use_center: uc, argb: a, stroke_px: s } => {
+                draw_arc_impl(mut rgba, w, h, st, l, t, r, b, sd, sw, uc, a, s)
+            },
+            .Save => {
+                state_stack.push(st)
+            },
+            .Restore => {
+                if state_stack.len() > 0u64 {
+                    try { st = state_stack.pop()? } catch { std.NotFound => {} }
+                }
+            },
+            .Translate { dx: dx, dy: dy } => {
+                st.tx += ((dx.to_i64() * st.sx_fp.to_i64()) / 256i64).to_i32()
+                st.ty += ((dy.to_i64() * st.sy_fp.to_i64()) / 256i64).to_i32()
+            },
+            .Scale { sx_fp: sx, sy_fp: sy } => {
+                st.sx_fp = ((st.sx_fp.to_i64() * sx.to_i64()) / 256i64).to_i32()
+                st.sy_fp = ((st.sy_fp.to_i64() * sy.to_i64()) / 256i64).to_i32()
+            },
+            .ClipRect { left: l, top: t, right: r, bottom: b } => {
+                let cl = rs_x(st, l)
+                let ct = rs_y(st, t)
+                let cr = rs_x(st, r)
+                let cb = rs_y(st, b)
+                if cl > st.clip_l { st.clip_l = cl }
+                if ct > st.clip_t { st.clip_t = ct }
+                if cr < st.clip_r { st.clip_r = cr }
+                if cb < st.clip_b { st.clip_b = cb }
             },
         }
         i += 1u64
