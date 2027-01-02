@@ -18,6 +18,9 @@ pub struct SavedActivityFrame {
     pub activity_name: str,
     pub intent_ref: u32,
     pub views: Vec<ViewNode>,
+    pub view_res_ids: Vec<(u32, u32)>,
+    pub view_obj_to_node: Vec<(u32, u32)>,
+    pub view_click_listeners: Vec<(u32, u32)>,
 }
 
 pub struct FragmentRecord {
@@ -51,6 +54,7 @@ pub struct Phase6State {
     pub intents: Vec<IntentRecord>,
     pub next_intent_ref: u32,
     pub active_intent_ref: u32,
+    pub pending_activity_desc: str,
     pub activity_view_stack: Vec<SavedActivityFrame>,
     pub fragments: Vec<FragmentRecord>,
     pub fragment_backstack: Vec<(u32, str)>,
@@ -66,6 +70,7 @@ pub fn new_phase6_state() -> Phase6State {
         intents: Vec.new(),
         next_intent_ref: 9000u32,
         active_intent_ref: 0u32,
+        pending_activity_desc: "",
         activity_view_stack: Vec.new(),
         fragments: Vec.new(),
         fragment_backstack: Vec.new(),
@@ -139,6 +144,9 @@ pub fn clone_phase6_state(p: Phase6State) -> Phase6State {
             activity_name: fr.activity_name.clone(),
             intent_ref: fr.intent_ref,
             views: clone_views(fr.views),
+            view_res_ids: clone_u32_pairs(fr.view_res_ids),
+            view_obj_to_node: clone_u32_pairs(fr.view_obj_to_node),
+            view_click_listeners: clone_u32_pairs(fr.view_click_listeners),
         })
         ai += 1u64
     }
@@ -193,6 +201,7 @@ pub fn clone_phase6_state(p: Phase6State) -> Phase6State {
         intents: intents,
         next_intent_ref: p.next_intent_ref,
         active_intent_ref: p.active_intent_ref,
+        pending_activity_desc: p.pending_activity_desc.clone(),
         activity_view_stack: astack,
         fragments: frags,
         fragment_backstack: clone_u32_str_pairs(p.fragment_backstack),
@@ -226,16 +235,29 @@ fn p6_clone_view(v: ViewNode) -> ViewNode {
     }
 }
 
-pub fn session_create_intent(mut s: SimSession, target_class: str, action: str) -> u32 {
-    let ref_id = s.phase6.next_intent_ref
-    s.phase6.next_intent_ref += 1u32
+pub fn session_register_intent_ref(mut s: SimSession, intent_ref: u32, target_class: str, action: str) {
+    let i: u64 = 0u64
+    while i < s.phase6.intents.len() {
+        if s.phase6.intents[i].intent_ref == intent_ref {
+            s.phase6.intents[i].target_class = target_class.clone()
+            s.phase6.intents[i].action = action.clone()
+            return
+        }
+        i += 1u64
+    }
     s.phase6.intents.push(IntentRecord {
-        intent_ref: ref_id,
+        intent_ref: intent_ref,
         target_class: target_class.clone(),
         action: action.clone(),
         str_extras: Vec.new(),
         int_extras: Vec.new(),
     })
+}
+
+pub fn session_create_intent(mut s: SimSession, target_class: str, action: str) -> u32 {
+    let ref_id = s.phase6.next_intent_ref
+    s.phase6.next_intent_ref += 1u32
+    session_register_intent_ref(mut s, ref_id, target_class, action)
     ref_id
 }
 
@@ -330,6 +352,9 @@ pub fn session_start_activity_intent(mut s: SimSession, intent_ref: u32) {
         activity_name: cur_name,
         intent_ref: s.phase6.active_intent_ref,
         views: clone_views(s.views),
+        view_res_ids: clone_u32_pairs(s.view_res_ids),
+        view_obj_to_node: clone_u32_pairs(s.view_obj_to_node),
+        view_click_listeners: clone_u32_pairs(s.view_click_listeners),
     })
     if s.activities.len() > 0u64 {
         let top = s.activities.len() - 1u64
@@ -337,12 +362,18 @@ pub fn session_start_activity_intent(mut s: SimSession, intent_ref: u32) {
     }
     let target = intent_target_class(s, intent_ref)
     s.activities.push(ActivityRecord {
-        name: target,
+        name: target.clone(),
         state: "RESUMED",
         window_id: top_window_id(s.windows),
     })
     s.phase6.active_intent_ref = intent_ref
     s.views = Vec.new()
+    s.view_res_ids = Vec.new()
+    s.view_obj_to_node = Vec.new()
+    s.view_click_listeners = Vec.new()
+    if target.len() > 2u64 && target.byte(0u64) == 76u8 && target.byte(target.len() - 1u64) == 59u8 {
+        s.phase6.pending_activity_desc = target.clone()
+    }
     s.ui_revision += 1u64
 }
 
@@ -357,6 +388,9 @@ pub fn session_finish_current_activity(mut s: SimSession) -> bool {
         match try { Option<SavedActivityFrame>.Some(s.phase6.activity_view_stack.pop()?) } catch { std.NotFound => Option<SavedActivityFrame>.None } {
             .Some(prev) => {
                 s.views = prev.views
+                s.view_res_ids = prev.view_res_ids
+                s.view_obj_to_node = prev.view_obj_to_node
+                s.view_click_listeners = prev.view_click_listeners
                 s.phase6.active_intent_ref = prev.intent_ref
             },
             .None => {},
@@ -711,13 +745,27 @@ pub fn phase6_dispatch_jni(
     if class_name == "Landroid/content/Intent;" {
         if method_name == "<init>" {
             let target = if args.len() >= 3u64 {
-                vm_core.get_string(s.vm.heap, vm_core.val_as_ref(args[2]))
+                let cref = vm_core.val_as_ref(args[2])
+                match vm_core.vm_class_obj_descriptor(s.vm, cref) {
+                    .Some(desc) => desc,
+                    .None => vm_core.get_string(s.vm.heap, cref),
+                }
             } else if args.len() >= 2u64 {
-                vm_core.get_string(s.vm.heap, vm_core.val_as_ref(args[1]))
+                let cref = vm_core.val_as_ref(args[1])
+                match vm_core.vm_class_obj_descriptor(s.vm, cref) {
+                    .Some(desc) => desc,
+                    .None => vm_core.get_string(s.vm.heap, cref),
+                }
             } else {
                 ""
             }
-            let iref = session_create_intent(mut s, target, "android.intent.action.MAIN")
+            let this_ref = if args.len() >= 1u64 { vm_core.val_as_ref(args[0]) } else { vm_core.NULL_REF }
+            let iref = if this_ref != vm_core.NULL_REF {
+                session_register_intent_ref(mut s, this_ref, target, "android.intent.action.MAIN")
+                this_ref
+            } else {
+                session_create_intent(mut s, target, "android.intent.action.MAIN")
+            }
             return Option.Some(vm_core.Val.Ref(iref))
         }
         if method_name == "putExtra" && args.len() >= 3u64 {
@@ -736,7 +784,7 @@ pub fn phase6_dispatch_jni(
             let sv = session_intent_get_str(s, iref, key)
             return Option.Some(vm_core.Val.Ref(vm_core.alloc_string(mut s.vm.heap, sv)))
         }
-        if method_name == "getIntExtra" && args.len() >= 3u64 {
+        if (method_name == "getIntExtra" || method_name == "getBooleanExtra") && args.len() >= 3u64 {
             let iref = vm_core.val_as_ref(args[0])
             let key = vm_core.get_string(s.vm.heap, vm_core.val_as_ref(args[1]))
             let def_v = vm_core.val_as_int(args[2])

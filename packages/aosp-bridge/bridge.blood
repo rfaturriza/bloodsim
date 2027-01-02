@@ -1174,6 +1174,44 @@ fn handle_native_call(
                 while en > st && self_str.byte(en - 1u64) <= 32u8 { en -= 1u64 }
                 return vm_core.Val.Ref(vm_core.alloc_string(mut s.vm.heap, str_substr(self_str, st, en)))
             }
+            if method_name == "contains" && args.len() >= 2u64 {
+                let needle = vm_core.get_string(s.vm.heap, vm_core.val_as_ref(args[1]))
+                return vm_core.Val.Int(if str_index_of(self_str, needle) >= 0 { 1 } else { 0 })
+            }
+            if method_name == "toLowerCase" {
+                let lb: Vec<u8> = Vec.with_capacity(self_str.len())
+                let li: u64 = 0u64
+                while li < self_str.len() {
+                    let b = self_str.byte(li)
+                    lb.push(if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b })
+                    li += 1u64
+                }
+                return vm_core.Val.Ref(vm_core.alloc_string(mut s.vm.heap, std.text.from_utf8_lossy(lb)))
+            }
+            if method_name == "toUpperCase" {
+                let ub: Vec<u8> = Vec.with_capacity(self_str.len())
+                let ui: u64 = 0u64
+                while ui < self_str.len() {
+                    let b = self_str.byte(ui)
+                    ub.push(if b >= 97u8 && b <= 122u8 { b - 32u8 } else { b })
+                    ui += 1u64
+                }
+                return vm_core.Val.Ref(vm_core.alloc_string(mut s.vm.heap, std.text.from_utf8_lossy(ub)))
+            }
+            if method_name == "equalsIgnoreCase" && args.len() >= 2u64 {
+                let other = vm_core.get_string(s.vm.heap, vm_core.val_as_ref(args[1]))
+                let eq = self_str.len() == other.len()
+                let ei: u64 = 0u64
+                while eq && ei < self_str.len() {
+                    let a = self_str.byte(ei)
+                    let b = other.byte(ei)
+                    let la = if a >= 65u8 && a <= 90u8 { a + 32u8 } else { a }
+                    let lb2 = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+                    if la != lb2 { eq = false }
+                    ei += 1u64
+                }
+                return vm_core.Val.Int(if eq { 1 } else { 0 })
+            }
         }
     }
 
@@ -3114,6 +3152,27 @@ pub fn session_invoke(
                 let nret = handle_native_call(mut s, cn, mn, p, nargs)?
                 vm_core.vm_resume_native(mut s.vm, nret)
             },
+        }
+    }
+    while s.vm.frames.len() == 0u64 && s.phase6.pending_activity_desc.len() > 0u64 {
+        let next_desc = s.phase6.pending_activity_desc.clone()
+        s.phase6.pending_activity_desc = ""
+        if vm_core.vm_find_class_id(s.vm, next_desc) is .Some(_) {
+            let act_ref = vm_core.vm_alloc_class_instance(mut s.vm, next_desc)?
+            try {
+                let _ = session_invoke(mut s, next_desc, "<init>", "V", [vm_core.Val.Ref(act_ref)])?
+            } catch {
+                vm_core.VmError.MethodNotFound(_) => {},
+                vm_core.VmError.ClassNotFound(_) => {},
+                e => fail e,
+            }
+            try {
+                let _ = session_invoke(mut s, next_desc, "onCreate", "VL", [vm_core.Val.Ref(act_ref), vm_core.Val.Ref(vm_core.NULL_REF)])?
+            } catch {
+                vm_core.VmError.MethodNotFound(_) => {},
+                vm_core.VmError.ClassNotFound(_) => {},
+                e => fail e,
+            }
         }
     }
     result

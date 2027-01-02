@@ -494,6 +494,18 @@ pub fn vm_get_or_alloc_class_obj(mut vm: Vm, target_cid: u32) -> u32 {
     obj_ref
 }
 
+pub fn vm_class_obj_descriptor(vm: Vm, obj_ref: u32) -> Option<str> {
+    let i: u64 = 0u64
+    while i < vm.class_objects.len() {
+        let (cid, cref) = vm.class_objects[i]
+        if cref == obj_ref && cid.to_u64() < vm.classes.len() {
+            return Option.Some(vm.classes[cid.to_u64()].name.clone())
+        }
+        i += 1u64
+    }
+    Option.None
+}
+
 fn class_implements_interface(vm: Vm, cid: u32, target_cid: u32, depth: u32) -> bool {
     if depth >= 32u32 || cid == NO_INDEX || cid.to_u64() >= vm.classes.len() {
         return false
