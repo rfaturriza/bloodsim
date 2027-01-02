@@ -3,6 +3,8 @@
 All notable changes to `bloodsim` are documented in this file.
 
 ## [Unreleased]
+
+## [0.6.0-beta.1] - 2027-01-02 (Beta)
 - **Phase 5 Quality & Drift Guardrails (`scripts/studio-e2e-verify.py`, `scripts/ui-trace-diff.py`, `.github/workflows/phase4-verify.yml`, `docs/PLAN.md`, `docs/TESTING-LIMITATIONS.md`)**:
   - Added `scripts/studio-e2e-verify.py` for automated HTTP E2E verification of BloodSim Studio (`/`, `/state`, `/cmd`, `/simrec/export`, `/simrec/clear`, `/simrec/replay`, `/shutdown`).
   - Added `scripts/ui-trace-diff.py` for differential `.simrec` UI trace replay (2-run deterministic BloodSim oracle + optional live `--emulator <serial>` replay via `adb` + `uiautomator dump` XML normalization).
